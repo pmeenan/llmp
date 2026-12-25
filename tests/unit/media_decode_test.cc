@@ -28,8 +28,10 @@
 #include <string>
 #include <vector>
 
+#include "base/media.h"
 #include "chat/audio.h"
 #include "chat/image_decode.h"
+#include "chat/media_intake.h"
 #include "expected_error.h"
 
 namespace llmp::chat {
@@ -364,6 +366,32 @@ std::vector<std::uint8_t> Video(const std::string& name) {
 
 const char* const kVideos[] = {"h264.mp4", "h264-320x240.mp4", "hevc.mp4", "hevc-320x240.mp4",
                                "vp9.webm", "vp9-320x240.webm", "av1.mkv",  "av1-320x240.mkv"};
+
+TEST(MediaDecode, VideoDetailSeparatesFitAndFrameKeys) {
+  if (!media::Available()) GTEST_SKIP() << "core profile";
+  const auto bytes = Video("h264.mp4");
+  const auto source = base::Base64Encode(bytes);
+  std::array<base::Sha256Digest, 3> contexts{}, keys{};
+  for (auto detail : {ImageDetail::kAuto, ImageDetail::kHigh, ImageDetail::kLow}) {
+    Conversation conversation;
+    conversation.messages.push_back(
+        {.role = Role::kUser,
+         .content = std::vector<MessagePart>{
+             VideoPart{.media_type = "video/mp4", .source = source, .detail = detail}}});
+    auto items = InspectAndValidateChatMedia(conversation, {});
+    ASSERT_TRUE(items) << items.error();
+    ASSERT_EQ(items->size(), 1U);
+    EXPECT_EQ(items->front().detail, detail);
+    const auto i = static_cast<std::size_t>(detail);
+    contexts[i] = items->front().context;
+    keys[i] = VisualDigest(bytes, detail, false);
+  }
+  for (auto& values : {contexts, keys}) {
+    EXPECT_NE(values[0], values[1]);
+    EXPECT_NE(values[1], values[2]);
+    EXPECT_NE(values[0], values[2]);
+  }
+}
 
 TEST(MediaDecode, VideoHeadersAndFrames) {
   if (!media::Available()) GTEST_SKIP() << "the core profile refuses video (CoreProfile tests)";

@@ -70,6 +70,66 @@ Action Decide(CohortPolicy& policy, const Step& step) {
   EXPECT_TRUE(action.has_value()) << action.error();
   return action.value_or(Action{});
 }
+
+struct Waiting {
+  std::string_view model;
+  RequestClass tier;
+  bool held = false;
+  std::chrono::seconds arrival{};
+};
+void Order(std::deque<Waiting>& queue, std::chrono::seconds now) {
+  CohortPolicy::Order(
+      queue, kStart + now, 60s, [](const Waiting& w) { return w.model; },
+      [](const Waiting& w) { return w.held; }, [](const Waiting& w) { return w.tier; },
+      [](const Waiting& w) { return kStart + w.arrival; });
+}
+
+TEST(CohortPolicy, HeldSubstitutePrecedesFreshPriorityPeer) {
+  using enum RequestClass;
+  std::deque<Waiting> queue{{"alpha", kInteractive}, {"tiny", kPriority}};
+  std::deque<Waiting> suspended{{"tiny", kInteractive, true}};
+  CohortPolicy(kTurns, kStart, Role::kSubstitute).Restore(queue, suspended, [](const Waiting& w) {
+    return w.model;
+  });
+  ASSERT_TRUE(queue[1].held);
+  Order(queue, 1s);
+  while (queue.front().model != "tiny") queue.pop_front();
+  EXPECT_TRUE(queue.front().held);
+  queue.pop_front();
+  EXPECT_EQ(queue.front().tier, kPriority);
+}
+
+TEST(CohortPolicy, FlexAgesPastSteadySameModelArrivals) {
+  using enum RequestClass;
+  std::deque<Waiting> queue{{"alpha", kBackground}};
+  for (auto t = 1s; t <= 60s; t += 1s) {
+    queue.push_back({"alpha", t.count() % 2 ? kInteractive : kPriority, false, t});
+    Order(queue, t);
+    EXPECT_EQ(queue.front().tier == kBackground, t == 60s);
+    queue.pop_front();
+  }
+}
+
+TEST(CohortPolicy, OldestOtherWaiterGetsNextTurnAcrossTiers) {
+  using enum RequestClass;
+  std::deque<Waiting> queue{{"alpha", kInteractive, false, 61s},
+                            {"tiny", kPriority, false, 60s},
+                            {"beta", kInteractive, false, 1s},
+                            {"gamma", kBackground}};
+  Order(queue, 61s);
+  auto seen = CohortPolicy::Look(
+      queue, "alpha", [](const Waiting& w) { return w.model; }, [](const Waiting&) { return true; },
+      [](const Waiting& w) { return w.tier; });
+  ASSERT_TRUE(seen.other);
+  EXPECT_EQ(queue[*seen.other].model, "gamma");
+  seen.other_since = kStart + queue[*seen.other].arrival;
+  CohortPolicy policy({.quantum = 30s, .starvation_bound = 60s}, kStart + 60s);
+  policy.UnitCompleted(kStart + 61s, Unit::kProgress);
+  EXPECT_TRUE(Decide(policy, {.queue = seen, .at = 61s, .running = kPriority}).yield_for_switch);
+  policy.ContinuationRetired();
+  EXPECT_TRUE(Decide(policy, {.point = Point::kEnd, .queue = seen}).run_substitute);
+}
+
 Step Pass(CohortPolicy::Queue queue, std::chrono::seconds at = {}, bool release = false) {
   return {.point = Point::kPass, .queue = queue, .at = at, .release = release};
 }

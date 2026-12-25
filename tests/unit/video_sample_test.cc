@@ -215,3 +215,50 @@ TEST(Mp4Encode, RejectsDimensionRateAndExtentOverflows) {
   EXPECT_NE(sv.find("moov"), std::string_view::npos);
   EXPECT_NE(sv.find("mdat"), std::string_view::npos);
 }
+
+TEST(VideoSample, LowDetailCapsFrameAreaAndHalvesRateWithMinimum) {
+  const chat::VideoFrameSpec spec{.frames = 128,
+                                  .cells = 768,
+                                  .align = 32,
+                                  .text = chat::VideoText::kSeconds,
+                                  .fps = 2,
+                                  .min_frames = 4,
+                                  .temporal_patch = 2,
+                                  .min_pixels = 4096,
+                                  .max_pixels = 25165824};
+  const chat::ImageInputSpec input{.align = 32, .min_pixels = 16384, .max_pixels = 1048576};
+  const auto low = chat::VideoForDetail(spec, input, chat::ImageDetail::kLow);
+  EXPECT_EQ(low.max_frame_pixels, input.min_pixels);
+  EXPECT_EQ(low.fps, 1);
+  const auto sample = chat::SampleVideo(low, 1280, 720, 300, 30);
+  ASSERT_TRUE(sample) << sample.error();
+  EXPECT_EQ(sample->sampled_frames, 10U);
+  EXPECT_LE(sample->frame.width * sample->frame.height, input.min_pixels);
+  const auto wide = chat::SampleVideo(low, 4096, 32, 300, 30);
+  ASSERT_TRUE(wide);
+  EXPECT_LE(wide->frame.width * wide->frame.height, input.min_pixels);
+  const auto brief = chat::SampleVideo(low, 1280, 720, 30, 30);
+  ASSERT_TRUE(brief);
+  EXPECT_EQ(brief->sampled_frames, 4U);
+  for (auto detail : {chat::ImageDetail::kAuto, chat::ImageDetail::kHigh}) {
+    auto full = chat::SampleVideo(chat::VideoForDetail(spec, input, detail), 1280, 720, 300, 30);
+    ASSERT_TRUE(full);
+    EXPECT_EQ(full->sampled_frames, 20U);
+    EXPECT_GT(full->rows, sample->rows);
+  }
+}
+
+TEST(VideoSample, LowDetailPaddedMinimumRespectsFrameCap) {
+  const chat::VideoFrameSpec spec{.align = 28,
+                                  .min_pixels = 25088,
+                                  .max_frame_pixels = 6272000,
+                                  .pad = chat::ResizePad::kBottomRight};
+  const auto low =
+      chat::VideoForDetail(spec, {.align = 28, .min_pixels = 12544}, chat::ImageDetail::kLow);
+  auto frame = chat::SmartResizeVideo(2, 56, 112, low);
+  ASSERT_TRUE(frame);
+  EXPECT_LE(frame->width * frame->height, 12544U);
+  const auto tiny =
+      chat::VideoForDetail(spec, {.align = 28, .min_pixels = 1}, chat::ImageDetail::kLow);
+  EXPECT_EQ(tiny.max_frame_pixels, spec.max_frame_pixels);
+}

@@ -1018,6 +1018,7 @@ class Server {
   // waits for now, how many windows the driver has armed, and how many times
   // a wait ended at its deadline.
   struct CoalesceState {
+    std::size_t queued = 0;
     std::size_t reading_head = 0;
     std::size_t speech = 0;
     std::size_t systemone = 0;
@@ -1089,6 +1090,7 @@ class Server {
     MemoryCharge tool_charge;
     MemoryCharge text_charge;
     std::uint64_t pauses = 0;
+    std::optional<Clock::time_point> set_aside;
     std::uint32_t switch_pauses = 0;  // times set aside for a model switch (the pause cap's)
     std::optional<Clock::time_point> started;
     // When a unit last committed its tokens (Stream::Generated; /metrics'
@@ -1283,7 +1285,7 @@ class Server {
   void WakeIo() const;
   void HealthChanged() const;  // on_health, if set, with the health as it is
   void ApplyPendingDynamicOptions();
-  void RefreshCompanions();
+  std::string ResolveRealtimeModel(std::string_view name) const;
   bool AuthConfigured() const;
   AuthScope ResolveAuthScope(const http::Request& request, bool& invalid_presented) const;
   std::string BaseUrlForRequest(const Connection& c, const http::Request& request) const;
@@ -1305,8 +1307,7 @@ class Server {
   std::shared_ptr<RequestMemory> memory_;
   std::shared_ptr<Local> local_;
   std::unique_ptr<Connection> batch_connection_;
-  const std::vector<ModelInfo> models_;
-  std::shared_ptr<const std::vector<ModelInfo>> catalog_;
+  std::vector<ModelInfo> models_;
   std::map<std::string, std::int64_t> ollama_expiry_;  // driver thread, advisory only
   std::int64_t created_ = 0;
   std::vector<http::Fd> listeners_;
@@ -1335,6 +1336,8 @@ class Server {
   mutable std::mutex mutex_;
   std::condition_variable drained_;  // a paused channel's output was taken, or it ended
   mutable std::mutex health_mutex_;  // on_health's calls, one at a time
+  void OrderQueueLocked();
+  void AdmitTierLocked(Pending& pending) const;
   std::deque<Pending> queue_;
   std::uint64_t enqueued_ = 0;  // requests ever queued (a waiting cohort's wake)
   // Set aside for another model's turn, waiting for a substitute (their

@@ -221,8 +221,8 @@ void Server::RealtimeInput(Connection& c, std::string_view input) {
   }
   auto valid_voice = [&](const RealtimeSettings& settings) {
     if (settings.voice.empty()) return rt.tts.empty();
-    auto model = std::ranges::find(*catalog_, rt.tts, &ModelInfo::name);
-    return model != catalog_->end() && model->speech_sample_rate == 24000 &&
+    auto model = std::ranges::find(models_, rt.tts, &ModelInfo::name);
+    return model != models_.end() && model->speech_sample_rate == 24000 &&
            std::ranges::contains(model->speech_voices, settings.voice);
   };
   if (type == "input_audio_buffer.clear") {
@@ -407,13 +407,9 @@ void Server::RealtimeInput(Connection& c, std::string_view input) {
     auto parsed =
         ParseChatRequest(settings.Chat(rt.model, rt.History()), memory_.get(), rt.principal);
     if (!parsed) return error("invalid_request", parsed.error().message);
-    Parse resolver;
-    resolver.catalog = catalog_;
-    resolver.model_aliases = options_.model_aliases;
-    resolver.client_default_model = options_.default_model;
-    parsed->model = resolver.ResolveModel(rt.model, &*parsed);
-    const auto model = std::ranges::find(*catalog_, parsed->model, &ModelInfo::name);
-    if (model == catalog_->end() || !model->chat) return error("model_not_found");
+    parsed->model = ResolveRealtimeModel(rt.model);
+    const auto model = std::ranges::find(models_, parsed->model, &ModelInfo::name);
+    if (model == models_.end() || !model->chat) return error("model_not_found");
     ch->model = parsed->model;
     if (!p.charge.Add(*memory_, RequestBytes(*parsed) + settings.voice.size(), true))
       return CloseSocket(c, 1013);
@@ -430,7 +426,7 @@ void Server::RealtimeInput(Connection& c, std::string_view input) {
       (!turn.tts.empty() && backend_.CheckRegistrationReady(turn.tts)))
     return error("model_unavailable");
   p.request.retain = rt.retain;
-  p.request.background_priority = rt.background;
+  if (rt.background) p.request.tier = ServiceTier::kBackground;
   p.request.stream = true;
   ch->PutBody(start);
   if (turn.transcription)
@@ -451,6 +447,7 @@ void Server::RealtimeInput(Connection& c, std::string_view input) {
         (!options_.max_queued || queue_.size() < *options_.max_queued)) {
       c.channel = ch;
       c.state = Connection::State::kBusy;
+      AdmitTierLocked(p);
       queue_.push_back(std::move(p));
       ++enqueued_;
       drained_.notify_all();

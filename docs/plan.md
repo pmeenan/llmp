@@ -68,9 +68,7 @@ ComfyUI bridge, mDNS), pulling forward high-ROI universal-backend scope from
 M9.5/M10 (full Ollama inference, `/tokenize`, `regex`/`choice`/GBNF grammars,
 rerankers & multimodal embeddings, streaming TTS/STT with timestamps & audio
 codecs, OpenAI Realtime `WS /v1/realtime` + optional Wyoming adapter), and
-adding empirically gated fast-mode support (`service_tier` / `speed` and
-automatic fast aliases only where measured tradeoffs yield substantial speedups
-with minimal quality impact).
+adding local scheduling tiers and low-detail image and video input.
 On 2026-12-24 the owner also inserted M4.2 between M4.1 and M4.5 to add full
 native support, quality verification, D-142 qualification, and hardware-roofline
 optimization for two new frontier architectures: Tencent's `Hy4.1-flash`
@@ -99,7 +97,7 @@ Each milestone leaves a usable, testable result. None has a promised date.
 | M3.11 Single-node CLI beta release | Pre-beta `NVIDIA-Nemotron-3.5-Decision-8B` (BF16 & NVFP4) `kQualified`, plus standalone single-node CLI beta (`llmp init`/`config`/`model`/`service`/`chat`/`bench`/`top`/`run`/`mcp`/`skill`), Tailscale HTTPS & `local_ca`, signed `apt` repo, `.tar.gz` + `install.sh`, multi-arch OCI images, and tag-triggered GitHub Actions release verified on published `v0.2.0-beta.1`; `done` (2026-12-23, `b5919a1f3`), see the [record](m311-record.md) | M6 |
 | Pre-M4 Single-Spark frontier models & FITQ | Single-Spark `DeepSeek-V4.1-Flash-1214` (TFQ-Micro 1.15/1.00bpw & Mia EXL3 1.55bpw + external Engram), `Mistral 5 Nano` (NemoChonk-95B MXFP4/MXFP8 + Pixtral + MTP), `Muse Glimmer 1.5 30B` (GGUF `Q4_K`+DFlash-2 `kQualified`, INT4 `fractional_q4`, BF16 0 slower cells), `Nemotron Cascade-3` & `Nemotron-3-Nano` (4/4 `kQualified`: BF16/FP8/NVFP4), and FITQ 1.0 & 2.0 trellis quantization (5/5 archived checkpoints + GB10 roofline); `done` (2026-12-23, `c3c9113dc`), see the [record](prem4-record.md) | M3.11 |
 | M4 Two-Spark fast swap | GLM-5.3 Flash, then DeepSeek v4.1 Flash (plus Ergo / Inkling-2-Small / Mistral 5 Flash candidates), sharded over both Sparks in the same cycle, with their image (and GLM's video) inputs (pushed behind the single-Spark beta, D-144) | Pre-M4 |
-| M4.1 Universal backend API, model support & fast mode | Close remaining agentic and universal local-backend gaps (`pi`, `hermes`, Responses tool-result images & persistent WebSockets, Predicted Outputs, penalties, assistant prefill, `n > 1`, `logit_bias`, `/v1/files`, `/v1/batches`, `/v1/moderations`, extended SDAPI + ComfyUI bridge, mDNS), pull forward full Ollama inference (`/api/chat`, `/api/generate`, `/api/embed`, `/api/ps`), `/tokenize`/`/detokenize`, `regex`/`choice`/GBNF grammars, cross-encoder rerankers (`/v1/rerank` + TEI/Cohere/Jina) & multimodal embeddings, streaming TTS/STT with timestamps & audio codecs, and OpenAI Realtime (`WS /v1/realtime` + Silero VAD + optional Wyoming adapter), plus empirically gated fast-mode support (`service_tier`/`speed` where supported, automatic companion alias otherwise; never altering thinking parameters; no-op and no alias where tradeoffs do not yield meaningful gains) | M4 |
+| M4.1 Universal backend API, model support & scheduling | Close remaining agentic and universal local-backend gaps (`pi`, `hermes`, Responses tool-result images & persistent WebSockets, Predicted Outputs, penalties, assistant prefill, `n > 1`, `logit_bias`, `/v1/files`, `/v1/batches`, `/v1/moderations`, extended SDAPI + ComfyUI bridge, mDNS), pull forward full Ollama inference (`/api/chat`, `/api/generate`, `/api/embed`, `/api/ps`), `/tokenize`/`/detokenize`, `regex`/`choice`/GBNF grammars, cross-encoder rerankers (`/v1/rerank` + TEI/Cohere/Jina) & multimodal embeddings, streaming TTS/STT with timestamps & audio codecs, and OpenAI Realtime (`WS /v1/realtime` + Silero VAD + optional Wyoming adapter), plus scheduling tiers and low-detail media | M4 |
 | M4.2 Hy4.1-flash & Nemotron Dory 2.0 support & roofline optimization | Full native support, quality verification, D-142 qualification, and GB10/`sm_86`/`sm_89` hardware-roofline optimization for `tencent/Hy4.1-flash` (`Hy4.1-flash-INT4@511b3709`: 220B/11.3B active multimodal MoE + 63.5B Engram + SigLIP2-adapted ViT + 0.85B DFly2.1 KV/Index-Share drafter; iHC, hybrid DSA IndexPool + SWA gated MLA, LatentMoE 512E/16-active, mixed W4A8 INT4 + block-FP8, single-Spark `O_DIRECT` Engram & two-Spark TP2/EP2) and `nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B` (`Dory2.0-4B-BF16@d6a003a0`: 4B Elastic Latent Recurrence looped hybrid GDP + GQA, 14+24×`1..4`+14 layers, loop conditioning & input mixing, per-request loop count, `per_loop`/`last_loop` KV caching, and `loop_draft` self-speculative decoding) | M4 |
 | M4.5 Order-of-magnitude prefill & decode exploration | Falsification-first exploration and landing of paradigm-shift prefill and decode optimizations for memory-bandwidth-limited DGX Sparks, ordered from highest impact-to-complexity and broadest cross-prompt generality (fused register-argmax verify, online + cross-session evolving 4K sub-vocab micro-drafter, causal mid-network MoE verify funneling, canonical-stub + fused-prefill speculation, thought-tail / plan-seeded parallel decode, FuseSpec fused verify+draft with cross-session adapter evolution, materialized conversation views, cancellable MoE faults, extent-sketch KV, relocatable KV linking + decode-under-prefill) down to coding/protocol specialists and two-Spark/research-horizon bets | M4 |
 | M6a Configured placement | Conductor, enrolled nodes, whole-model placement and routing | M4, M6 |
@@ -745,14 +743,14 @@ requantization from optimizations at unchanged quality.
 - **Media inputs:** M3.5's media-input criterion holds for both models'
   modalities.
 
-## M4.1 — Universal backend API, model support & fast-mode support  `in progress`
+## M4.1 — Universal backend API, model support & scheduling  `in progress`
 
 Inserted between M4 and M4.5 (owner, 2026-12-24) to close the remaining
 protocol, endpoint, and model-support gaps needed to operate as a universal
 local AI backend across agentic, coding, voice, RAG, desktop-chat, creative,
 and evaluation clients — pulling forward high-ROI items from M9.5, M10, and
-the deferred backlog — and to explore and ship empirically gated **fast-mode**
-support across clients, platforms, and model families.
+the deferred backlog — and to support local scheduling priorities and
+explicit low-detail media input.
 
 ### Part A — Agentic, coding & evaluation client completeness
 
@@ -870,55 +868,19 @@ support across clients, platforms, and model families.
         (`llmp-wyoming`, D-005) bridging Home Assistant Assist STT/TTS/VAD
         directly to llmpalooza.
 
-### Part D — Fast-mode support
+### Part D — Request priority and media detail
 
-Goal: allow callers to opt into a faster execution profile without manually
-managing separate model slugs when the protocol supports it, while keeping
-fast-mode activation strictly evidence-backed per platform, architecture, and
-model.
+The [cross-GPU exploration](experiments/m41-fast-mode-exploration.md)
+found no general runtime precision tradeoff worth enabling. The owner
+dropped fast mode on 2026-12-25, including companion aliases, backend
+profiles and the Anthropic speed extension. Thinking controls stay independent.
 
-- [ ] **Client & protocol surface exploration:** audit every supported client
-      and wire protocol (`OpenAI` Chat Completions & Responses
-      `service_tier: "fast"` / `"priority"`, `Anthropic` Messages
-      `speed: "fast"` + `fast-mode-2026-02-01` beta header, Gemini, Ollama,
-      `pi`, `hermes`, Claude Code, Codex, OpenCode, Cursor).
-  - Honor the native request parameter (`service_tier` on OpenAI routes,
-    `speed` on Anthropic Messages) wherever the client and protocol support
-    it, and echo the active tier truthfully (`service_tier`, `usage.speed`,
-    and `llmp` response metadata).
-  - For clients or protocols that cannot pass a speed/tier parameter,
-    automatically expose a companion fast model alias (e.g. `<model>-fast`)
-    in discovery and routing — **only** for models that have a verified fast
-    profile on the current platform.
-- [ ] **Quantization & runtime-setting exploration (no thinking changes):**
-      fast mode **must never alter thinking/reasoning parameters**
-      (`enable_thinking`, `reasoning_effort`, `thinking_budget_tokens` remain
-      strictly under the caller's and model's normal control). Instead,
-      systematically explore quantization changes and runtime settings that
-      can yield a **substantial measured speedup with minimal (non-zero,
-      bounded) quality impact** across platforms (`sm_121a` GB10, `sm_86`,
-      `sm_89`), model architectures, and weight formats — for example:
-  - Runtime KV-cache quantization (`q8_0`, `fp8`, `q4_0`) and lower-precision
-    attention/activation compute paths (e.g. FP8 attention, W4A8/MXFP4
-    activation quantization where lossless defaults use BF16/FP16).
-  - Speculative decoding or drafter/verification settings and any
-    architecture-specific fast-path knobs (such as MoE routing/expert
-    precision or vision `detail` / video sampling defaults where applicable)
-    that deliver material wall-clock gains without altering thinking.
-  - Pairing with a faster calibrated quantization variant when configured.
-- [ ] **Evidence-gated eligibility & structural generalization (no-op & no-alias
-      rule; owner, 2026-12-24):** present the measured speedup-vs-quality
-      exploration matrix for owner sign-off before enabling fast mode. Once a
-      verified set of optimizations and thresholds is approved, generalize
-      eligibility automatically from **structural and hardware properties**
-      (queried GPU capabilities, MoE vs. dense, weight quantization format,
-      attention type, KV-cache format, context regime) rather than requiring
-      per-model testing or per-model whitelists. For any platform, architecture
-      shape, or format where no approved tradeoff yields a meaningful gain
-      inside the quality bound, fast mode **must not change the defaults**
-      (requests asking for fast run the standard defaults unchanged) and
-      **no automatic fast model alias is exposed** in `/v1/models` or client
-      discovery.
+- Route OpenAI Chat and Responses `service_tier` through queue selection,
+  cohort admission and model switching. Honor background ceilings and echo
+  the effective tier in JSON and streams.
+- Accept low detail for image and video URLs and file references. Apply
+  reduced JPEG decoding where supported, cap frame pixels and halve target
+  video FPS. Keep fit and cache identities distinct.
 
 **Exit criteria:**
 
@@ -928,13 +890,9 @@ model.
   pinned references), and live client acceptance checks (`pi`, `hermes`,
   Ollama-native client, voice/realtime client, and existing clients) without
   regressing existing routes.
-- Fast-mode exploration matrix is recorded across target GPUs and
-  representative model architectures/formats with predeclared speedup and
-  quality bounds: eligible models deliver verified speedups via native
-  `service_tier`/`speed` and automatic aliases (where clients lack native
-  support) with zero modification to thinking parameters; ineligible
-  platforms/architectures/models keep unchanged defaults and advertise no fast
-  alias.
+- Verify three-class queue and cohort ordering, effective tier echoes and
+  rejection of invalid tiers. Check low-detail fitting, video sampling and
+  cache separation across both OpenAI routes.
 
 ## M4.2 — Hy4.1-flash & Nemotron Dory 2.0 support and roofline optimization  `pending`
 
@@ -2087,7 +2045,7 @@ dependency-group scoring, optimistic MoE) live in features.md.
 
 | Item | Earliest work / revisit trigger | Scope |
 | --- | --- | --- |
-| Quality/performance modes: KV-cache and output-head compression (FP8 caches, TurboQuant and other algorithms; a quantized output head) and FP8 linears for Qwen-Image's DiT | Pulled forward into M4.1 (2026-12-24) as empirically gated fast-mode exploration | [Per-model options with long-context quality checks](features.md#compute-backends-and-execution) (owner, 2026-09-28) |
+| Quality/performance modes: KV-cache and output-head compression (FP8 caches, TurboQuant and other algorithms; a quantized output head) and FP8 linears for Qwen-Image's DiT | [M4.1 screening results](experiments/m41-fast-mode-exploration.md), no automatic profile | [Per-model options with long-context quality checks](features.md#compute-backends-and-execution) (owner, 2026-09-28) |
 | Load/temperature-aware GPU operating policy | Earliest M9 evaluation, or earlier diagnosis if reproducible throttling or unexplained shutdowns occur | [Proposed telemetry and optional adaptive clock ceiling](features.md#load--and-temperature-aware-operating-policy-proposal); measure stock/fixed/adaptive policies first, no assumed fault or automatic host changes |
 | Ollama registry and other management compatibility | After the basic subset and relevant native management operation, when a named client needs them | Deferred D-041 candidate; lifecycle mapping needs separate proof |
 | Regex/grammar constrained output | Pulled forward into M4.1 (2026-12-24) | D-043 (`structured_outputs.regex`, `choice`, CFG/GBNF `grammar`) |

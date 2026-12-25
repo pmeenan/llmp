@@ -44,21 +44,20 @@ namespace llmp::scheduler {
 // the switching rules (switching_policy.h, D-069) say so for what waits: a
 // primary's waiter is the first request for another model, anywhere in the
 // queue, not only at its head; a substitute's is the original cohort it was
-// paused for. The rules compare the cohort's class (interactive if any
-// member is) with the waiter's, the turn's useful resident work (from its
-// start or its swap's end) with the quantum and the minimum run, and the
-// waiter's wait (counted on the same clock) with the starvation bound. A
-// cohort pauses as a unit: one with a member at its pause cap ends its turn
-// only at the starvation bound (which wins under every setting). A pending
-// working-set release changes neither turns nor admission (the starvation
-// bound comes first, D-102): it waits at most until the quantum's end (useful work, as for another
-// model), where the node is still busy and it is answered so (Action::release_busy); a cohort that
-// ends sooner leaves the release to the executor's idle point. Admission stays FIFO: an
-// incompatible or other-model head stops refills, a compatible head behind which another model
-// waits is still admitted. The primary cohort's model alternates with substitutes: when each turn
-// ends at its quantum, with n other models waiting, the primary runs every other turn and each
-// other model at least one turn in 2n, so every waiting model is reached within 2n turns (Restore's
-// rotation); under the other rules the starvation bound ends a turn that would not.
+// paused for. The rules compare the cohort's highest member class with the waiter's, the turn's
+// useful resident work (from its start or its swap's end) with the quantum and the minimum run, and
+// the waiter's wait (counted on the same clock) with the starvation bound. A cohort pauses as a
+// unit: one with a member at its pause cap ends its turn only at the starvation bound (which wins
+// under every setting). A pending working-set release changes neither turns nor admission (the
+// starvation bound comes first, D-102): it waits at most until the quantum's end (useful work, as
+// for another model), where the node is still busy and it is answered so (Action::release_busy); a
+// cohort that ends sooner leaves the release to the executor's idle point. Admission follows
+// effective priority. An incompatible or other-model head stops refills, a compatible head behind
+// which another model waits is still admitted. The primary cohort's model alternates with
+// substitutes: for equal tiers without aging, when each turn ends at its quantum, with n other
+// models waiting, the primary runs every other turn and each other model at least one turn in 2n,
+// so every waiting model is reached within 2n turns (Restore's rotation); under the other rules the
+// starvation bound ends a turn that would not.
 class CohortPolicy {
  public:
   using Clock = std::chrono::steady_clock;
@@ -77,6 +76,7 @@ class CohortPolicy {
     // ends for it, and it is the substitute a primary runs; and its class.
     std::optional<std::size_t> other{};
     RequestClass other_class = RequestClass::kInteractive;
+    std::optional<Clock::time_point> other_since{};
   };
   struct View {
     Point point = Point::kPass;
@@ -90,7 +90,7 @@ class CohortPolicy {
     bool suspended_elsewhere = false;  // kWait: continuations of an enclosing cohort wait
     bool release_pending = false;      // kPass/kAdmit: a working-set release waits
     bool stopped = false;              // kEnd: the runtime stops or the backend failed
-    // kPass and kWait: the cohort's class, interactive if any member is.
+    // kPass and kWait: the cohort's highest member class.
     RequestClass running = RequestClass::kInteractive;
     // kPass and kWait: the most times any member was set aside for a switch
     // (the pause cap's: the cohort pauses as a unit).
@@ -164,6 +164,38 @@ class CohortPolicy {
     return seen;
   }
 
+  // Keep the returning primary in front. Elsewhere a held owner inherits
+  // the place of its earliest fresh peer if sorting would put it behind.
+  template <typename Range, typename Key, typename Held, typename Tier, typename Since>
+  static void Order(Range& queue, Clock::time_point now, std::optional<Clock::duration> bound,
+                    Key key, Held held, Tier tier, Since since) {
+    auto first = std::ranges::find_if_not(queue, held);
+    const auto aged = [&](const auto& p) {
+      return bound && *bound > Clock::duration::zero() && now - since(p) >= *bound;
+    };
+    const auto before = [&](const auto& a, const auto& b) {
+      if (aged(a) != aged(b)) return aged(a);
+      if (aged(a)) return since(a) < since(b);
+      return tier(a) > tier(b);
+    };
+    if (!std::is_sorted(first, queue.end(), before)) std::stable_sort(first, queue.end(), before);
+    // Aging crosses turn boundaries, including a prefix of returning owners.
+    if (first != queue.begin() && bound && *bound > Clock::duration::zero()) {
+      const auto oldest = [&](const auto& a, const auto& b) {
+        return aged(a) && (!aged(b) || since(a) < since(b));
+      };
+      if (!std::is_sorted(queue.begin(), queue.end(), oldest))
+        std::stable_sort(queue.begin(), queue.end(), oldest);
+      first = std::ranges::find_if_not(queue, held);
+    }
+    for (auto owner = first; owner != queue.end(); ++owner) {
+      if (!held(*owner)) continue;
+      auto peer = std::find_if(first, owner,
+                               [&](const auto& p) { return !held(p) && key(p) == key(*owner); });
+      if (peer != owner) std::rotate(peer, owner, owner + 1);
+    }
+  }
+
   // Return original owners first. A yielded substitute rotates behind other
   // models, carrying its fresh queued arrivals with it: they must never take
   // a slot held by a continuation. This prevents an A/B pair starving C while
@@ -217,6 +249,7 @@ class CohortPolicy {
   // turn_since_ + d, saturating.
   Clock::time_point IntoTurn(Clock::duration d) const;
 
+  std::optional<Clock::time_point> queued_since_;
   Rules rules_;
   Clock::time_point turn_since_;
   Role role_;

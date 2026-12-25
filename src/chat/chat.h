@@ -130,6 +130,10 @@ struct ToolResultPart {
 // Anthropic's image block has no such field (kAuto).
 enum class ImageDetail : std::uint8_t { kAuto, kLow, kHigh };
 
+constexpr bool ReducedDecode(ImageDetail detail, bool configured) {
+  return configured || detail == ImageDetail::kLow;
+}
+
 struct ImagePart {
   std::string media_type;
   std::string source;
@@ -150,6 +154,7 @@ struct AudioPart {
 struct VideoPart {
   std::string media_type;
   std::string source;
+  ImageDetail detail = ImageDetail::kAuto;
   std::uint32_t estimated_tokens = 0;
 };
 using MessagePart =

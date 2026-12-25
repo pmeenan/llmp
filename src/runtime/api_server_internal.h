@@ -585,7 +585,7 @@ struct Server::Channel {
   std::uint64_t connection = 0;  // the Connection's ID
   std::string id;                // the request's opaque ID
   std::string model;
-  ServiceTier tier = ServiceTier::kDefault;
+  ServiceTier tier = ServiceTier::kInteractive;
   std::string artifact_id;      // immutable artifact/composition ID (D-045/D-062)
   std::string cors_origin;      // Access-Control-Allow-Origin value to emit (empty: none)
   std::string principal_scope;  // bound into reasoning signatures
@@ -1091,10 +1091,10 @@ struct Server::Parse {
   TextProtocol protocol = TextProtocol::kOpenAI;
   std::string client_default_model;
   std::map<std::string, std::string> model_aliases;
-  std::shared_ptr<const std::vector<ModelInfo>> catalog;
+  std::span<const ModelInfo> models;
   bool model_resolved = false;
   void ResolveRequest();
-  std::string ResolveModel(std::string_view name, ChatRequest* request = nullptr) const;
+  std::string ResolveModel(std::string_view name) const;
   std::string gemini_model;
   bool translate = false;
   std::string content_type;
@@ -1360,7 +1360,7 @@ struct Server::Parse {
     };
     if (parsed) {
       parsed->principal_scope = principal_scope;
-      parsed->background_priority = background_priority;
+      if (background_priority) parsed->tier = ServiceTier::kBackground;
       parsed->context_compacted = context_compacted;
       parsed->claude_session_id = claude_session_id;
       parsed->claude_agent_id = claude_agent_id;
@@ -1370,7 +1370,7 @@ struct Server::Parse {
         // The serial path hands FIM and /v1/completions their literal
         // request, not `parsed`: the header metadata goes there too.
         literal->options.principal_scope = principal_scope;
-        literal->options.background_priority = background_priority;
+        literal->options.tier = parsed->tier;
         literal->options.context_compacted = context_compacted;
         literal->options.claude_session_id = claude_session_id;
         literal->options.claude_agent_id = claude_agent_id;

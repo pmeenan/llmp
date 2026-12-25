@@ -47,6 +47,7 @@ void CohortPolicy::See(const Queue& queue, Clock::time_point now) {
   other_model_ = queue.other.has_value();
   if (role_ == Role::kPrimary) {
     waiting_ = queue.other_class;
+    queued_since_ = queue.other_since;
     if (!other_model_) {
       waiter_since_.reset();  // refreshed each look: a departed request stops waiting
     } else if (!waiter_since_) {
@@ -74,13 +75,19 @@ std::optional<CohortPolicy::Clock::time_point> CohortPolicy::SwitchDue() const {
   }
   const std::optional<Clock::duration> at =
       rules_.PauseAt(running_, waiting_, WaiterSince(), pauses_);
-  return at ? std::optional(IntoTurn(*at)) : std::nullopt;
+  const auto starved = StarvedDue();
+  if (!at) return starved;
+  return starved ? std::min(*starved, IntoTurn(*at)) : IntoTurn(*at);
 }
 
 std::optional<CohortPolicy::Clock::time_point> CohortPolicy::StarvedDue() const {
   if (!progressed_ || !Waited() || !waiter_since_) {
     return std::nullopt;
   }
+  if (queued_since_ && rules_.starvation_bound &&
+      *rules_.starvation_bound > Clock::duration::zero() &&
+      *queued_since_ <= Clock::time_point::max() - *rules_.starvation_bound)
+    return *queued_since_ + *rules_.starvation_bound;
   const std::optional<Clock::duration> at = rules_.StarvedAt(WaiterSince());
   return at ? std::optional(IntoTurn(*at)) : std::nullopt;
 }

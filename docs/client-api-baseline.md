@@ -44,24 +44,25 @@ features excluded). Delivery milestones for scope outside M5 are in
 envelopes do not imply schema-constrained generation; that comes from D-043.
 Advertise only the implemented feature profile; llmpalooza extensions stay separate.
 
-## Fast mode (M4.1 D1)
+## Scheduling and media detail
 
-Chat Completions and Responses accept `service_tier`. Values `auto`,
-`default`, `flex` and `scale` select standard execution. Values `fast` and `priority`
-request the model's verified fast profile. Response objects and Chat chunks
-report `default` unless fast execution is active, in which case they report
-`fast` or the requested `priority`. With an explicit tier or speed, or an
-active fast profile, the `llmp` metadata also reports the effective
-`service_tier` and `fast_mode`.
+Chat Completions and Responses accept these `service_tier` values. Other
+values return HTTP 400. The response object and each Chat chunk report
+the effective class, including when the operator caps a model to background.
 
-Messages accepts `speed` set to `standard` or `fast`, with or without
-`anthropic-beta: fast-mode-2026-02-01`. A beta header alone selects no mode.
-When speed is specified or fast execution is active, `usage.speed` reports
-the effective value in the reply and in both streaming usage events.
-Both APIs treat null as omission and reject other values with HTTP 400.
+| Requested | Local class | Reported |
+| --- | --- | --- |
+| `priority`, `scale` | Priority | `priority` |
+| omitted, `null`, `auto`, `default` | Interactive | `default` |
+| `flex`, or any tier capped to background | Background | `flex` |
 
-The companion ID selects fast execution even with a standard preference.
-All modes preserve thinking, reasoning effort and thinking budget.
+User image and video parts accept `detail` on the part or inside the URL
+object, including with `file_id`. Chat uses `image_url` and `video_url`.
+Responses uses `input_image` and `input_video`. Values are `auto` (the default for omitted or null detail),
+`high` and `low`. Invalid values return 400. Low detail allows reduced JPEG
+decoding and reduces the pixel budget on dynamic encoders. Rate-based video
+sampling also halves its target FPS. Scheduling leaves media detail,
+precision and thinking settings unchanged.
 
 ## Named clients
 
@@ -785,8 +786,9 @@ ServerOptions defaults allow 256 files,
 Invalid input returns 400, missing files 404, excessive size 413 and
 exhausted storage 507.
 
-Chat accepts `file.file_id` for documents and `image_url.file_id` for images.
-Responses accepts `input_file.file_id` and `input_image.file_id`. Messages
+Chat accepts `file.file_id` for documents, `image_url.file_id` for images
+and `video_url.file_id` for videos. Responses accepts `input_file.file_id`,
+`input_image.file_id` and `input_video.file_id`. Messages
 image and document blocks take `source: {"type":"file","file_id":"file-…"}`.
 Image fitting uses the same content and conversation digests as inline input.
 

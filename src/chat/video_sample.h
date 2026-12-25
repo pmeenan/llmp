@@ -61,6 +61,8 @@ struct VideoFrameSpec {
   bool qualified = false;
 };
 
+VideoFrameSpec VideoForDetail(VideoFrameSpec spec, const ImageInputSpec& input, ImageDetail detail);
+
 // transformers' default_sample_indices_fn with num_frames: frame i of n at
 // i * total / n (integer division), n at most `total` (where transformers
 // refuses a video shorter than its num_frames, every frame is taken).

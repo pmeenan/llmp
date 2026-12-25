@@ -134,7 +134,8 @@ void Server::AdjustHeadReading(int delta) {
 
 Server::CoalesceState Server::coalesce_state() const {
   const std::scoped_lock lock(mutex_);
-  return {.reading_head = reading_head_,
+  return {.queued = queue_.size(),
+          .reading_head = reading_head_,
           .speech = speech_inflight_,
           .systemone = systemone_inflight_,
           .cooperative = coop_inflight_,
@@ -385,6 +386,7 @@ std::expected<std::string, Error> Server::SetPriority(std::string_view body) {
     return std::unexpected(server_detail::Refusal(
         400, R"("max_request_class" is "background", "interactive" or null)"));
   }
+  const std::scoped_lock lock(mutex_);
   if (background) {
     options_.background_models.insert(name);
   } else {
@@ -1204,19 +1206,21 @@ void Server::Serve(Pending& pending, int wake_fd, const std::function<bool()>& o
             if (!member_channel.gone && !member_channel.stalled && !member_channel.ended) {
               if (!member_channel.head_sent) {
                 member_channel.PutHead(200, "text/event-stream", std::nullopt);
-                member_channel.PutBody(
-                    std::format("data: {}\n\n", ChunkJson(member_channel.id, member_channel.created,
-                                                          member.request.model, Delta::kRole, "")));
+                member_channel.PutBody(std::format(
+                    "data: {}\n\n",
+                    ChunkJson(member_channel.id, member_channel.created, member.request.model,
+                              Delta::kRole, "", Finish::kStop, {}, 0, member_channel.tier)));
               }
               member_channel.PutBody(std::format(
-                  "data: {}\n\n", ImageChunkJson(member_channel.id, member_channel.created,
-                                                 member.request.model, result->b64_images)));
+                  "data: {}\n\n",
+                  ImageChunkJson(member_channel.id, member_channel.created, member.request.model,
+                                 result->b64_images, member_channel.tier)));
               result->b64_images.clear();
               result->b64_images.shrink_to_fit();
-              member_channel.PutBody(
-                  std::format("data: {}\n\n",
-                              ChunkJson(member_channel.id, member_channel.created,
-                                        member.request.model, Delta::kFinish, "", Finish::kStop)));
+              member_channel.PutBody(std::format(
+                  "data: {}\n\n",
+                  ChunkJson(member_channel.id, member_channel.created, member.request.model,
+                            Delta::kFinish, "", Finish::kStop, {}, 0, member_channel.tier)));
               member_channel.PutBody("data: [DONE]\n\n");
               member_channel.PutEnd();
               if (memory_ != nullptr &&
@@ -1232,7 +1236,7 @@ void Server::Serve(Pending& pending, int wake_fd, const std::function<bool()>& o
           }
           WakeIo();
         } else {
-          Usage usage{};
+          Usage usage{.tier = member_channel.tier};
           std::string body =
               CompletionJson(member_channel.id, member_channel.created, member.request.model, "",
                              std::nullopt, Finish::kStop, usage, {}, result->b64_images);
@@ -1301,6 +1305,7 @@ bool Server::YieldDueLocked(const Channel& channel, Clock::time_point now) const
 void Server::Requeue(Pending& pending, Stream& stream, std::shared_ptr<Yielded> yielded) {
   stream.Carry(pending, true);
   pending.breakdown.SetAside(Clock::now());
+  pending.set_aside = Clock::now();
   pending.resume = std::move(yielded);
   std::optional<std::string> recovered;
   std::string line;
@@ -1557,6 +1562,23 @@ struct SuspendedModels {
 };
 }  // namespace
 
+// Freeze the class at enqueue. Keepalives can publish a stream's tier before
+// the driver selects it, and later ceiling changes apply to new requests.
+void Server::AdmitTierLocked(Pending& pending) const {
+  if (pending.channel->batch || options_.background_models.contains(pending.request.model))
+    pending.request.tier = ServiceTier::kBackground;
+  pending.channel->tier = pending.request.tier;
+  if (pending.literal) pending.literal->options.tier = pending.request.tier;
+}
+
+void Server::OrderQueueLocked() {
+  scheduler::CohortPolicy::Order(
+      queue_, Clock::now(), options_.switching.starvation_bound,
+      [](const Pending& p) -> std::string_view { return p.request.model; },
+      [](const Pending& p) { return !!p.resume; }, [](const Pending& p) { return p.request.tier; },
+      [](const Pending& p) { return p.set_aside.value_or(p.channel->queued_at); });
+}
+
 std::expected<void, std::string> Server::ServeCooperative(
     Pending first, CooperativeBackend& cooperative, int wake_fd,
     const std::function<bool()>& on_wake, std::optional<scheduler::RequestClass> substitute_for) {
@@ -1572,23 +1594,11 @@ std::expected<void, std::string> Server::ServeCooperative(
   Policy policy(rules == options_.model_switching.end() ? options_.switching : rules->second,
                 Clock::now(), substitute_for ? Policy::Role::kSubstitute : Policy::Role::kPrimary,
                 substitute_for.value_or(RequestClass::kInteractive));
-  // A request's class (D-042): its client's advisory hint (D-045), capped
-  // by its model's `max_request_class` (D-069). A set of requests is
-  // interactive if any member is.
-  const auto class_of = [this](const Pending& p) {
-    return p.request.background_priority || options_.background_models.contains(p.request.model)
-               ? RequestClass::kBackground
-               : RequestClass::kInteractive;
-  };
-  const auto interactive = [&](const Pending& p) {
-    return class_of(p) == RequestClass::kInteractive;
-  };
-  const auto set_class = [](bool any_interactive) {
-    return any_interactive ? RequestClass::kInteractive : RequestClass::kBackground;
-  };
+  const auto class_of = [](const Pending& p) { return p.request.tier; };
   const auto running_class = [&] {
-    return set_class(std::ranges::any_of(
-        active, [&](const std::unique_ptr<Active>& frame) { return interactive(frame->pending); }));
+    auto highest = RequestClass::kBackground;
+    for (const auto& frame : active) highest = std::max(highest, class_of(frame->pending));
+    return highest;
   };
   // The most times a member was set aside for a switch: the cohort pauses
   // as a unit, so its pause cap is its most-paused member's.
@@ -1604,14 +1614,18 @@ std::expected<void, std::string> Server::ServeCooperative(
   // for it hold their models' slots (their continuations), which no fresh
   // request of theirs may take.
   const auto look_as = [&](const auto& models) {
-    // The single outstanding batch item never competes with a live cohort.
-    // Keep the observed FIFO prefix identical to the one admission pops.
+    // An unaged batch item waits for the live cohort to drain.
+    // Keep the observed ordered prefix identical to the one admission pops.
+    OrderQueueLocked();
     auto end = queue_.end();
     auto batch = std::ranges::find_if(queue_, [](const Pending& p) { return p.channel->batch; });
-    if (batch != end) {
+    const auto bound = options_.switching.starvation_bound;
+    if (batch != end &&
+        !(bound && *bound > Clock::duration::zero() &&
+          Clock::now() - batch->set_aside.value_or(batch->channel->queued_at) >= *bound)) {
       end = std::stable_partition(batch, end, [](const Pending& p) { return !p.channel->batch; });
     }
-    return Policy::Look(
+    auto seen = Policy::Look(
         std::ranges::subrange(queue_.begin(), end), models,
         [](const Pending& p) -> std::string_view { return p.request.model; },
         [&](const Pending& head) {
@@ -1623,6 +1637,11 @@ std::expected<void, std::string> Server::ServeCooperative(
                                        .resume = head.resume.get()});
         },
         class_of);
+    if (seen.other) {
+      const auto& waiter = queue_[*seen.other];
+      seen.other_since = waiter.set_aside.value_or(waiter.channel->queued_at);
+    }
+    return seen;
   };
   const auto look = [&](std::string_view model) {
     return look_as(Lanes{.model = model, .concurrent = substitute_for ? nullptr : &cooperative});
@@ -1704,6 +1723,7 @@ std::expected<void, std::string> Server::ServeCooperative(
       }
       if (retired.result && retired.result->yielded != nullptr) {
         if (frame->model_paused) {
+          frame->pending.set_aside = Clock::now();
           ++frame->pending.switch_pauses;
           frame->pending.breakdown.SetAside(Clock::now());
           frame->exchange.Carry(frame->pending, true);
@@ -2036,7 +2056,7 @@ std::expected<void, std::string> Server::ServeCooperative(
                                 .literal = replacement->literal ? &*replacement->literal : nullptr,
                                 .resume = replacement->resume.get()})) {
         auto ran = ServeCooperative(std::move(*replacement), cooperative, wake_fd, on_wake,
-                                    set_class(std::ranges::any_of(suspended, interactive)));
+                                    class_of(*std::ranges::max_element(suspended, {}, class_of)));
         if (!ran) {
           fatal = ran.error();
         }
@@ -2159,12 +2179,7 @@ std::expected<void, std::string> Server::Run(int wake_fd, const std::function<bo
         if (stopping_ || queue_.empty()) {
           break;
         }
-        if (queue_.front().channel->batch) {
-          auto foreground = std::ranges::find_if(
-              queue_, [](const Pending& p) { return !p.request.background_priority; });
-          if (foreground != queue_.end())
-            std::rotate(queue_.begin(), foreground, std::next(foreground));
-        }
+        OrderQueueLocked();
         next.emplace(std::move(queue_.front()));
         next->channel->queued = false;
         if (auto& group = next->channel->candidates) group->started = true;

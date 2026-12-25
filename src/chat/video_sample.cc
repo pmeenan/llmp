@@ -10,6 +10,24 @@
 
 namespace llmp::chat {
 
+VideoFrameSpec VideoForDetail(VideoFrameSpec spec, const ImageInputSpec& input,
+                              ImageDetail detail) {
+  if (detail != ImageDetail::kLow) return spec;
+  if (spec.fps > 0)
+    spec.fps = std::max(spec.fps * 0.5, std::numeric_limits<double>::denorm_min());
+  else if (spec.text == VideoText::kSeconds || spec.text == VideoText::kSecondsAfter)
+    spec.fps = 1.0;
+  const auto limit = DetailMostPixels(input, detail);
+  // A one-cell image minimum is only an alignment constraint. Keep the
+  // tower's normal spatial budget in that case and reduce the rate alone.
+  const auto cell = std::uint64_t{spec.align} * spec.align;
+  if (cell && limit / cell > 1) {
+    if (!spec.max_frame_pixels || spec.max_frame_pixels > limit) spec.max_frame_pixels = limit;
+    if (spec.cells > limit / cell) spec.cells = static_cast<std::uint32_t>(limit / cell);
+  }
+  return spec;
+}
+
 std::vector<std::uint64_t> UniformFrameIndices(std::uint64_t total, std::uint32_t n) {
   const std::uint64_t count = std::min<std::uint64_t>(total, n);
   std::vector<std::uint64_t> out;
@@ -129,6 +147,11 @@ std::expected<FittedSize, std::string> SmartResizeVideo(std::uint32_t num_frames
     w_bar = std::max<std::uint64_t>(
         factor, static_cast<std::uint64_t>(std::floor(static_cast<double>(w_bar) / beta / factor)) *
                     factor);
+    // Rounding the short side up to one cell can push a panoramic frame
+    // back over its cap. Limit the other side to whole cells that still fit.
+    const auto longest = spec.max_frame_pixels / factor_sq * factor;
+    w_bar = std::min(w_bar, longest);
+    h_bar = std::min(h_bar, longest);
   }
   if (w_bar == 0 || h_bar == 0 || w_bar > 65536 || h_bar > 65536)
     return std::unexpected(

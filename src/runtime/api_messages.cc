@@ -427,17 +427,24 @@ std::expected<ChatRequest, Error> ParseMessagesRequest(std::string_view body, Re
   std::vector<Message> conv_messages;
   std::vector<PendingThinkingCheck> thinking_checks;
 
-  constexpr std::array<std::string_view, 19> kMessagesKnown = {
-      "model",          "speed",
-      "max_tokens",     "system",
-      "messages",       "tools",
-      "tool_choice",    "temperature",
-      "top_p",          "top_k",
-      "stop_sequences", "stream",
-      "thinking",       "context_management",
-      "output_config",  "metadata",
-      "cache_control",  "service_tier",
-      "container"};
+  constexpr std::array<std::string_view, 18> kMessagesKnown = {"model",
+                                                               "max_tokens",
+                                                               "system",
+                                                               "messages",
+                                                               "tools",
+                                                               "tool_choice",
+                                                               "temperature",
+                                                               "top_p",
+                                                               "top_k",
+                                                               "stop_sequences",
+                                                               "stream",
+                                                               "thinking",
+                                                               "context_management",
+                                                               "output_config",
+                                                               "metadata",
+                                                               "cache_control",
+                                                               "service_tier",
+                                                               "container"};
 
   for (std::size_t k = 0; k < root.size(); ++k) {
     const std::string_view key = root.key(k);
@@ -445,17 +452,11 @@ std::expected<ChatRequest, Error> ParseMessagesRequest(std::string_view body, Re
     const std::string name(key);
 
     if (key == "model") {
-      if (!v.is_string() || v.string().empty() || !ModelNameFits(v.string())) {
+      if (!v.is_string() || v.string().empty() || v.string().size() > kMaxModelBytes) {
         return Bad(std::format("model must be a string of 1 to {} bytes", kMaxModelBytes), "model");
       }
       request.model = std::string(v.string());
       has_model = true;
-    } else if (key == "speed") {
-      if (!v.is_null()) {
-        if (!v.is_string() || (v.string() != "standard" && v.string() != "fast"))
-          return Bad("speed must be standard or fast", name);
-        request.tier = v.string() == "fast" ? ServiceTier::kFast : ServiceTier::kStandard;
-      }
     } else if (key == "max_tokens") {
       if (!v.is_null()) {
         auto n = ParseMaxTokens(v, key, 1);

@@ -53,12 +53,26 @@
 #include "runtime/intake_limits.h"
 #include "runtime/reasoning_sig.h"
 #include "runtime/retain_mode.h"
+#include "scheduler/switching_policy.h"
 
 namespace llmp::base::json {
 class Value;
 }  // namespace llmp::base::json
 
 namespace llmp::runtime::api {
+using ServiceTier = scheduler::RequestClass;
+
+constexpr std::string_view TierName(ServiceTier tier) {
+  if (tier == ServiceTier::kPriority) return "priority";
+  return tier == ServiceTier::kBackground ? "flex" : "default";
+}
+
+constexpr std::optional<ServiceTier> ParseServiceTier(std::string_view value) {
+  if (value == "priority" || value == "scale") return ServiceTier::kPriority;
+  if (value == "flex") return ServiceTier::kBackground;
+  if (value == "auto" || value == "default") return ServiceTier::kInteractive;
+  return std::nullopt;
+}
 
 // The intake bounds (client-api-baseline.md#shared-correctness-and-limits);
 // the resource each protects is in runtime-serving.md. Only real resources
@@ -73,11 +87,6 @@ inline constexpr std::size_t kMaxTargetBytes = 2048;
 // The JSON parser's recursion: a stack bound, not a size bound.
 inline constexpr std::size_t kMaxJsonDepth = 64;
 inline constexpr std::size_t kMaxModelBytes = 64;
-inline constexpr std::string_view kFastSuffix = "-fast";
-constexpr bool ModelNameFits(std::string_view name) {
-  if (name.ends_with(kFastSuffix)) name.remove_suffix(kFastSuffix.size());
-  return name.size() <= kMaxModelBytes;
-}
 // max_tokens at parse: the type's; the model's usable context decides.
 inline constexpr std::uint32_t kMaxTokensCeiling = 0xFFFF'FFFFU;
 inline constexpr double kMaxTemperature = 2.0;
@@ -213,35 +222,7 @@ struct CandidatePrefix {
   std::shared_ptr<const PromptTokens> tokens;
   std::shared_ptr<const PromptTokens> prediction;
 };
-// kStandard retains an explicit Messages speed so usage can echo it.
-enum class ServiceTier { kDefault, kStandard, kFast, kPriority };
-
-constexpr bool RequestsFast(ServiceTier tier) {
-  return tier == ServiceTier::kFast || tier == ServiceTier::kPriority;
-}
-
-constexpr std::string_view TierName(ServiceTier tier) {
-  if (tier == ServiceTier::kPriority) return "priority";
-  return tier == ServiceTier::kFast ? "fast" : "default";
-}
-
-constexpr std::string_view SpeedField(ServiceTier tier) {
-  if (tier == ServiceTier::kDefault) return {};
-  return RequestsFast(tier) ? R"(,"speed":"fast")" : R"(,"speed":"standard")";
-}
-
-constexpr std::optional<ServiceTier> ParseServiceTier(std::string_view value) {
-  if (value == "fast") return ServiceTier::kFast;
-  if (value == "priority") return ServiceTier::kPriority;
-  if (value == "auto" || value == "default" || value == "flex" || value == "scale")
-    return ServiceTier::kDefault;
-  return std::nullopt;
-}
-
 struct ChatRequest {
-  ServiceTier tier = ServiceTier::kDefault;  // requested until model resolution, then effective
-  bool tier_requested = false;
-  bool fast_mode = false;  // backend selects its verified execution profile
   std::shared_ptr<CandidatePrefix> prefix = nullptr;
   std::uint32_t candidates = 1;
   std::uint32_t choice = 0;
@@ -299,9 +280,7 @@ struct ChatRequest {
   // audio.input `transcribe`) follows the turn's clip. A model that states
   // none refuses it.
   bool transcribe = false;
-  // Advisory client priority (D-042, D-045): false = interactive (default),
-  // true = background (e.g., x-claude-code-request-class: auxiliary).
-  bool background_priority = false;
+  ServiceTier tier = ServiceTier::kInteractive;
   // Advisory Claude Code gateway hint (D-045; M6 continuation release).
   bool context_compacted = false;
   // What the request may retain (D-148): `llmp-retain: final` or `none`;
@@ -358,7 +337,7 @@ struct CompletionRequest {
 };
 
 struct Usage {
-  ServiceTier tier = ServiceTier::kDefault;
+  ServiceTier tier = ServiceTier::kInteractive;
   PredictionUsage prediction = {};
   std::uint32_t prompt_tokens = 0;
   std::uint32_t completion_tokens = 0;
@@ -1092,10 +1071,11 @@ enum class Delta : std::uint8_t { kRole, kReasoning, kContent, kFinish };
 std::string ChunkJson(std::string_view id, std::int64_t created, std::string_view model,
                       Delta delta, std::string_view text, Finish finish = Finish::kStop,
                       std::string_view scores = {}, std::uint32_t choice = 0,
-                      ServiceTier tier = ServiceTier::kDefault);
+                      ServiceTier tier = ServiceTier::kInteractive);
 // OpenRouter format delta.images chunk.
 std::string ImageChunkJson(std::string_view id, std::int64_t created, std::string_view model,
-                           std::span<const std::string> images);
+                           std::span<const std::string> images,
+                           ServiceTier tier = ServiceTier::kInteractive);
 // The usage chunk (stream_options.include_usage): empty choices.
 std::string UsageChunkJson(std::string_view id, std::int64_t created, std::string_view model,
                            const Usage& usage);
@@ -1103,9 +1083,6 @@ std::string UsageChunkJson(std::string_view id, std::int64_t created, std::strin
 // A model on the route's list (GET /v1/models, GET /api/tags, POST /api/show).
 struct ModelInfo {
   std::string name;
-  // Backend attestation for this registration and platform. Set only after
-  // measuring a qualifying profile that honors fast_mode without changing thinking.
-  bool verified_fast_profile = false;
   bool chat = true;  // false: a pipeline that is not a chat model
   std::uint32_t context = 0;
   // The most text a prompt that fits the context could render to
@@ -1115,7 +1092,6 @@ struct ModelInfo {
   // NOLINTBEGIN(readability-redundant-member-init)
   // Explicit {} member initializers stay: removing them broke -Werror=missing-field-initializers in
   // includers.
-  std::string fast_base = {};  // only populated on a generated companion
   std::string display_name = {};
   std::string description = {};
   std::string artifact_id = {};           // immutable 64-hex artifact/composition ID (D-045/D-062)
@@ -1137,17 +1113,17 @@ struct ModelInfo {
   bool is_default = false;                  // true: resolves for `"model": "default"`
   SamplingDefaults default_parameters = {};
   bool has_default_parameters = false;
-  bool image = false;          // true: an image generation pipeline
-  bool audio = false;          // true: a chat model that takes audio (P4)
-  bool speech = false;         // true: a speech synthesis pipeline
+  bool image = false;   // true: an image generation pipeline
+  bool audio = false;   // true: a chat model that takes audio (P4)
+  bool speech = false;  // true: a speech synthesis pipeline
   std::vector<std::string> speech_voices = {};
   std::uint32_t speech_sample_rate = 0;
   bool transcription = false;  // true: an audio transcription pipeline
   bool translation = false;
   bool word_times = false;
   bool segment_times = false;
-  bool video = false;          // true: a video generation pipeline
-  bool decision = false;       // true: a schema decision (/v1/systemone) pipeline
+  bool video = false;     // true: a video generation pipeline
+  bool decision = false;  // true: a schema decision (/v1/systemone) pipeline
   bool rerank = false;
   bool moderation = false;
   bool embedding = false;  // true: an embedding (/v1/embeddings) pipeline

@@ -269,6 +269,77 @@ void Server::BindFiles(Parse& parse) {
     return f->Read(*memory, charge, true);
   };
 }
+std::expected<chat::MessagePart, Error> ParseVisualPart(const base::json::Value& part,
+                                                        const std::string& where, bool video,
+                                                        RequestMemory* memory,
+                                                        MemoryCharge& charge) {
+  const auto field = video ? "video_url" : "image_url";
+  auto media = part.find(field);
+  auto id = part.find("file_id");
+  auto level = part.find("detail");
+  std::string_view url;
+  if (media && media->is_object()) {
+    if (auto nested = media->find("file_id"); nested && !nested->is_null()) {
+      if (id && !id->is_null()) return detail::Bad("ambiguous file_id", where);
+      id = nested;
+    }
+    if (auto nested = media->find("detail"); nested && !nested->is_null()) {
+      if (level && !level->is_null() &&
+          (!level->is_string() || !nested->is_string() || level->string() != nested->string()))
+        return detail::Bad("conflicting detail", where);
+      level = nested;
+    }
+    if (auto value = media->find("url"); value && value->is_string()) url = value->string();
+  } else if (media && media->is_string())
+    url = media->string();
+  auto fit = chat::ImageDetail::kAuto;
+  if (level && !level->is_null()) {
+    const auto value = level->is_string() ? level->string() : std::string_view{};
+    if (value == "low")
+      fit = chat::ImageDetail::kLow;
+    else if (value == "high")
+      fit = chat::ImageDetail::kHigh;
+    else if (value != "auto") {
+      auto path = where;
+      if (media && media->is_object() && media->find("detail")) path += std::string(".") + field;
+      path += ".detail";
+      return detail::Bad(path + " must be auto, low or high", path);
+    }
+  }
+  if (id && !id->is_null()) {
+    if (!url.empty() || !id->is_string())
+      return detail::Bad("invalid or ambiguous file_id and url", where);
+    if (!video) return FileImage(id->string(), charge, fit);
+    auto file = FileScope::Read(id->string(), charge);
+    if (!file) return std::unexpected(file.error());
+    const auto& data = file->data;
+    if (data.empty() || data.size() > chat::MediaIntakeBounds{}.max_video_bytes)
+      return detail::Bad("invalid video file size", where);
+    const auto encoded = (data.size() + 2) / 3 * 4;
+    if (memory && !charge.Add(*memory, encoded))
+      return std::unexpected(MemoryRefusal(*memory, encoded, "encoded video file"));
+    // The serving decoder validates the container from the bytes, as for inline video.
+    return chat::VideoPart{.media_type = "video/mp4",
+                           .source = base::Base64Encode(
+                               {reinterpret_cast<const std::uint8_t*>(data.data()), data.size()}),
+                           .detail = fit};
+  }
+  if (url.empty()) return detail::Bad(where + " requires a url or file_id", where + "." + field);
+  const auto bound = url.size() * 3 / 4 + 64;
+  if (memory && !charge.Add(*memory, bound))
+    return std::unexpected(MemoryRefusal(*memory, bound, "visual content part"));
+  const chat::MediaIntakeBounds limits;
+  auto parsed =
+      chat::ParseMediaSource(url, video ? "video/mp4" : "image/png",
+                             video ? limits.max_video_bytes : limits.max_image_bytes, false);
+  if (!parsed) return detail::Bad(where + "." + field + ": " + parsed.error(), where + "." + field);
+  if (video)
+    return chat::VideoPart{
+        .media_type = std::move(parsed->media_type), .source = std::string(url), .detail = fit};
+  return chat::ImagePart{
+      .media_type = std::move(parsed->media_type), .source = std::string(url), .detail = fit};
+}
+
 std::expected<chat::ImagePart, Error> FileImage(std::string_view id, MemoryCharge& charge,
                                                 chat::ImageDetail detail) {
   auto f = FileScope::Read(id, charge);

@@ -65,7 +65,9 @@
 #include "config/node_config.h"
 #include "model/image_pipeline.h"
 #include "platform/interfaces.h"
+#include "runtime/api_files.h"
 #include "runtime/api_openapi.h"
+#include "runtime/api_responses.h"
 #include "runtime/api_server.h"
 #include "runtime/api_server_internal.h"
 #include "runtime/binding.h"
@@ -3300,6 +3302,7 @@ struct FakeRetention {
 class FakeBackend final : public api::Backend {
  public:
   std::atomic<bool> saw_partial{false}, saw_no_retain{false};
+  std::vector<api::ServiceTier> tiers;
   std::atomic<bool> saw_background{false}, recalled{false};
   rt::FitMemo file_memo;
   // The node's diagnostics (M6 D1): the query asked last and the priorities
@@ -3363,20 +3366,6 @@ class FakeBackend final : public api::Backend {
     }
     r.Finish(id, request);
     return api::Completion{.completion_tokens = 1, .cached_tokens = 0, .stopped = true};
-  }
-
-  struct Profile {
-    std::string model;
-    bool fast = false;
-    std::optional<bool> thinking;
-    std::optional<std::string> effort;
-    std::optional<std::uint32_t> budget;
-  };
-  std::mutex profile_mutex;
-  Profile profile;
-  Profile LastProfile() {
-    const std::scoped_lock lock(profile_mutex);
-    return profile;
   }
 
   std::optional<std::vector<api::ModelInfo>> custom_models;
@@ -3498,12 +3487,8 @@ class FakeBackend final : public api::Backend {
   }
   std::expected<api::Completion, api::Error> Complete(const api::ChatRequest& request,
                                                       api::Exchange& exchange) override {
-    if (custom_models) {
-      const std::scoped_lock lock(profile_mutex);
-      profile = {request.model, request.fast_mode, request.enable_thinking,
-                 request.reasoning_effort, request.thinking_budget_tokens};
-    }
-    if (request.background_priority) saw_background = true;
+    tiers.push_back(request.tier);
+    if (request.tier == api::ServiceTier::kBackground) saw_background = true;
     if (request.retain == llmp::runtime::RetainMode::kNoRetain) saw_no_retain = true;
     for (const auto& m : request.messages)
       if (m.role == api::Role::kAssistant && !m.content.parts() && m.content.text() == "partial")
@@ -3743,12 +3728,6 @@ class FakeBackend final : public api::Backend {
 
   std::expected<api::Completion, api::Error> Complete(const api::CompletionRequest& request,
                                                       api::Exchange& exchange) override {
-    if (custom_models) {
-      const std::scoped_lock lock(profile_mutex);
-      const auto& options = request.options;
-      profile = {options.model, options.fast_mode && options.tier == api::ServiceTier::kFast,
-                 options.enable_thinking, options.reasoning_effort, options.thinking_budget_tokens};
-    }
     literal_limit.store(request.options.max_tokens.value_or(0));
     ++literal_calls;
     if (std::ranges::any_of(request.token_ids, [](std::int32_t id) { return id >= 10; })) {
@@ -4450,6 +4429,7 @@ class FakeCooperative final : public api::CooperativeBackend {
     }
     {
       const std::scoped_lock lock(start_log_mutex);
+      tiers.push_back(request.options.tier);
       start_log.push_back(request.options.model + (request.resume != nullptr ? "+" : ""));
     }
     return std::unique_ptr<Work>(std::move(work));
@@ -4603,6 +4583,7 @@ class FakeCooperative final : public api::CooperativeBackend {
   std::atomic<bool> concurrent_tiny{false};
   std::atomic<unsigned> mixed_units{0};  // units whose work spans both models
   // Every started work's model, in order ("+": a continuation's).
+  std::vector<api::ServiceTier> tiers;
   std::mutex start_log_mutex;
   std::vector<std::string> start_log;
   std::vector<std::string> StartLog() {
@@ -5022,219 +5003,6 @@ TEST_F(ServerTest, InspectionScreensHostAndBodyBeforeParsing) {
   }
 }
 
-TEST_F(ServerTest, FastCompanionReplaysSignedReasoning) {
-  Stop();
-  backend_.custom_models = {{.name = "alpha", .verified_fast_profile = true}, {.name = "beta"}};
-  Start({});
-  for (std::string_view path : {"/v1/chat/completions", "/v1/messages", "/v1/responses"}) {
-    SCOPED_TRACE(path);
-    const bool responses = path == "/v1/responses";
-    const bool messages = path == "/v1/messages";
-    const auto first = Exchange(PostPath(
-        path,
-        responses
-            ? R"({"model":"alpha-fast","input":"hi"})"
-            : R"({"model":"alpha-fast","max_tokens":64,"messages":[{"role":"user","content":"hi"}]})"));
-    const std::string marker = R"("signature":")";
-    const auto pos = first.find(marker);
-    ASSERT_NE(pos, std::string::npos) << first;
-    const auto begin = pos + marker.size();
-    const auto signature = first.substr(begin, first.find('"', begin) - begin);
-    ASSERT_FALSE(signature.empty());
-    for (std::string_view model : {"alpha-fast", "alpha", "beta"}) {
-      auto body = std::format(R"({{"model":"{}",)", model);
-      if (responses) {
-        body += R"("input":[{"type":"reasoning","text":"hmm","signature":")" + signature +
-                R"("},{"role":"assistant","content":"hi"},{"role":"user","content":"next"}]})";
-      } else {
-        body +=
-            R"("max_tokens":64,"messages":[{"role":"user","content":"hi"},{"role":"assistant",)";
-        body +=
-            messages
-                ? R"("content":[{"type":"thinking","thinking":"hmm","signature":")" + signature +
-                      R"("},{"type":"text","text":"hi"}])"
-                : R"("content":"hi","reasoning_details":[{"type":"reasoning.text","text":"hmm","signature":")" +
-                      signature + R"("}])";
-        body += R"(},{"role":"user","content":"next"}]})";
-      }
-      const auto replay = Exchange(PostPath(path, body));
-      EXPECT_THAT(replay, StartsWith(model == "beta" ? "HTTP/1.1 400" : "HTTP/1.1 200")) << replay;
-    }
-  }
-}
-
-TEST_F(ServerTest, FastCompanionLiteralRoutes) {
-  Stop();
-  const std::string base(api::kMaxModelBytes, 'a');
-  backend_.custom_models = {{.name = base, .verified_fast_profile = true, .fim = true}};
-  Start({});
-  for (std::string_view path :
-       {"/api/generate", "/v1/completions", "/v1/fim/completions", "/infill"}) {
-    auto body = std::format(R"({{"model":"{}-fast",)", base);
-    if (path == "/infill")
-      body += R"("input_prefix":"hi","input_suffix":"!"})";
-    else if (path == "/v1/fim/completions")
-      body += R"("prompt":"hi","suffix":"!"})";
-    else if (path == "/api/generate")
-      body += R"("prompt":"hi","raw":true,"stream":false})";
-    else
-      body += R"("prompt":"hi"})";
-    const auto before = backend_.literal_calls.load();
-    const auto reply = Exchange(PostPath(path, body));
-    ASSERT_THAT(reply, StartsWith("HTTP/1.1 200")) << path << reply;
-    EXPECT_EQ(backend_.literal_calls.load(), before + 1);
-    EXPECT_EQ(backend_.LastProfile().model, base);
-    EXPECT_TRUE(backend_.LastProfile().fast);
-  }
-}
-
-TEST_F(ServerTest, CompanionCatalogTracksAliasReloadAndKeepsModerationDefault) {
-  Stop();
-  backend_.custom_models = {{.name = "alpha", .verified_fast_profile = true, .moderation = true},
-                            {.name = "beta-fast", .verified_fast_profile = true}};
-  Start({});
-  EXPECT_FALSE(Get("/v1/models").contains("beta-fast-fast"));
-  EXPECT_THAT(Get("/llmp/v1/discovery"), HasSubstr(R"("model_count":2)"));
-  EXPECT_THAT(Exchange(PostPath("/v1/moderations", R"({"input":"x"})")),
-              HasSubstr(R"("model":"alpha")"));
-  for (bool collision : {true, false}) {
-    api::Server::DynamicOptions next;
-    next.model_aliases.emplace();
-    if (collision) next.model_aliases->emplace("alpha-fast", "beta-fast");
-    server_->ReloadDynamicOptions(std::move(next));
-    ASSERT_TRUE(
-        WaitFor([&] { return Get("/v1/models").contains(R"("id":"alpha-fast")") != collision; }));
-    const auto reply =
-        Exchange(Post(R"({"model":"alpha-fast","messages":[{"role":"user","content":"hi"}]})"));
-    ASSERT_THAT(reply, StartsWith("HTTP/1.1 200")) << reply;
-    EXPECT_EQ(backend_.LastProfile().model, collision ? "beta-fast" : "alpha");
-    EXPECT_EQ(backend_.LastProfile().fast, !collision);
-  }
-}
-
-TEST_F(ServerTest, FastModeRequiresVerifiedProfileAndPreservesThinking) {
-  for (bool eligible : {false, true}) {
-    Stop();
-    backend_.custom_models = {{.name = "alpha", .verified_fast_profile = eligible}};
-    Start({});
-    for (auto path : {"/v1/models", "/llmp/v1/models", "/llmp/v1/discovery",
-                      "/llmp/v1/client-config?client=hermes"}) {
-      const auto listing = Get(path);
-      ASSERT_THAT(listing, StartsWith("HTTP/1.1 200")) << listing;
-      if (!eligible || std::string_view(path).ends_with("/models")) {
-        EXPECT_EQ(listing.contains("alpha-fast"), eligible) << listing;
-      }
-      if (!std::string_view(path).contains("client-config")) {
-        EXPECT_THAT(listing, HasSubstr(std::format(R"("fast_mode":{})", eligible)));
-      }
-    }
-    for (bool stream : {false, true}) {
-      for (auto path : {"/v1/chat/completions", "/v1/responses", "/v1/messages"}) {
-        const bool messages = std::string_view(path) == "/v1/messages";
-        const bool responses = std::string_view(path) == "/v1/responses";
-        const auto send = [&](std::string_view model, std::string_view value, bool beta = false) {
-          auto body = std::format(R"({{"model":"{}","stream":{},)", model, stream);
-          body +=
-              responses ? R"("input":"hi",)" : R"("messages":[{"role":"user","content":"hi"}],)";
-          if (messages) {
-            body +=
-                R"("max_tokens":2048,"thinking":{"type":"enabled","budget_tokens":1024},"output_config":{"effort":"high"},"speed":)";
-          } else {
-            if (!responses) body += R"("enable_thinking":false,"reasoning_effort":"low",)";
-            body += R"("service_tier":)";
-          }
-          body += value;
-          body += "}";
-          return Exchange(
-              PostPath(path, body, beta ? "anthropic-beta: fast-mode-2026-02-01\r\n" : ""));
-        };
-        for (auto invalid :
-             {"1", "false", "{}", R"("unknown")", messages ? R"("priority")" : R"("standard")"})
-          EXPECT_THAT(send("alpha", invalid), StartsWith("HTTP/1.1 400")) << path << invalid;
-        const auto baseline = send("alpha", "null");
-        ASSERT_THAT(baseline, StartsWith("HTTP/1.1 200")) << baseline;
-        if (messages) {
-          EXPECT_FALSE(baseline.contains(R"("speed":)"));
-        }
-        const auto standard = backend_.LastProfile();
-        EXPECT_FALSE(standard.fast);
-        if (messages) {
-          EXPECT_EQ(standard.thinking, true);
-          EXPECT_EQ(standard.effort, "high");
-          EXPECT_EQ(standard.budget, 1024U);
-        }
-        for (std::string_view value : {R"("fast")", R"("standard")", R"("priority")", R"("flex")",
-                                       R"("auto")", R"("default")", R"("scale")"}) {
-          if (value != R"("fast")" && messages != (value == R"("standard")")) continue;
-          const bool priority = value == R"("priority")";
-          const bool active = eligible && (priority || value == R"("fast")");
-          const auto raw = send("alpha", value);
-          ASSERT_THAT(raw, StartsWith("HTTP/1.1 200")) << raw;
-          auto seen = backend_.LastProfile();
-          EXPECT_EQ(seen.fast, active);
-          EXPECT_EQ(seen.thinking, standard.thinking);
-          EXPECT_EQ(seen.effort, standard.effort);
-          EXPECT_EQ(seen.budget, standard.budget);
-          const auto echo =
-              messages ? std::format(R"("speed":"{}")", active ? "fast" : "standard")
-                       : std::format(R"("service_tier":"{}")",
-                                     active ? (priority ? "priority" : "fast") : "default");
-          EXPECT_THAT(raw, HasSubstr(echo)) << raw;
-          EXPECT_THAT(raw, HasSubstr(std::format(
-                               R"("llmp":{{"service_tier":"{}","fast_mode":{})",
-                               active ? (priority ? "priority" : "fast") : "default", active)))
-              << raw;
-          if (stream) {
-            EXPECT_NE(raw.find(echo), raw.rfind(echo)) << raw;
-          }
-        }
-        if (messages) {
-          const auto beta = send("alpha", R"("fast")", true);
-          EXPECT_THAT(beta, HasSubstr(eligible ? R"("speed":"fast")" : R"("speed":"standard")"));
-          EXPECT_EQ(backend_.LastProfile().fast, eligible);
-        }
-        const auto alias = send("alpha-fast", "null");
-        if (!eligible) {
-          EXPECT_THAT(alias, StartsWith("HTTP/1.1 404"));
-          continue;
-        }
-        EXPECT_THAT(alias, HasSubstr(messages ? R"("speed":"fast")" : R"("service_tier":"fast")"));
-        const auto seen = backend_.LastProfile();
-        EXPECT_TRUE(seen.fast);
-        EXPECT_EQ(seen.model, "alpha");
-        EXPECT_EQ(seen.thinking, standard.thinking);
-        EXPECT_EQ(seen.effort, standard.effort);
-        EXPECT_EQ(seen.budget, standard.budget);
-      }
-    }
-  }
-}
-
-TEST_F(ServerTest, FastCompanionsRouteAcrossAdaptersAndRespectExplicitIds) {
-  Stop();
-  backend_.custom_models = {{.name = "alpha", .verified_fast_profile = true},
-                            {.name = "other", .verified_fast_profile = true},
-                            {.name = "other-fast"}};
-  Start({});
-  for (const auto& request :
-       {PostPath(
-            "/api/chat",
-            R"({"model":"alpha-fast","stream":false,"messages":[{"role":"user","content":"hi"}]})"),
-        PostPath("/api/generate", R"({"model":"alpha-fast","stream":false,"prompt":"hi"})"),
-        PostPath("/v1beta/models/alpha-fast:generateContent",
-                 R"({"contents":[{"role":"user","parts":[{"text":"hi"}]}]})")}) {
-    const auto raw = Exchange(request);
-    ASSERT_THAT(raw, StartsWith("HTTP/1.1 200")) << raw;
-    EXPECT_TRUE(backend_.LastProfile().fast);
-    EXPECT_EQ(backend_.LastProfile().model, "alpha");
-  }
-  const auto raw =
-      Exchange(Post(R"({"model":"other-fast","messages":[{"role":"user","content":"hi"}]})"));
-  EXPECT_THAT(raw, HasSubstr(R"("service_tier":"default")"));
-  EXPECT_EQ(backend_.LastProfile().model, "other-fast");
-  EXPECT_FALSE(backend_.LastProfile().fast);
-}
-
 TEST_F(ServerTest, InspectionUsesLiteralBosPolicyAndRejectsInvalidTokens) {
   auto raw = Exchange(RoutedPost("/tokenize", R"({"model":"alpha","prompt":"Hi"})"));
   ASSERT_THAT(raw, StartsWith("HTTP/1.1 200")) << raw;
@@ -5457,11 +5225,54 @@ TEST_F(ServerTest, RealtimeComposedAudio) {
   EXPECT_EQ(backend_.transcribe_audio_calls.load(), 1);
   (void)::close(fd);
 }
-TEST_F(ServerTest, RealtimeAbsentAudioAndFastAlias) {
+TEST_F(ServerTest, ConfiguredAliasReplaysSignedReasoning) {
   Stop();
-  backend_.custom_models = {{.name = "alpha", .verified_fast_profile = true}};
+  backend_.custom_models = {{.name = "alpha"}, {.name = "beta"}};
   api::ServerOptions options;
-  options.model_aliases = {{"alias", "alpha-fast"}};
+  options.model_aliases = {{"alias", "alpha"}};
+  Start(options);
+  for (std::string_view path : {"/v1/chat/completions", "/v1/messages", "/v1/responses"}) {
+    SCOPED_TRACE(path);
+    const bool responses = path == "/v1/responses";
+    const bool messages = path == "/v1/messages";
+    const auto first = Exchange(PostPath(
+        path,
+        responses
+            ? R"({"model":"alias","input":"hi"})"
+            : R"({"model":"alias","max_tokens":64,"messages":[{"role":"user","content":"hi"}]})"));
+    const std::string marker = R"("signature":")";
+    const auto pos = first.find(marker);
+    ASSERT_NE(pos, std::string::npos) << first;
+    const auto begin = pos + marker.size();
+    const auto signature = first.substr(begin, first.find('"', begin) - begin);
+    ASSERT_FALSE(signature.empty());
+    for (std::string_view model : {"alias", "alpha", "beta"}) {
+      auto body = std::format(R"({{"model":"{}",)", model);
+      if (responses) {
+        body += R"("input":[{"type":"reasoning","text":"hmm","signature":")" + signature +
+                R"("},{"role":"assistant","content":"hi"},{"role":"user","content":"next"}]})";
+      } else {
+        body +=
+            R"("max_tokens":64,"messages":[{"role":"user","content":"hi"},{"role":"assistant",)";
+        body +=
+            messages
+                ? R"("content":[{"type":"thinking","thinking":"hmm","signature":")" + signature +
+                      R"("},{"type":"text","text":"hi"}])"
+                : R"("content":"hi","reasoning_details":[{"type":"reasoning.text","text":"hmm","signature":")" +
+                      signature + R"("}])";
+        body += R"(},{"role":"user","content":"next"}]})";
+      }
+      const auto replay = Exchange(PostPath(path, body));
+      EXPECT_THAT(replay, StartsWith(model == "beta" ? "HTTP/1.1 400" : "HTTP/1.1 200")) << replay;
+    }
+  }
+}
+
+TEST_F(ServerTest, RealtimeAbsentAudioAndAlias) {
+  Stop();
+  backend_.custom_models = {{.name = "alpha"}};
+  api::ServerOptions options;
+  options.model_aliases = {{"alias", "alpha"}};
   Start(options);
   int fd = Connect(RealtimeHandshake("%61lias"));
   RealtimeOpen(fd);
@@ -5471,8 +5282,6 @@ TEST_F(ServerTest, RealtimeAbsentAudioAndFastAlias) {
   RealtimeUser(fd, "hello");
   EXPECT_THAT(RealtimeResponse(fd, R"(["audio"])"), HasSubstr("audio_output_unavailable"));
   EXPECT_THAT(RealtimeResponse(fd), HasSubstr("response.done"));
-  EXPECT_EQ(backend_.LastProfile().model, "alpha");
-  EXPECT_TRUE(backend_.LastProfile().fast);
   (void)::close(fd);
 }
 TEST_F(ServerTest, RealtimeBargeInAndDisconnect) {
@@ -5736,8 +5545,9 @@ TEST_F(ServerTest, WebSocketResponsesPersistentTurns) {
   ASSERT_TRUE(llmp::runtime::http::WriteAll(fd, ClientFrame(1, "{}")));
   EXPECT_THAT(ReadFrame(fd, 1), HasSubstr(R"("type":"error")"));
   for (auto input : {"one", "two"}) {
-    const auto body =
-        std::format(R"({{"type":"response.create","model":"alpha","input":"{}"}})", input);
+    const auto body = std::format(
+        R"({{"type":"response.create","model":"alpha","service_tier":"priority","input":"{}"}})",
+        input);
     ASSERT_TRUE(llmp::runtime::http::WriteAll(fd, ClientFrame(1, body.substr(0, 4), false) +
                                                       ClientFrame(9, "hello") +
                                                       ClientFrame(0, body.substr(4))));
@@ -5749,6 +5559,7 @@ TEST_F(ServerTest, WebSocketResponsesPersistentTurns) {
       ASSERT_THAT(event, StartsWith("{")) << event;
       delta |= event.contains("response.output_text.delta");
       done = event.contains("response.completed");
+      if (done) EXPECT_THAT(event, HasSubstr(R"("service_tier":"priority")"));
     }
     EXPECT_TRUE(delta);
     EXPECT_TRUE(done);
@@ -7202,12 +7013,13 @@ TEST_F(ServerTest, KeepsStreamsAliveWhileTheyWait) {
   Start(options);
   const int running = Connect(Post(Chat("block")));
   WaitStarted();
-  const int waiting = Connect(Post(Chat("second", R"(,"stream":true)")));
+  const int waiting = Connect(Post(Chat("second", R"(,"stream":true,"service_tier":"priority")")));
   std::string early;
   const std::string heard = ReadUntil(waiting, early, ": keepalive\n\n");
   EXPECT_THAT(heard, AllOf(StartsWith("HTTP/1.1 200 OK"), HasSubstr("text/event-stream"),
                            HasSubstr(R"("delta":{"role":"assistant","content":""})"),
                            HasSubstr(": keepalive\n\n"), Not(HasSubstr("second"))));
+  EXPECT_THAT(heard, HasSubstr(R"("service_tier":"priority")"));
   backend_.release.store(true);
   std::string pending;
   EXPECT_THAT(ReadResponse(running, pending), StartsWith("HTTP/1.1 200 OK"));
@@ -8442,6 +8254,159 @@ TEST_F(ServerTest, EachRequestsBreakdownAddsUpToItsWallTime) {
 // client's hint: an interactive request for another model pauses a
 // background cohort after the minimum run, long before the quantum.
 constexpr std::string_view kAuxiliary = "x-claude-code-request-class: auxiliary\r\n";
+TEST_F(ServerTest, OpenAiServiceTierReportsAdmissionForEveryEnvelope) {
+  for (bool capped : {false, true}) {
+    Stop();
+    api::ServerOptions options;
+    if (capped) options.background_models = {"alpha"};
+    Start(options);
+    for (bool responses : {false, true}) {
+      auto send = [&](std::string fields) {
+        if (responses)
+          return Exchange(
+              PostPath("/v1/responses", R"({"model":"alpha","input":"hi")" + fields + "}"));
+        return Exchange(Post(Chat("hi", fields)));
+      };
+      for (const auto& [tier, actual] : std::map<std::string, std::string>{{"", "default"},
+                                                                           {"auto", "default"},
+                                                                           {"default", "default"},
+                                                                           {"scale", "priority"},
+                                                                           {"priority", "priority"},
+                                                                           {"flex", "flex"}}) {
+        for (bool stream : {false, true}) {
+          auto fields = std::format(R"(,"stream":{})", stream);
+          if (!tier.empty()) fields += R"(,"service_tier":")" + tier + "\"";
+          auto reply = send(fields);
+          ASSERT_THAT(reply, StartsWith("HTTP/1.1 200")) << reply;
+          const auto expected = std::format(R"("service_tier":"{}")", capped ? "flex" : actual);
+          std::size_t count = 0;
+          for (auto at = reply.find("\"service_tier\""); at != std::string::npos;
+               at = reply.find("\"service_tier\"", at + 1)) {
+            EXPECT_EQ(reply.substr(at, expected.size()), expected) << reply;
+            ++count;
+          }
+          EXPECT_GE(count, stream ? 2U : 1U) << reply;
+        }
+      }
+      EXPECT_THAT(
+          send(R"(,"service_tier":null)"),
+          AllOf(StartsWith("HTTP/1.1 200"),
+                HasSubstr(capped ? R"("service_tier":"flex")" : R"("service_tier":"default")")));
+      for (auto invalid : {R"("fast")", R"("other")", "false", "123"})
+        EXPECT_THAT(send(std::string(R"(,"service_tier":)") + invalid), StartsWith("HTTP/1.1 400"));
+    }
+  }
+}
+
+TEST_F(ServerTest, ServiceTierOrdersFreshRequestsAndCohortJoins) {
+  for (bool cohort : {false, true}) {
+    if (cohort) {
+      StartCooperative();
+      cooperative_->pause_units = true;
+    }
+    const int first = Connect(Post(Chat(cohort ? "first" : "block")));
+    ASSERT_TRUE(WaitFor(
+        [&] { return cohort ? cooperative_->advances.load() != 0 : backend_.started.load(); }));
+    std::vector<int> sockets{first};
+    for (auto tier : {"flex", "default", "priority"}) {
+      sockets.push_back(Connect(Post(Chat("hi", std::format(R"(,"service_tier":"{}")", tier)))));
+      ASSERT_TRUE(WaitFor([&] { return server_->coalesce_state().queued == sockets.size() - 1; }));
+    }
+    if (cohort)
+      cooperative_->release = true;
+    else
+      backend_.release = true;
+    for (int fd : sockets) {
+      std::string pending;
+      EXPECT_THAT(ReadResponse(fd, pending), StartsWith("HTTP/1.1 200"));
+      (void)::close(fd);
+    }
+    Stop();
+    using enum api::ServiceTier;
+    EXPECT_THAT(cohort ? cooperative_->tiers : backend_.tiers,
+                ::testing::ElementsAre(kInteractive, kPriority, kInteractive, kBackground));
+    if (cohort) EXPECT_GT(cooperative_->peak.load(), 1U);
+  }
+}
+
+TEST(ChatRequest, VisualDetailSurvivesUrlsAndFiles) {
+  using namespace llmp::chat;
+  api::FileReader files = [](std::string_view id,
+                             rt::MemoryCharge&) -> std::expected<api::Upload, api::Error> {
+    return api::Upload{"", "", id == "image" ? std::string("\x89PNG\r\n\x1a\n") : "video bytes"};
+  };
+  api::FileScope scope(files);
+  for (bool responses : {false, true})
+    for (bool video : {false, true}) {
+      const std::string kind = video ? "video" : "image";
+      const std::string type = responses ? "input_" + kind : kind + "_url";
+      auto parse = [&](std::string source) {
+        auto message =
+            std::format(R"({{"role":"user","content":[{{"type":"{}",{}}}]}})", type, source);
+        auto body = std::format(R"({{"model":"alpha","{}":[{}]}})",
+                                responses ? "input" : "messages", message);
+        return responses ? api::ParseResponsesRequest(body) : api::ParseChatRequest(body);
+      };
+      for (auto source :
+           {std::format(R"("detail":null,"{}_url":{{"url":"AA==","detail":"low"}})", kind),
+            std::format(R"("{}_url":"AA==","detail":"low")", kind),
+            std::format(R"("{}_url":{{"file_id":"{}","detail":"low"}})", kind, kind),
+            std::format(R"("file_id":"{}","detail":"low")", kind)}) {
+        auto req = parse(source);
+        ASSERT_TRUE(req) << req.error().message;
+        auto& part = req->messages.front().content.parts()->front();
+        EXPECT_EQ(video ? std::get<VideoPart>(part).detail : std::get<ImagePart>(part).detail,
+                  ImageDetail::kLow);
+      }
+      for (auto source : {std::format(R"("{}_url":{{"url":"AA==","detail":null}})", kind),
+                          std::format(R"("{}_url":{{"file_id":null}},"file_id":"{}","detail":null)",
+                                      kind, kind)}) {
+        auto req = parse(source);
+        ASSERT_TRUE(req) << req.error().message;
+        const auto& part = req->messages.front().content.parts()->front();
+        EXPECT_EQ(video ? std::get<VideoPart>(part).detail : std::get<ImagePart>(part).detail,
+                  ImageDetail::kAuto);
+      }
+      for (auto invalid : {R"("tiny")", "0"}) {
+        for (auto source : {std::format(R"("{}_url":{{"url":"AA==","detail":{}}})", kind, invalid),
+                            std::format(R"("file_id":"{}","detail":{})", kind, invalid)}) {
+          auto req = parse(source);
+          ASSERT_FALSE(req);
+          EXPECT_EQ(req.error().status, 400);
+        }
+      }
+    }
+}
+
+TEST(ChatRequest, ToolResultImagePreservesDetail) {
+  auto req = api::ParseResponsesRequest(R"({"model":"alpha","input":[
+    {"type":"function_call","name":"read","arguments":"{}","call_id":"a"},
+    {"type":"function_call_output","call_id":"a","output":[
+    {"type":"input_image","image_url":{"url":"data:image/png;base64,AA==","detail":"low"}}]}]})");
+  ASSERT_TRUE(req) << req.error().message;
+  const auto* parts = req->messages.back().content.parts();
+  ASSERT_NE(parts, nullptr);
+  ASSERT_FALSE(parts->empty());
+  ASSERT_TRUE(std::holds_alternative<llmp::chat::ImagePart>(parts->front()));
+  EXPECT_EQ(std::get<llmp::chat::ImagePart>(parts->front()).detail, llmp::chat::ImageDetail::kLow);
+}
+
+TEST_F(ServerTest, PriorityPausesInteractiveBeforeTheQuantum) {
+  api::ServerOptions options;
+  options.switching = {.quantum = std::chrono::seconds(30)};
+  StartCooperative(options);
+  const int interactive = Connect(Post(Chat("long", R"(,"max_tokens":300)")));
+  ASSERT_TRUE(WaitFor([&] { return cooperative_->advances.load() != 0; }));
+  EXPECT_THAT(Exchange(Post(Chat("substitute", R"(,"service_tier":"priority")", "tiny"))),
+              StartsWith("HTTP/1.1 200 "));
+  EXPECT_EQ(cooperative_->yielded.load(), 1U);
+  std::string pending;
+  EXPECT_THAT(ReadResponse(interactive, pending),
+              AllOf(StartsWith("HTTP/1.1 200 "), HasSubstr(R"("completion_tokens":300)")));
+  (void)::close(interactive);
+  EXPECT_FALSE(cooperative_->early_destruction.load());
+}
+
 TEST_F(ServerTest, AnInteractiveRequestPausesABackgroundCohortBeforeTheQuantum) {
   api::ServerOptions options;
   options.switching = {.quantum = std::chrono::seconds(30)};
@@ -10587,8 +10552,9 @@ TEST_F(ServerTest, FilesImageReplayAndInterrogation) {
       Upload(std::string_view(reinterpret_cast<const char*>(png->data()), png->size()), "vision"),
       "id");
   auto image = [&](std::string key) {
-    return std::format(R"({{"type":"image_url","image_url":{{"file_id":{}}}}})",
-                       api::detail::Quoted(key));
+    return std::format(
+        R"({{"type":"image_url","detail":null,"image_url":{{"file_id":{},"detail":null}}}})",
+        api::detail::Quoted(key));
   };
   auto send = [&](std::string key, std::string extra = "") {
     return Exchange(
@@ -10604,7 +10570,7 @@ TEST_F(ServerTest, FilesImageReplayAndInterrogation) {
   auto response = Exchange(PostPath(
       "/v1/responses",
       std::format(
-          R"({{"model":"alpha","input":[{{"role":"user","content":[{{"type":"input_image","file_id":"{}"}}]}}]}})",
+          R"({{"model":"alpha","input":[{{"role":"user","content":[{{"type":"input_image","file_id":"{}","image_url":{{"file_id":null}},"detail":null}}]}}]}})",
           id)));
   EXPECT_THAT(response, StartsWith("HTTP/1.1 200")) << response;
   EXPECT_THAT(
@@ -10620,7 +10586,7 @@ TEST_F(ServerTest, BatchResultsAndValidation) {
   auto line = [](std::string text) {
     return std::format(
                R"({{"custom_id":"{}","method":"POST","url":"/v1/chat/completions","body":{}}})",
-               text, Chat(text)) +
+               text, Chat(text, R"(,"service_tier":"priority")")) +
            "\n";
   };
   auto input = FieldOf(Upload(line("ok") + line("fail") + "\r\n  \n", "batch"), "id");
@@ -10634,7 +10600,7 @@ TEST_F(ServerTest, BatchResultsAndValidation) {
   EXPECT_TRUE(backend_.saw_background.load());
   EXPECT_THAT(Get("/v1/batches"), HasSubstr(id));
   EXPECT_THAT(Get("/v1/files/" + FieldOf(result, "output_file_id") + "/content"),
-              HasSubstr(R"("custom_id":"ok")"));
+              AllOf(HasSubstr(R"("custom_id":"ok")"), HasSubstr(R"("service_tier":"flex")")));
   EXPECT_THAT(Get("/v1/files/" + FieldOf(result, "error_file_id") + "/content"),
               HasSubstr("context_length_exceeded"));
   EXPECT_THAT(BatchPost(input, "/v1/files"), StartsWith("HTTP/1.1 400"));
@@ -10731,7 +10697,7 @@ TEST_F(ServerTest, BatchDoesNotDrainInteractiveCohort) {
   EXPECT_THAT(Get(path), HasSubstr("in_progress"));
   int second = Connect(Post(Chat("b", R"(,"stream":true)"), "llmp-progress: true\r\n"));
   std::string data;
-  EXPECT_THAT(ReadUntil(second, data, R"("position":2)"), HasSubstr(R"("position":2)"));
+  EXPECT_THAT(ReadUntil(second, data, R"("position":1)"), HasSubstr(R"("position":1)"));
   cooperative_->release.store(true);
   EXPECT_THAT(ReadUntil(second, data, "data: [DONE]"), HasSubstr("data: [DONE]"));
   EXPECT_EQ(cooperative_->peak.load(), 2U);
@@ -15700,15 +15666,6 @@ TEST_F(ServerTest, LlmsTxtAndOpenApi31SchemaCoverAllRoutes) {
   ASSERT_TRUE(root.find("paths")->is_object());
   const auto paths = *root.find("paths");
   const auto schemas = *root.find("components")->find("schemas");
-  for (auto schema : {"ChatCompletionRequest", "ResponsesRequest"}) {
-    const auto props = *schemas.find(schema)->find("properties");
-    ASSERT_TRUE(props.find("service_tier"));
-    EXPECT_EQ(props.find("service_tier")->find("enum")->size(), 7U);
-    EXPECT_EQ(props.find("service_tier")->find("enum")->at(3).string(), "scale");
-  }
-  const auto message_props = *schemas.find("MessagesRequest")->find("properties");
-  ASSERT_TRUE(message_props.find("speed"));
-  EXPECT_EQ(message_props.find("speed")->find("enum")->size(), 3U);
   const auto controls = *schemas.find("GenerationControls")->find("properties");
   EXPECT_TRUE(controls.find("logit_bias").has_value());
   EXPECT_TRUE(controls.find("typical_p").has_value());

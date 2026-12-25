@@ -177,66 +177,22 @@ std::expected<chat::Content, Error> Content(const json::Value& content, const st
         return Bad(where + ".text must be a string", where + ".text");
       }
       text.emplace_back(chat::TextPart{std::string(piece->string())});
-    } else if (ptype == "image_url") {
-      if (role != Role::kUser && role != Role::kTool) {
-        return Bad(where + ": image_url parts are only supported in user and tool messages",
-                   where + ".type", "unsupported_content_type");
-      }
-      auto img = part.find("image_url");
-      std::string_view url_sv;
-      chat::ImageDetail detail = chat::ImageDetail::kAuto;
-      if (img && img->is_object()) {
-        if (auto u = img->find("url"); u && u->is_string()) {
-          url_sv = u->string();
-        }
-        // OpenAI's detail (P3a-3c): the fit the image asks for.
-        if (auto d = img->find("detail"); d && !d->is_null()) {
-          const std::string_view value = d->is_string() ? d->string() : std::string_view();
-          if (value == "low") {
-            detail = chat::ImageDetail::kLow;
-          } else if (value == "high") {
-            detail = chat::ImageDetail::kHigh;
-          } else if (value != "auto") {
-            return Bad(std::format(R"({}.image_url.detail must be "auto", "low" or "high")", where),
-                       where + ".image_url.detail");
-          }
-        }
-      } else if (img && img->is_string()) {
-        url_sv = img->string();
-      }
-      auto id = part.find("file_id");
-      if (img) {
-        if (auto nested = img->find("file_id"); nested && !nested->is_null()) id = nested;
-      }
-      if (id && !id->is_null()) {
-        if (!url_sv.empty()) return Bad("ambiguous file_id and url", where);
-        auto image = FileImage(id->string(), charge, detail);
-        if (!image) return std::unexpected(image.error());
-        text.emplace_back(std::move(*image));
-        continue;
-      }
-      if (url_sv.empty()) {
-        return Bad(std::format("{}.type is {}: this route takes text only", where, Quoted(ptype)),
-                   where + ".type", "unsupported_content_type");
-      }
-      const std::uint64_t b64_bound = ((url_sv.size() * 3) / 4) + 64;
-      if (memory != nullptr && !charge.Add(*memory, b64_bound)) {
-        return std::unexpected(MemoryRefusal(*memory, b64_bound, "image content part"));
-      }
-      auto parsed = chat::ParseMediaSource(url_sv, "image/png", 64ULL * 1024 * 1024, false);
-      if (!parsed) {
-        return Bad(std::format("{}.image_url: {}", where, parsed.error()), where + ".image_url");
-      }
-      std::string media_type = std::move(parsed->media_type);
-      parsed = std::expected<chat::ParsedMediaSource, std::string>();
+    } else if (ptype == "image_url" || ptype == "video_url") {
+      const bool video = ptype == "video_url";
+      if (role != Role::kUser && !(role == Role::kTool && !video))
+        return Bad(where + ": unsupported media role", where + ".type", "unsupported_content_type");
+      if (!video && !part.find("image_url") && !part.find("file_id"))
+        return Bad(where + ": image_url requires a URL or file_id", where + ".type",
+                   "unsupported_content_type");
+      auto media = ParseVisualPart(part, where, video, memory, charge);
+      if (!media) return std::unexpected(std::move(media.error()));
+      text.emplace_back(std::move(*media));
       for (std::size_t k = 0; k < part.size(); ++k) {
         const std::string_view key = part.key(k);
-        if (key != "type" && key != "image_url" && key != "cache_control") {
+        if (key != "type" && key != (video ? "video_url" : "image_url") && key != "file_id" &&
+            key != "detail" && key != "cache_control")
           ignored.Add("messages[].content[].", key);
-        }
       }
-      text.emplace_back(chat::ImagePart{
-          .media_type = std::move(media_type), .source = std::string(url_sv), .detail = detail});
     } else if (ptype == "file") {
       // DocIn-1/2b: OpenAI's file part with inline `file_data` (a data URI or
       // base64) or a local file_id holding plain text or a PDF read by llmp-pdf.
@@ -358,42 +314,6 @@ std::expected<chat::Content, Error> Content(const json::Value& content, const st
       }
       text.emplace_back(
           chat::AudioPart{.media_type = std::move(media_type), .source = std::string(data_sv)});
-    } else if (ptype == "video_url") {
-      if (role != Role::kUser) {
-        return Bad(where + ": video_url parts are only supported in user messages", where + ".type",
-                   "unsupported_content_type");
-      }
-      // vLLM's video part (slice P5): {"type": "video_url", "video_url":
-      // {"url": "data:video/mp4;base64,..."}}, inline data only.
-      auto vid = part.find("video_url");
-      std::string_view url_sv;
-      if (vid && vid->is_object()) {
-        if (auto u = vid->find("url"); u && u->is_string()) url_sv = u->string();
-      } else if (vid && vid->is_string()) {
-        url_sv = vid->string();
-      }
-      if (url_sv.empty()) {
-        return Bad(std::format("{}.video_url has no url", where), where + ".video_url");
-      }
-      const std::uint64_t b64_bound = ((url_sv.size() * 3) / 4) + 64;
-      if (memory != nullptr && !charge.Add(*memory, b64_bound)) {
-        return std::unexpected(MemoryRefusal(*memory, b64_bound, "video content part"));
-      }
-      auto parsed = chat::ParseMediaSource(url_sv, "video/mp4",
-                                           chat::MediaIntakeBounds{}.max_video_bytes, false);
-      if (!parsed) {
-        return Bad(std::format("{}.video_url: {}", where, parsed.error()), where + ".video_url");
-      }
-      std::string media_type = std::move(parsed->media_type);
-      parsed = std::expected<chat::ParsedMediaSource, std::string>();
-      for (std::size_t k = 0; k < part.size(); ++k) {
-        const std::string_view key = part.key(k);
-        if (key != "type" && key != "video_url" && key != "cache_control") {
-          ignored.Add("messages[].content[].", key);
-        }
-      }
-      text.emplace_back(
-          chat::VideoPart{.media_type = std::move(media_type), .source = std::string(url_sv)});
     } else {
       return Bad(std::format("{}.type is {}: this route takes text only", where, Quoted(ptype)),
                  where + ".type", "unsupported_content_type");
@@ -869,7 +789,7 @@ std::expected<std::shared_ptr<const ToolOptions>, Error> ParseTools(json::Value 
 }
 
 // The fields this route knows, whose null means their default.
-constexpr std::array<std::string_view, 37> kKnown = {"prediction",
+constexpr std::array<std::string_view, 36> kKnown = {"prediction",
                                                      "max_tokens",
                                                      "max_completion_tokens",
                                                      "temperature",
@@ -902,7 +822,6 @@ constexpr std::array<std::string_view, 37> kKnown = {"prediction",
                                                      "safety_identifier",
                                                      "prompt_cache_key",
                                                      "metadata",
-                                                     "service_tier",
                                                      "parallel_tool_calls",
                                                      "chat_template_kwargs",
                                                      "store"};
@@ -974,7 +893,7 @@ std::expected<ChatRequest, Error> ParseRequest(
       return Bad(std::format("{} is not supported: this is not a routing service", key), name);
     }
     if (key == "model") {
-      if (!v.is_string() || v.string().empty() || !ModelNameFits(v.string())) {
+      if (!v.is_string() || v.string().empty() || v.string().size() > kMaxModelBytes) {
         return Bad(std::format("model must be a string of 1 to {} bytes", kMaxModelBytes), "model");
       }
       request.model = std::string(v.string());
@@ -1129,6 +1048,11 @@ std::expected<ChatRequest, Error> ParseRequest(
       auto result = detail::ParseModifier(request, key, v);
       if (!result) return std::unexpected(result.error());
       if (literal && request.modifiers.active()) return Bad("unsupported literal sampler", name);
+    } else if (key == "service_tier") {
+      if (v.is_null()) continue;
+      const auto tier = v.is_string() ? ParseServiceTier(v.string()) : std::nullopt;
+      if (!tier) return Bad("service_tier must be auto, default, flex, scale or priority", name);
+      request.tier = *tier;
     } else if (std::ranges::find(kKnown, key) == kKnown.end()) {
       ignored.Add({}, key);  // unknown: ignored, its name counted
     } else if (v.is_null()) {
@@ -1447,14 +1371,6 @@ std::expected<ChatRequest, Error> ParseRequest(
       }
     } else if (key == "audio") {
       return Bad("audio output is not supported by this route", name);
-    } else if (key == "service_tier") {
-      if (!v.is_null()) {
-        const auto tier = v.is_string() ? ParseServiceTier(v.string()) : std::nullopt;
-        if (!tier)
-          return Bad("service_tier must be auto, default, flex, scale, fast or priority", name);
-        request.tier_requested = true;
-        request.tier = *tier;
-      }
     } else if (key == "user" || key == "safety_identifier" || key == "prompt_cache_key") {
       if (!v.is_string()) {
         return Bad(std::format("{} must be a string", key), name);

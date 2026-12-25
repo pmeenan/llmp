@@ -11,6 +11,11 @@ stays at 0.x, where a minor release may break compatibility, until 1.0
 
 ## [Unreleased]
 
+Inference v1 uses OpenAI `service_tier` for local scheduling and reports
+the effective tier in Chat and Responses. Both routes support low-detail
+image and video input, including file IDs. Removed fast-mode aliases and
+the Anthropic speed extension (minor release).
+
 Inference v1 adds speech voice names and native sample rates to model listings.
 ComfyUI custom nodes and a separate Wyoming adapter use the HTTP API.
 Node configuration v2 adds opt-in IPv4 LAN discovery with `client.mdns`.
@@ -21,10 +26,6 @@ manual audio turns with configured ASR and TTS, and barge-in cancellation.
 Inference v1 adds chunked WAV/PCM speech, playback speed, transcription SSE,
 backend-supplied timestamps and a capability-gated multipart route for English translation at
 `POST /v1/audio/translations` (minor release).
-
-Inference v1 accepts OpenAI `service_tier` and Anthropic `speed` and reports
-the effective mode. Fast requests keep standard behavior and no companion
-alias appears until a backend registers a verified profile.
 
 Inference v1 adds TEI and Cohere v2 text embeddings, rerank routes for
 Jina/vLLM, TEI and Cohere, and OpenAI text moderation. Rerank and moderation

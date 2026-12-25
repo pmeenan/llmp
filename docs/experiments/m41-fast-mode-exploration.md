@@ -26,10 +26,12 @@ Across **10 models**, **8 structural families (`F1`–`F8`)**, **1K–32K contex
    - `Nemotron-3.5-Decision-8B` BF16 → NVFP4: `1.49–1.85×` wall speedup with `|Δscore| ≤ 0.0035`. Because NVFP4 already passes our full quality gate (`kQualified` in `src/runtime/approvals.cc`), using NVFP4 directly is better than pairing.
    - `Qwen4-35B-A3B` Official FP8 → RadixArk NVFP4: `1.29–1.34×` prefill and `1.06–1.07×` decode at C1 (`1.13–1.27×` wall, `ΔPPL -0.18% to -0.23%`), `1.16×` wall at 1K C4, but `0.83×` decode at 8K C4 (`1.04×` wall).
 
-**Recommended policy (pending owner sign-off):**
-- Keep **automatic runtime-knob fast mode as an honest no-op / no-alias default** across `sm_86`, `sm_89`, and `sm_121a` (no automatic KV/recurrent/indexer/vision-detail/DiT-step overrides).
-- Keep the already-landed M4.1-D1 protocol surface (`service_tier`, `speed`, truthful echo, `<model>-fast` companion alias) gated strictly on **explicit operator-configured companion quant pairings** (or future verified lossless/bounded fast paths that clear our gate across both phases).
-- Separately consider enabling `image_reduced_decode` automatically only when a caller *already* requests `detail: "low"` (which added `+2.4×` on GB10 and `+2.85×` on `sm_86` on top of `detail: "low"`).
+**Owner decision (M4.1-D2)**
+
+Drop the fast-mode plumbing, including `speed` and companion aliases.
+Use `service_tier` for scheduling priority. Callers can request cheaper
+image and video processing explicitly with `detail: "low"`. Scheduling
+does not change model precision or media detail.
 
 ---
 

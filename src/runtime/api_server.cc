@@ -138,26 +138,6 @@ using server_detail::Stalled;
 using server_detail::Unresponsive;
 // ---------------------------------------------------------------- Server
 
-// Only the I/O thread publishes catalogs. In-flight parses retain their snapshot.
-void Server::RefreshCompanions() {
-  auto catalog = models_;
-  const auto registered = catalog.size();
-  for (std::size_t i = 0; i < registered; ++i) {
-    if (catalog[i].name.ends_with(kFastSuffix) || !catalog[i].chat ||
-        !catalog[i].verified_fast_profile)
-      continue;
-    auto companion = catalog[i];
-    companion.name += kFastSuffix;
-    if (options_.model_aliases.contains(companion.name) ||
-        std::ranges::find(catalog, companion.name, &ModelInfo::name) != catalog.end())
-      continue;
-    companion.fast_base = catalog[i].name;
-    companion.aliases.clear();
-    catalog.push_back(std::move(companion));
-  }
-  catalog_ = std::make_shared<const std::vector<ModelInfo>>(std::move(catalog));
-}
-
 Server::Server(Backend& backend, ServerOptions options)
     : backend_(backend),
       options_(std::move(options)),
@@ -172,7 +152,6 @@ Server::Server(Backend& backend, ServerOptions options)
       io_wake_(platform::Waker::Open()),
       ready_(platform::Waker::Open()),
       watchdog_(options_.stall, Clock::now()) {
-  RefreshCompanions();
   configured_background_ = options_.background_models;
   video_jobs_.set_retention_seconds(options_.video_job_retention.count());
   if (!options_.video_job_spill_dir.empty()) {

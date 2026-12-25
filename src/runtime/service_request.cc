@@ -588,6 +588,7 @@ std::expected<ChatPrompt, api::Error> PrepareChat(
       // by what decoding it can hold (D-102), not by a patch-grid estimate
       // of the context.
       bounds = chat::DeriveFixedImageIntakeBounds(avail, usable, image_contract->rows);
+      bounds.image_reduced_decode = image_contract->reduced_decode;
       if (input.align != 0) {
         bounds.image_rows = [vision, &input](std::uint32_t w, std::uint32_t h,
                                              chat::ImageDetail detail) {
@@ -682,7 +683,7 @@ std::expected<ChatPrompt, api::Error> PrepareChat(
            .max_pixels = std::numeric_limits<std::uint64_t>::max(),
            .max_decode_bytes = std::numeric_limits<std::uint64_t>::max()},
           DecodeOptionsOf(*image_contract, item.width, item.height,
-                          chat::DetailMostPixels(image_contract->input, item.detail)));
+                          chat::DetailMostPixels(image_contract->input, item.detail), item.detail));
       if (!plan) return std::unexpected(Failure(400, plan.error(), "invalid_media", "messages"));
       if (plan->peak_bytes > avail)
         return std::unexpected(api::MemoryRefusal(memory, plan->peak_bytes, "decoding an image"));
@@ -768,8 +769,9 @@ std::expected<ChatPrompt, api::Error> PrepareChat(
         const auto most = kept ? static_cast<std::uint32_t>(std::clamp<std::uint64_t>(
                                      kept->most, 1, image_contract->video.frames))
                                : 0U;
-        auto sampling = chat::SampleVideo(image_contract->video, item.width, item.height,
-                                          item.video_total_frames, item.video_fps, most);
+        auto sampling = chat::SampleVideo(
+            chat::VideoForDetail(image_contract->video, image_contract->input, item.detail),
+            item.width, item.height, item.video_total_frames, item.video_fps, most);
         if (!sampling)
           return std::unexpected(Failure(400, sampling.error(), "invalid_media", "messages"));
         item.video_frames = sampling->sampled_frames;
@@ -931,9 +933,10 @@ std::expected<ChatPrompt, api::Error> PrepareChat(
             continue;
           }
           const bool is_fresh = std::ranges::find(fresh_videos, i) != fresh_videos.end();
-          auto sampling = chat::SampleVideo(image_contract->video, item.width, item.height,
-                                            item.video_total_frames, item.video_fps,
-                                            is_fresh ? most : item.video_frames);
+          auto sampling = chat::SampleVideo(
+              chat::VideoForDetail(image_contract->video, image_contract->input, item.detail),
+              item.width, item.height, item.video_total_frames, item.video_fps,
+              is_fresh ? most : item.video_frames);
           if (!sampling) return Failure(400, sampling.error(), "invalid_media", "messages");
           item.video_frames = sampling->sampled_frames;
           next.spans.push_back(static_cast<std::uint32_t>(sampling->spans()));
@@ -1260,12 +1263,13 @@ std::expected<ChatPrompt, api::Error> PrepareChat(
           span += i < media_render.spans.size() ? media_render.spans[i] : 0;
           continue;
         }
+        constexpr std::array<std::string_view, 3> kDetail{"auto", "low", "high"};
         if (item.kind == chat::MediaKind::kVideo) {
           // Each video as sampled (slice P5): its stream, the frames taken
           // (the applied rate: frames over the stream's duration), their size.
-          auto sampling =
-              chat::SampleVideo(image_contract->video, item.width, item.height,
-                                item.video_total_frames, item.video_fps, item.video_frames);
+          auto sampling = chat::SampleVideo(
+              chat::VideoForDetail(image_contract->video, image_contract->input, item.detail),
+              item.width, item.height, item.video_total_frames, item.video_fps, item.video_frames);
           if (!sampling)
             return std::unexpected(Failure(400, sampling.error(), "invalid_media", "messages"));
           const auto sampled = sampling->sampled_frames;
@@ -1278,11 +1282,12 @@ std::expected<ChatPrompt, api::Error> PrepareChat(
           videos += std::format(
               R"({}{{"source":[{},{}],"frames":{},"fps":{:.6g},"seconds":{:.6g},"sampled":{},)"
               R"("applied_fps":{:.6g},"indices":[{}],"fitted":[{},{}],"rows":{},"kept":{},)"
-              R"("fps_from_timestamps":{}}})",
+              R"("detail":"{}","fps_from_timestamps":{}}})",
               videos.empty() ? "" : ",", item.width, item.height, item.video_total_frames,
               item.video_fps, item.duration_seconds, sampled, applied, indices,
               sampling->frame.width, sampling->frame.height, sampling->rows,
               i < fit_kept.size() && fit_kept[i] ? "true" : "false",
+              kDetail[static_cast<std::size_t>(item.detail)],
               item.video_fps_from_timestamps ? "true" : "false");
           span += sampling->spans();
           continue;
@@ -1297,7 +1302,6 @@ std::expected<ChatPrompt, api::Error> PrepareChat(
         std::uint64_t item_rows = 0;
         for (std::uint32_t t = 0; t < item_spans && span + t < media_render.rows.size(); ++t)
           item_rows += media_render.rows[span + t];
-        constexpr std::array<std::string_view, 3> kDetail{"auto", "low", "high"};
         result.media_fit += std::format(
             R"({}{{"source":[{},{}],"fitted":[{},{}],"rows":{},"detail":"{}","scale":{:.6g},)"
             R"("kept":{}}})",
@@ -1951,8 +1955,9 @@ std::expected<MediaFitPlan, api::Error> PlanChatImages(const VisionLlm& model,
           Failure(400, "this model takes no images", "unsupported_content_type", "messages"));
     const auto& contract = *image;
     if (item.kind == chat::MediaKind::kVideo) {
-      auto sampling = chat::SampleVideo(contract.video, item.width, item.height,
-                                        item.video_total_frames, item.video_fps, item.video_frames);
+      auto sampling = chat::SampleVideo(
+          chat::VideoForDetail(contract.video, contract.input, item.detail), item.width,
+          item.height, item.video_total_frames, item.video_fps, item.video_frames);
       if (!sampling)
         return std::unexpected(Failure(400, sampling.error(), "invalid_media", "messages"));
       const std::uint64_t pixels = std::uint64_t{sampling->frame.width} * sampling->frame.height;
@@ -2027,12 +2032,12 @@ std::expected<MediaFitPlan, api::Error> PlanChatImages(const VisionLlm& model,
     // whole peak charged to the request memory while it decodes and fits
     // (refused, as any other charge, when it does not fit: 503, or 413 past
     // the whole pool), so no concurrent grant overcommits it.
-    auto decode =
-        chat::PlanImageDecode(item.bytes,
-                              {.max_bytes = item.bytes.size(),
-                               .max_pixels = std::numeric_limits<std::uint64_t>::max(),
-                               .max_decode_bytes = std::numeric_limits<std::uint64_t>::max()},
-                              DecodeOptionsOf(contract, item.width, item.height, item.fit_pixels));
+    auto decode = chat::PlanImageDecode(
+        item.bytes,
+        {.max_bytes = item.bytes.size(),
+         .max_pixels = std::numeric_limits<std::uint64_t>::max(),
+         .max_decode_bytes = std::numeric_limits<std::uint64_t>::max()},
+        DecodeOptionsOf(contract, item.width, item.height, item.fit_pixels, item.detail));
     if (!decode)
       return std::unexpected(Failure(400,
                                      std::format("image {}: {}", plan.items.size(), decode.error()),
@@ -2083,9 +2088,10 @@ std::optional<api::Error> FitPlannedImages(const VisionLlm& model, const ChatPro
       continue;
     }
     if (items[i]->kind == chat::MediaKind::kVideo) {
-      auto frames = model.FitVideo(items[i]->bytes, items[i]->width, items[i]->height,
-                                   items[i]->video_stated_width, items[i]->video_stated_height,
-                                   plan.samplings[i], cancelled ? &cancelled : nullptr);
+      auto frames =
+          model.FitVideo(items[i]->bytes, items[i]->width, items[i]->height,
+                         items[i]->video_stated_width, items[i]->video_stated_height,
+                         plan.samplings[i], cancelled ? &cancelled : nullptr, items[i]->detail);
       if (!frames)
         return Failure(400, std::format("video {}: {}", i, frames.error()), "invalid_media",
                        "messages");
@@ -2101,7 +2107,7 @@ std::optional<api::Error> FitPlannedImages(const VisionLlm& model, const ChatPro
                                   {.max_bytes = items[i]->bytes.size(),
                                    .max_pixels = plan.decodes[i].pixels,
                                    .max_decode_bytes = plan.decodes[i].peak},
-                                  cancelled ? &cancelled : nullptr);
+                                  cancelled ? &cancelled : nullptr, items[i]->detail);
       if (!tiles)
         return Failure(400, std::format("image {}: {}", i, tiles.error()), "invalid_media",
                        "messages");
@@ -2111,11 +2117,12 @@ std::optional<api::Error> FitPlannedImages(const VisionLlm& model, const ChatPro
       }
       continue;
     }
-    auto fitted = model.Fit(items[i]->bytes,
-                            {.max_bytes = items[i]->bytes.size(),
-                             .max_pixels = plan.decodes[i].pixels,
-                             .max_decode_bytes = plan.decodes[i].peak},
-                            items[i]->fit_pixels, cancelled ? &cancelled : nullptr);
+    auto fitted =
+        model.Fit(items[i]->bytes,
+                  {.max_bytes = items[i]->bytes.size(),
+                   .max_pixels = plan.decodes[i].pixels,
+                   .max_decode_bytes = plan.decodes[i].peak},
+                  items[i]->fit_pixels, cancelled ? &cancelled : nullptr, items[i]->detail);
     if (!fitted)
       return Failure(400, std::format("image {}: {}", i, fitted.error()), "invalid_media",
                      "messages");
@@ -2198,10 +2205,11 @@ std::vector<std::int32_t> KeyedPromptTokens(const VisionLlm& model, const ChatPr
     if (contract == nullptr) return stop();
     if (item.kind == chat::MediaKind::kVideo) {
       // Each sampled span's rows by its frame(s)' digest (slice P5 / P5c).
-      auto sampling = chat::SampleVideo(contract->video, item.width, item.height,
-                                        item.video_total_frames, item.video_fps, item.video_frames);
+      auto sampling = chat::SampleVideo(
+          chat::VideoForDetail(contract->video, contract->input, item.detail), item.width,
+          item.height, item.video_total_frames, item.video_fps, item.video_frames);
       if (!sampling) return stop();
-      const auto content = base::Sha256().Update(std::as_bytes(std::span(item.bytes))).Finish();
+      const auto content = chat::VisualDigest(item.bytes, item.detail, false);
       const std::size_t temporal = std::max<std::size_t>(1, sampling->temporal_patch);
       for (std::size_t s = 0; s < sampling->spans(); ++s) {
         if (image >= rendered.media_first.size()) return out;
@@ -2217,7 +2225,7 @@ std::vector<std::int32_t> KeyedPromptTokens(const VisionLlm& model, const ChatPr
     const auto fitted = chat::FitSizeOf(
         item.width, item.height, ImageFit(*contract, item.width, item.height, item.fit_pixels));
     const auto digest = MediaDigest(*contract, item.bytes, contract->spans != VisionSpans::kNone,
-                                    fitted.value_or(chat::FittedSize{}));
+                                    fitted.value_or(chat::FittedSize{}), item.detail);
     // Its rows: the fixed geometry's, or its fitted size's (a dynamic one).
     if (!contract->row_break.empty()) {
       auto grid = EncoderGridOf(*contract, item.width, item.height, item.fit_pixels);

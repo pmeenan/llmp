@@ -256,7 +256,7 @@ work), and a model may cap its requests' class:
   `auxiliary`, `background` does not imply `llmp-retain: none`.
 - **`[models.NAME] max_request_class = "interactive" | "background"`**
   (default `interactive`): D-069's cap on the hint. `background` makes every
-  request for the model background, an interactive hint included.
+  request for the model background, including OpenAI priority requests.
 - **`llmp-max-queue-wait: <seconds>`** (1 to 2,592,000): the client's own
   bound on its wait for its turn, streaming or not. A request that never
   started and has waited that long is refused: a 429 with `Retry-After` and
@@ -288,9 +288,11 @@ Messages' `ping` and Responses' `response.in_progress` carry no state.
 Cancellation needs no new wire: a client that leaves cancels its request
 (queued or running) as before.
 
-**Consequences.** Additive API (D-062). Queue order stays FIFO across
-classes (S1); the class orders work only through the switching policy,
-within the starvation bound (D-102). Progress events report the queue and
+**Consequences.** Additive API (D-062). The M4.1 Part D amendment
+(2026-12-25) orders fresh requests by priority, interactive, then background,
+preserving FIFO within each class and held continuation slots. The highest
+member class governs a cohort under priority-aware switching (D-102).
+Progress events report the queue and
 residency, not prefill progress or an ETA (no fabricated ETA, the API
 assessment).
 
@@ -9697,11 +9699,16 @@ or a required client needs stored Responses or different timeout semantics.
   implemented by this decision.
 - **Excluded (rejected).** `plugins`, `transforms`, the auto-router, routing
   suffixes, `provider` preference fields with no local meaning, pricing,
-  credits and generation stats. The M4.1 amendment (2026-12-24) accepts
-  `service_tier` and Messages `speed` as local execution preferences. Only a
-  verified backend profile enables fast execution and a companion alias.
-  Thinking controls remain independent. Hosted priority remains excluded.
-  The API rejects `transforms` and `plugins` explicitly and omits cost fields.
+  credits and generation stats. `transforms` and `plugins`
+  are rejected explicitly at the wire, never ignored; cost fields are
+  omitted, never reported as zero.
+
+**M4.1 Part D amendment (owner, 2026-12-25).** The
+[exploration](experiments/m41-fast-mode-exploration.md) found no general
+precision setting worth exposing as a fast mode. Remove its backend flag,
+companion aliases and Messages speed extension. OpenAI `service_tier`
+requests local scheduling priority only. Lower media quality requires an
+explicit media choice such as `detail: "low"`.
 
 No "OpenRouter profile" is added; these are spellings on the existing
 OpenAI-shaped routes.

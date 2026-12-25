@@ -27,7 +27,11 @@
 
 namespace llmp::chat {
 
+base::Sha256Digest VisualDigest(std::span<const std::uint8_t> bytes, ImageDetail detail,
+                                bool reduced);
+
 struct MediaIntakeBounds {
+  bool image_reduced_decode = false;
   bool allow_remote_urls = false;
   std::uint64_t max_image_bytes = 64ULL << 20;
   std::uint64_t max_image_pixels = 33554432ULL;

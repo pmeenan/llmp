@@ -32,7 +32,7 @@ enum class StreamText : std::uint8_t { kContent, kReasoning };
 enum class StreamStop : std::uint8_t { kStop, kLength, kToolUse, kStopSequence };
 
 struct StreamIdentity {
-  ServiceTier tier = ServiceTier::kDefault;
+  ServiceTier tier = ServiceTier::kInteractive;
   std::string_view id;
   std::string_view model;
   std::int64_t created = 0;

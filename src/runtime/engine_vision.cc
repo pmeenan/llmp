@@ -14,6 +14,7 @@
 #include <variant>
 
 #include "chat/media_decode.h"
+#include "chat/media_intake.h"
 #include "components/image_grid.h"
 #include "runtime/vision_input.h"
 
@@ -471,9 +472,12 @@ std::string AudioReport(const VisionContract& contract, const AudioPlan& plan) {
 }
 
 chat::ImageDecodeOptions DecodeOptionsOf(const VisionContract& contract, std::uint32_t width,
-                                         std::uint32_t height, std::uint64_t most) {
+                                         std::uint32_t height, std::uint64_t most,
+                                         chat::ImageDetail detail) {
   chat::ImageDecodeOptions out{.white_alpha_bg = contract.input.white_alpha_bg};
-  if (!contract.reduced_decode || contract.input.max_tiles_per_side != 0) return out;
+  if (!chat::ReducedDecode(detail, contract.reduced_decode) ||
+      contract.input.max_tiles_per_side != 0)
+    return out;
   auto plan = chat::PlanFit(width, height, ImageFit(contract, width, height, most));
   if (!plan) return out;
   out.least_width = plan->resized.width;
@@ -482,11 +486,13 @@ chat::ImageDecodeOptions DecodeOptionsOf(const VisionContract& contract, std::ui
 }
 
 base::Sha256Digest MediaDigest(const VisionContract& contract, std::span<const std::uint8_t> bytes,
-                               bool bidirectional, chat::FittedSize fitted) {
+                               bool bidirectional, chat::FittedSize fitted,
+                               chat::ImageDetail detail) {
   // The image's bytes (their own digest first, so the key never holds
   // them), the encoder's identity (its artifact, input contract and
   // output, which carry its preprocessing) and the mask the rows take.
-  const auto content = base::Sha256().Update(std::as_bytes(bytes)).Finish();
+  const auto content =
+      chat::VisualDigest(bytes, detail, chat::ReducedDecode(detail, contract.reduced_decode));
   base::Sha256 key;
   key.Update("llmp-media-image-v3");
   key.Update(chat::kImagePixelsIdentity);
@@ -496,9 +502,8 @@ base::Sha256Digest MediaDigest(const VisionContract& contract, std::span<const s
   key.Update(std::as_bytes(std::span(content)));
   const std::uint8_t mask = bidirectional ? 1 : 0;
   key.Update(std::as_bytes(std::span(&mask, 1)));
-  // Its fit (P3a-3c): the fitted size and whether a JPEG decoded reduced.
-  const std::array<std::uint64_t, 3> fit{fitted.width, fitted.height,
-                                         contract.reduced_decode ? 1U : 0U};
+  // VisualDigest already binds the detail and effective JPEG decode policy.
+  const std::array<std::uint64_t, 2> fit{fitted.width, fitted.height};
   key.Update(std::as_bytes(std::span(fit)));
   return key.Finish();
 }
@@ -1048,9 +1053,11 @@ std::string VisionLlm::extra() const {
   return "{" + typed + "}";
 }
 
-std::expected<VisionImage, std::string> VisionLlm::Fit(
-    std::span<const std::uint8_t> bytes, const chat::ImageDecodeBounds& bounds, std::uint64_t most,
-    const std::function<bool()>* cancelled) const {
+std::expected<VisionImage, std::string> VisionLlm::Fit(std::span<const std::uint8_t> bytes,
+                                                       const chat::ImageDecodeBounds& bounds,
+                                                       std::uint64_t most,
+                                                       const std::function<bool()>* cancelled,
+                                                       chat::ImageDetail detail) const {
   if (!set_up()) return Error("a vision LLM before its setup");
   const VisionContract* taken = image();
   if (taken == nullptr) return Error("this model takes no images");
@@ -1061,7 +1068,7 @@ std::expected<VisionImage, std::string> VisionLlm::Fit(
   auto plan = chat::InspectImage(bytes, bounds.max_bytes, bounds.max_pixels);
   if (!plan) return Error(plan.error());
   const auto spec = ImageFit(own, plan->width, plan->height, most);
-  auto options = DecodeOptionsOf(own, plan->width, plan->height, most);
+  auto options = DecodeOptionsOf(own, plan->width, plan->height, most, detail);
   options.cancelled = cancelled;
   const auto decode_start = std::chrono::steady_clock::now();
   auto decoded = chat::DecodeImage(bytes, bounds, options);
@@ -1086,26 +1093,27 @@ std::expected<VisionImage, std::string> VisionLlm::Fit(
   const std::uint64_t pixels = std::uint64_t{fitted->width} * fitted->height;
   if (pixels > UINT32_MAX || planes.size() != pixels * 3)
     return Error("a fitted image differs from the encoder's input");
-  return VisionImage{.planes = std::move(planes),
-                     .pixels = static_cast<std::uint32_t>(pixels),
-                     .width = fitted->width,
-                     .height = fitted->height,
-                     .rows = *rows,
-                     .grid_w = grid->width,
-                     .grid_h = grid->height,
-                     .digest = MediaDigest(own, bytes, own.spans != VisionSpans::kNone, *fitted),
-                     .encoder = HalfOf(own)};
+  return VisionImage{
+      .planes = std::move(planes),
+      .pixels = static_cast<std::uint32_t>(pixels),
+      .width = fitted->width,
+      .height = fitted->height,
+      .rows = *rows,
+      .grid_w = grid->width,
+      .grid_h = grid->height,
+      .digest = MediaDigest(own, bytes, own.spans != VisionSpans::kNone, *fitted, detail),
+      .encoder = HalfOf(own)};
 }
 
 std::expected<std::vector<VisionImage>, std::string> VisionLlm::FitTiles(
     std::span<const std::uint8_t> bytes, const chat::ImageDecodeBounds& bounds,
-    const std::function<bool()>* cancelled) const {
+    const std::function<bool()>* cancelled, chat::ImageDetail detail) const {
   if (!set_up()) return Error("a vision LLM before its setup");
   const VisionContract* taken = image();
   if (taken == nullptr) return Error("this model takes no images");
   const VisionContract& own = *taken;
   if (own.input.max_tiles_per_side == 0) {
-    auto single = Fit(bytes, bounds, 0, cancelled);
+    auto single = Fit(bytes, bounds, 0, cancelled, detail);
     if (!single) return Error(single.error());
     std::vector<VisionImage> out;
     out.push_back(std::move(*single));
@@ -1122,7 +1130,7 @@ std::expected<std::vector<VisionImage>, std::string> VisionLlm::FitTiles(
   auto tiles = chat::TileImage(*decoded, own.input, plan->width, plan->height);
   if (!tiles) return Error(tiles.error());
   const std::uint32_t half = HalfOf(own);
-  const auto content = base::Sha256().Update(std::as_bytes(bytes)).Finish();
+  const auto content = chat::VisualDigest(bytes, detail, false);
   std::vector<VisionImage> out;
   out.reserve(tiles->size());
   for (std::size_t i = 0; i < tiles->size(); ++i) {
@@ -1162,7 +1170,7 @@ std::expected<std::vector<VisionImage>, std::string> VisionLlm::FitTiles(
 std::expected<std::vector<VisionImage>, std::string> VisionLlm::FitVideo(
     std::span<const std::uint8_t> bytes, std::uint32_t width, std::uint32_t height,
     std::uint32_t stated_width, std::uint32_t stated_height, const chat::VideoSampling& sampling,
-    const std::function<bool()>* cancelled) const {
+    const std::function<bool()>* cancelled, chat::ImageDetail detail) const {
   if (!set_up()) return Error("a vision LLM before its setup");
   const VisionContract* taken = image();
   if (taken == nullptr) return Error("this model takes no images");
@@ -1185,14 +1193,15 @@ std::expected<std::vector<VisionImage>, std::string> VisionLlm::FitVideo(
   std::vector<VisionImage> out;
   out.reserve(spans);
   const std::uint64_t pixels = std::uint64_t{sampling.frame.width} * sampling.frame.height;
-  const auto content = base::Sha256().Update(std::as_bytes(bytes)).Finish();
+  const auto content = chat::VisualDigest(bytes, detail, false);
   std::uint64_t resize_ns = 0;
   std::vector<float> pending_planes;
   chat::ImageInputSpec frame_input{.width = sampling.frame.width,
                                    .height = sampling.frame.height,
                                    .pad = chat::ResizePad::kNone};
   if (own.video.pad == chat::ResizePad::kBottomRight) {
-    auto input = chat::PaddedFrameInput(own.video, sampling.sampled_frames);
+    auto input = chat::PaddedFrameInput(chat::VideoForDetail(own.video, own.input, detail),
+                                        sampling.sampled_frames);
     if (!input) return Error(input.error());
     frame_input = *input;
   }

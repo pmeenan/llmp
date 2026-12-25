@@ -293,7 +293,12 @@ Gemma 4's 70 cells, transformers' least `max_soft_tokens` and mtmd's
 minimum), `auto` (the default) and `high` to its most (`max_pixels`:
 1,120 cells, both references' most); any other value is a 400. A fixed
 geometry has one size and ignores it; Anthropic's image block has no such
-field. When a dynamic geometry's images leave the completion no room (the
+field. Low detail enables reduced JPEG decoding even with
+`image_reduced_decode` off, except on tiled encoders that need full pixels.
+For video it caps per-frame pixels to the same low budget and halves
+the target rate while preserving the sampling minimum. Uniform frame
+counts stay fixed. Both media types include detail in fit and cache keys.
+When a dynamic geometry's images leave the completion no room (the
 rendered prompt plus `max_tokens`, or one token when it is absent, past the
 usable context), they are scaled down together by one linear factor, each
 fitted to at most max(`min_pixels`, factor² × its own fitted pixels) with
@@ -307,8 +312,8 @@ image's fitted size is fixed by the turn that sent it, once that turn is
 answered: the model's fit memo (`runtime::FitMemo`, fit_memo.h) keeps the
 limit it was fitted to, keyed by `chat::FitMemoKey` of the conversation's
 digest through that turn (every message and part in order, each media part
-by its bytes' digest and its `detail`), the digest of the assistant
-reply that followed it (`chat::ReplyDigest`: its text and its tool calls'
+by its bytes' digest and detail, plus the effective reduced decode setting
+for images), the digest of the assistant reply that followed it (`chat::ReplyDigest`: its text and its tool calls'
 names and arguments, in one form whichever API carried them, the arguments
 canonicalized so a client that re-serializes them still matches: keys
 sorted, numbers by value as JavaScript writes them, so `1` and `1.0` are
@@ -393,8 +398,8 @@ frame-order and frame-count clips; every other model refuses it (`400`,
 "video not yet qualified": 31B's gate is blind on its count clip), by the
 LLM width its rows enter at (`kVideoQualifiedWidths` in
 `src/runtime/engine_vision.cc`). Video parts
-(`video_url`, inline `data:` URLs; slice P5) are taken by a vision model
-whose recipe states a video sampling (Gemma 4 26B-A4B and 31B: 32 frames,
+(`video_url` or Responses `input_video`, inline data or `file_id`) are taken
+by a vision model whose recipe states a video sampling (Gemma 4 26B-A4B and 31B: 32 frames,
 70 cells a frame, `MM:SS` text): the first video stream is demuxed by
 MediaIn's FFmpeg on the host, its frames' size the first decoded frame's
 as its bitstream crops it (H.264's SPS cropping, as PyAV's frames have it,
@@ -817,7 +822,7 @@ artifacts (no process lock, no device), so it runs beside the service.
 | `draft_wave_max` | Qwen3.8 | requests, 1 to 16 | fallback 2: max requests per joined draft sub-wave (larger waves split into contiguous sub-waves of at most this width; 1 drafts each request alone) |
 | `exact_verify` | LLM | boolean | fallback false: D-092's exact speculative verify, every verify row bit-identical to its one-row decode (row-invariant plans, each owner verifying alone, a verify shortened before it crosses a read class; slower). Qualified on Gemma 3 4B and Gemma 4 26B-A4B/31B GGUF stores with a drafter or `history_rows`, at most 8 verify rows; refused otherwise ([VQ](experiments/m35-vq-verify-equivalence/README.md#exact-verify-slice-vq-2026-11-14)) |
 | `wave_lanes` | LLM | boolean | fallback true: requests concurrent owner lanes when the admitted source and compiled backend support them; their workspace is paid separately |
-| `image_reduced_decode` | LLM with an `encoder` | boolean | fallback false: decodes a JPEG at libjpeg-turbo's reduced DCT scale (1/2, 1/4 or 1/8, the smallest whose sides hold the size the image is resized to) instead of full scale; lossy against the reference processor's full decode, so off by default (P3a-3c's quality gate); other models ignore it |
+| `image_reduced_decode` | LLM with an `encoder` | boolean | fallback false: decodes a JPEG at libjpeg-turbo's reduced DCT scale (1/2, 1/4 or 1/8, the smallest whose sides hold the size the image is resized to) instead of full scale; lossy against the reference processor's full decode, so off by default for auto and high detail (P3a-3c's quality gate); other models ignore it |
 | `wave_read_align` | LLM | a power of two, 256 to 65,536 | fallback 2,048: the cells a wave reads, rounded up (coarser keeps plans replayable; GGUF equivalence is qualified at the same alignment) |
 | `wave_read_buckets` | LLM | 0 to 1,024 | fallback 0: every alignment is a read class. B > 0 rounds a step's reads geometrically (`execution::ReadCellsFor`): steps of the alignment through 2B of them, then B classes per doubling, so a 262K context has 36 read classes (decode plans and graphs) at B = 4 and alignment 256 instead of 1,024 (24 instead of 128 at 2,048), each read less than an alignment or a B-th of its end past it. Off by default: one-query decode attention (every flash-attention launcher at the pin) reads a class's masked cells in full, and the state is backed through them |
 | `switching_policy`, `model_turn_seconds`, `minimum_run_seconds`, `max_switch_pauses` | LLM | as `[client]`'s | derived: the `[client]` key's value ([switching policies](#switching-policies)); an override governs when this model's running cohort pauses for another model |
@@ -2798,8 +2803,8 @@ before.
   Code's `x-claude-code-request-class` hint. It sets the class alone
   (`background` keeps its continuation; `llmp-retain` decides that).
 - **`[models.NAME] max_request_class`** (`"interactive"`, the default, or
-  `"background"`): the highest class a hint may give that model's
-  requests (D-069's cap); `"background"` makes every one background.
+  `"background"`): the default allows all three classes.
+  `"background"` caps every request, including priority.
 - **`llmp-max-queue-wait: <seconds>`** (1 to 2,592,000): the client's own
   bound on its wait for its turn, a stream's included. A request still
   waiting when it runs out, never yet started, is refused: before its head
@@ -2820,7 +2825,7 @@ before.
       : llmp-progress {"state":"running"}
       : llmp-progress {"state":"paused"}
 
-  `position` is its place in the node's FIFO queue (1: next); `loading`,
+  `position` is its place in the node's priority queue (1: next); `loading`,
   taken up while the node makes its own model resident (a swap or a
   page-in; another model's load leaves its state as it was, M6 P4);
   `running` otherwise, prefill and generation alike; `paused`, set aside at
@@ -2881,8 +2886,8 @@ structured output constraints. Requests require `n` 1, `modalities` ["text"],
 `audio` null and `store` false. OpenRouter's
 `transforms` and `plugins` are refused whatever their value (D-046).
 `logprobs` and `top_logprobs` are honored ([below](#chat-logprobs)).
-[Fast mode](client-api-baseline.md#fast-mode-m41-d1) validates `service_tier`
-and reports the effective tier even when no profile qualifies.
+[OpenAI service tiers](client-api-baseline.md#scheduling-and-media-detail)
+control scheduling. Responses and Chat report the effective tier.
 Known metadata is ignored: `user`, `safety_identifier`,
 `prompt_cache_key`, `metadata`, a tool definition's `strict`
 (as vLLM: arguments are not schema-validated), a
@@ -3347,8 +3352,8 @@ native generation waves retain their ordinary serial entry points.
 ### Pending model switches
 
 When a different model reaches the queue's head, the running cohort stops
-refilling (admission stays FIFO: a same-model head is admitted even with
-another model's request behind it). When a request for a different model
+refilling. A same-model head in effective priority order can still join
+when another model waits behind it. When a request for a different model
 waits anywhere in the queue and the switching policy (below) ends the
 turn, the members pause at their next completed unit, and that request
 (the first for another model, wherever it waits) runs as the substitute.
@@ -3370,7 +3375,7 @@ changes neither refills nor turns (the starvation bound comes first): it
 waits at most until the running turn ends (`model_turn_seconds` of useful
 work) or, sooner, until the cohort ends; there it runs if the node is idle
 (nothing running, nothing queued that would start) and is otherwise
-answered 409 (D-124 as amended 2026-10-26). When turns end at the quantum,
+answered 409 (D-124 as amended 2026-10-26). With equal tiers, no aging and turns ending at the quantum,
 with n other models waiting, the primary
 model runs every other turn and each other model at least one turn in 2n,
 so every waiting model is reached within 2n turns; a turn the policy would
@@ -3402,25 +3407,31 @@ its own cohorts (the settings command lists each with its source):
 
 | Key | Default | What it sets |
 | --- | --- | --- |
-| `switching_policy` | `"priority_aware"` | `"priority_aware"`: a waiting interactive request pauses a background cohort after the minimum run; requests of one class take turns at the quantum; a background request waits for an interactive cohort until the starvation bound. `"run_to_completion"`: a cohort runs until its members finish, or the starvation bound. `"time_slicing"`: any waiting request, at the quantum |
+| `switching_policy` | `"priority_aware"` | `"priority_aware"`: a higher-class waiter pauses a lower-class cohort after the minimum run; requests of one class take turns at the quantum; a lower-class waiter can interrupt a higher-class cohort at the starvation bound. `"run_to_completion"`: a cohort runs until its members finish, or the starvation bound. `"time_slicing"`: any waiting request, at the quantum |
 | `model_turn_seconds` | 30 | the quantum, of resident work: 1 to 2,592,000 |
 | `minimum_run_seconds` | 5 | resident work before a switching pause: 0 to 2,592,000, and at most `starvation_bound_seconds` |
 | `max_switch_pauses` | 0 (no cap) | how often the policy sets one request aside for a switch; a cohort pauses as a unit, so one with a member at its cap pauses only at the starvation bound |
 
-A request is interactive unless its client marks it background
-(`llmp-request-class: background`, or `x-claude-code-request-class:
-auxiliary`, D-045) or its model's `max_request_class` is `"background"`
-([request control](#request-control)); a cohort is interactive
-if any member is. A primary cohort weighs the first request for another
-model (the substitute it would run; the queue stays FIFO across classes);
+At enqueue, the server applies the current model ceiling and fixes the
+reported tier, even for a stream that starts with a keepalive. The driver
+selects fresh requests and cohort members in priority order, FIFO within
+each class. Held continuations precede fresh requests for their model.
+After a positive starvation bound elapses in the queue, waiters take
+precedence across classes, oldest first, including at substitute selection.
+Continuations age from the time they were set aside.
+`priority` and `scale` precede interactive requests (the default).
+`flex`, auxiliary work and batches are background, as are requests
+[marked or capped to background](#request-control). Batches wait for
+live cohorts to drain until the starvation bound. A cohort uses its highest member class.
+A primary cohort weighs the first request for another model, and
 a substitute weighs the original cohort set aside for it, of that cohort's
 class. Resident work is the turn's useful work: from its start, or from
 its swap's end (residency cost does not count), and a resumed turn must
 advance before it yields again. Under every policy, the node-wide
 `[client] starvation_bound_seconds` (default 60; D-102, the bound unit
 selection uses) ends the turn once the waiter has waited that long on the
-same clock, counted from when the turn first saw it: it reorders, never
-refuses or cancels. The bound wins under every policy and setting: a
+turn clock or reached the queue bound across turns. It reorders work without
+refusing or cancelling requests. The bound wins under every policy and setting: a
 cohort with a member at its pause cap pauses there, and the configuration
 refuses a `minimum_run_seconds` (`[client]`'s or a model's) above
 `starvation_bound_seconds`. The 30-second quantum, the 5-second minimum run and

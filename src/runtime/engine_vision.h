@@ -170,7 +170,8 @@ std::expected<EncoderGrid, std::string> EncoderGridOf(const VisionContract& cont
 // `contract`, fitted to at most `most` pixels: full scale, or with
 // reduced_decode the least size its fit resizes to (chat::PlanFit).
 chat::ImageDecodeOptions DecodeOptionsOf(const VisionContract& contract, std::uint32_t width,
-                                         std::uint32_t height, std::uint64_t most = 0);
+                                         std::uint32_t height, std::uint64_t most = 0,
+                                         chat::ImageDetail detail = chat::ImageDetail::kAuto);
 
 // One image of a request, fitted on the host, or one window of an audio
 // clip (its log-mel features: planes [bins, frames, 1], width the bins,
@@ -198,7 +199,8 @@ struct VisionImage {
 // pixel limit it came from, which a context's fit moves without changing
 // the size).
 base::Sha256Digest MediaDigest(const VisionContract& contract, std::span<const std::uint8_t> bytes,
-                               bool bidirectional, chat::FittedSize fitted);
+                               bool bidirectional, chat::FittedSize fitted,
+                               chat::ImageDetail detail = chat::ImageDetail::kAuto);
 // Distinct digest for one row span of a row-broken 2-D image grid (e.g.
 // Pixtral `[IMG_BREAK]`): binds the parent image digest, row index `row`,
 // and total row count `grid_h` so every row span has a unique cache identity.
@@ -336,16 +338,19 @@ class VisionLlm final : public Llm {
   std::expected<std::vector<VisionImage>, std::string> FitVideo(
       std::span<const std::uint8_t> bytes, std::uint32_t width, std::uint32_t height,
       std::uint32_t stated_width, std::uint32_t stated_height, const chat::VideoSampling& sampling,
-      const std::function<bool()>* cancelled = nullptr) const;
+      const std::function<bool()>* cancelled = nullptr,
+      chat::ImageDetail detail = chat::ImageDetail::kAuto) const;
   std::expected<VisionImage, std::string> Fit(
       std::span<const std::uint8_t> bytes, const chat::ImageDecodeBounds& bounds,
-      std::uint64_t most = 0, const std::function<bool()>* cancelled = nullptr) const;
+      std::uint64_t most = 0, const std::function<bool()>* cancelled = nullptr,
+      chat::ImageDetail detail = chat::ImageDetail::kAuto) const;
   // Multi-tile image fit (llava_uhd, max_tiles_per_side > 0): returns 1 tile
   // for small images or grid_x * grid_y cropped tiles + 1 overview tile,
   // each keyed distinctly for prefix caching.
   std::expected<std::vector<VisionImage>, std::string> FitTiles(
       std::span<const std::uint8_t> bytes, const chat::ImageDecodeBounds& bounds,
-      const std::function<bool()>* cancelled = nullptr) const;
+      const std::function<bool()>* cancelled = nullptr,
+      chat::ImageDetail detail = chat::ImageDetail::kAuto) const;
   // Its fit memo (fit_memo.h): shared with a completion that remembers its
   // images' fits once its reply is known.
   const std::shared_ptr<FitMemo>& fit_memo() const { return fit_memo_; }

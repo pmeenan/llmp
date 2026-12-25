@@ -99,7 +99,7 @@ struct StreamEncoder::Extra {
   std::uint64_t seq = 0;
   std::string response_id;
   std::string response_model;
-  ServiceTier tier = ServiceTier::kDefault;
+  ServiceTier tier = ServiceTier::kInteractive;
   std::int64_t response_created = 0;
   std::string principal_scope;
   std::string session_id;
@@ -177,10 +177,10 @@ StreamEncoder::Status StreamEncoder::Start(const StreamIdentity& identity,
                       R"("role":"assistant","model":{},"content":[],"stop_reason":null,)"
                       R"("stop_sequence":null,"usage":{{"input_tokens":{},)"
                       R"("cache_creation_input_tokens":{},"cache_read_input_tokens":{},)"
-                      R"("output_tokens":0{}}}}}}})",
+                      R"("output_tokens":0}}}}}})",
                       Quote(identity.id), Quote(identity.model),
                       usage->prompt_tokens - usage->cached_tokens, usage->cache_write_tokens,
-                      usage->cached_tokens, SpeedField(identity.tier)),
+                      usage->cached_tokens),
           sink);
   }
   started_ = true;
@@ -882,10 +882,9 @@ StreamEncoder::Status StreamEncoder::End(const StreamIdentity& identity, StreamS
         std::format(R"({{"type":"message_delta","delta":{{"stop_reason":{},)"
                     R"("stop_sequence":{}}},"usage":{{"input_tokens":{},)"
                     R"("cache_creation_input_tokens":{},"cache_read_input_tokens":{},)"
-                    R"("output_tokens":{}{}}}}})",
+                    R"("output_tokens":{}}}}})",
                     Quote(reason), stop_seq_json, usage.prompt_tokens - usage.cached_tokens,
-                    usage.cache_write_tokens, usage.cached_tokens, usage.completion_tokens,
-                    SpeedField(identity.tier));
+                    usage.cache_write_tokens, usage.cached_tokens, usage.completion_tokens);
     AppendLlmp(delta, usage.llmp);
     Event("message_delta", delta, sink);
     Event("message_stop", R"({"type":"message_stop"})", sink);

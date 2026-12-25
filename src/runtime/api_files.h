@@ -20,6 +20,10 @@ class FileScope {
   inline static thread_local const FileReader* current_ = nullptr;
   const FileReader* previous_;
 };
+std::expected<chat::MessagePart, Error> ParseVisualPart(const base::json::Value& part,
+                                                        const std::string& where, bool video,
+                                                        RequestMemory* memory,
+                                                        MemoryCharge& charge);
 std::expected<chat::ImagePart, Error> FileImage(
     std::string_view id, MemoryCharge& charge, chat::ImageDetail detail = chat::ImageDetail::kAuto);
 std::expected<std::vector<chat::DocumentPart>, Error> FileDocument(std::string_view id,

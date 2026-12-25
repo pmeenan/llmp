@@ -12,17 +12,16 @@
 
 namespace llmp::scheduler {
 
-// A request's class (D-042): interactive by default; background when its
-// client says so (D-045's advisory request class).
-enum class RequestClass : std::uint8_t { kBackground, kInteractive };
+// Ordered by scheduling precedence. Ordinary foreground work is interactive.
+enum class RequestClass : std::uint8_t { kBackground, kInteractive, kPriority };
 
 // The switching policies (D-069; docs/runtime-serving.md, "Switching
 // policies"): when running work pauses, at a completed boundary, for work
 // that waits.
-//   priority-aware (the default): an interactive waiter pauses background
+//   priority-aware (the default): a higher-class waiter pauses lower-class
 //     work after the minimum run; work of one class time-slices at the
 //     quantum (the owner's 2026-10-03 amendment of D-069, which replaced
-//     same-class run-to-completion); a background waiter pauses interactive
+//     same-class run-to-completion); a lower-class waiter pauses higher-class
 //     work only by the starvation bound;
 //   run-to-completion: nothing pauses but by the starvation bound;
 //   time-slicing: any waiter pauses the running work after the quantum.

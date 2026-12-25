@@ -366,6 +366,26 @@ TEST(MediaIntakeTest, AnImagesFitKeyIsItsConversationThroughTheReplyThatFollowed
   Conversation turn1;
   turn1.messages.push_back(ask(""));
   const auto first = item(turn1);
+  EXPECT_TRUE(ReducedDecode(ImageDetail::kLow, false));
+  EXPECT_TRUE(ReducedDecode(ImageDetail::kHigh, true));
+  EXPECT_FALSE(ReducedDecode(ImageDetail::kHigh, false));
+  EXPECT_FALSE(ReducedDecode(ImageDetail::kAuto, false));
+  auto reduced = bounds;
+  reduced.image_reduced_decode = true;
+  auto changed = InspectAndValidateChatMedia(turn1, reduced);
+  ASSERT_TRUE(changed);
+  EXPECT_NE(changed->front().context, first.context);
+  EXPECT_NE(VisualDigest(*png, ImageDetail::kAuto, false),
+            VisualDigest(*png, ImageDetail::kAuto, true));
+  EXPECT_NE(VisualDigest(*png, ImageDetail::kHigh, true),
+            VisualDigest(*png, ImageDetail::kLow, true));
+  auto low = image();
+  low.detail = ImageDetail::kLow;
+  Conversation low_turn;
+  low_turn.messages.push_back(
+      {.role = Role::kUser,
+       .content = std::vector<MessagePart>{low, TextPart{.text = "What is it?"}}});
+  EXPECT_NE(item(low_turn).context, first.context);
   ASSERT_TRUE(first.latest_turn);
   const auto reply = [](std::string_view text) { return ReplyDigest{}.Text(text).Finish(); };
   const auto key_a = FitMemoKey(first.context, reply("A test pattern."), 0, first.digest);

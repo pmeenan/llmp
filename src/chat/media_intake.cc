@@ -29,6 +29,16 @@
 #include "chat/media_decode.h"
 
 namespace llmp::chat {
+
+base::Sha256Digest VisualDigest(std::span<const std::uint8_t> bytes, ImageDetail detail,
+                                bool reduced) {
+  const std::array<std::uint8_t, 2> mode{static_cast<std::uint8_t>(detail),
+                                         static_cast<std::uint8_t>(reduced)};
+  return base::Sha256()
+      .Update(std::as_bytes(std::span(mode)))
+      .Update(std::as_bytes(bytes))
+      .Finish();
+}
 namespace {
 
 std::unexpected<std::string> Refused(std::string why) { return std::unexpected(std::move(why)); }
@@ -264,7 +274,8 @@ void AppendCanonicalJson(base::json::Value value, std::string& out) {
 // the latest turn (no reply follows it yet) by the conversation's digest
 // through its last message, the prefix its key takes once the reply is
 // known. Items are in the conversation's order of media parts.
-void DigestMediaContext(const Conversation& conversation, std::vector<ValidatedMediaItem>& items) {
+void DigestMediaContext(const Conversation& conversation, std::vector<ValidatedMediaItem>& items,
+                        bool reduced_decode) {
   base::Sha256 running;
   const auto field = [&running](char tag, std::string_view text) { Field(running, tag, text); };
   std::size_t next = 0;
@@ -301,10 +312,11 @@ void DigestMediaContext(const Conversation& conversation, std::vector<ValidatedM
       for (const MessagePart& part : *parts) {
         if (const auto* image = std::get_if<ImagePart>(&part)) {
           media('I', static_cast<std::uint8_t>(image->detail));
+          field('R', ReducedDecode(image->detail, reduced_decode) ? "1" : "0");
         } else if (std::holds_alternative<AudioPart>(part)) {
           media('A', 0);
-        } else if (std::holds_alternative<VideoPart>(part)) {
-          media('V', 0);
+        } else if (const auto* video = std::get_if<VideoPart>(&part)) {
+          media('V', static_cast<std::uint8_t>(video->detail));
         } else if (reply) {
           continue;  // its text and tool calls are in its ReplyDigest
         } else if (const auto* text = std::get_if<TextPart>(&part)) {
@@ -523,6 +535,7 @@ std::expected<std::vector<ValidatedMediaItem>, std::string> InspectAndValidateCh
             .audio_windows = 0,
             .video_frames = frames,
             .estimated_tokens = est_tokens,
+            .detail = vid->detail,
             .video_total_frames = geom->frames,
             .video_fps = geom->fps,
             .video_fps_from_timestamps = geom->fps_from_timestamps,
@@ -541,7 +554,7 @@ std::expected<std::vector<ValidatedMediaItem>, std::string> InspectAndValidateCh
         total_tokens, bounds.used_prompt_tokens, total_media_tokens, bounds.context_tokens));
   }
 
-  DigestMediaContext(conversation, items);
+  DigestMediaContext(conversation, items, bounds.image_reduced_decode);
   return items;
 }
 

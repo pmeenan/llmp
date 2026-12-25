@@ -43,62 +43,6 @@ struct PendingReasoningCheck {
   std::string signature;
 };
 
-std::expected<chat::ImagePart, Error> ParseInputImage(const json::Value& part,
-                                                      const std::string& where,
-                                                      RequestMemory* memory, MemoryCharge& charge) {
-  std::string_view url_sv;
-  chat::ImageDetail detail = chat::ImageDetail::kAuto;
-  if (auto d = part.find("detail"); d && !d->is_null()) {
-    const std::string_view val = d->is_string() ? d->string() : std::string_view();
-    if (val == "low") {
-      detail = chat::ImageDetail::kLow;
-    } else if (val == "high") {
-      detail = chat::ImageDetail::kHigh;
-    } else if (val != "auto") {
-      return Bad(std::format(R"({}.detail must be "auto", "low" or "high")", where),
-                 where + ".detail");
-    }
-  }
-  auto img = part.find("image_url");
-  if (img && img->is_string()) {
-    url_sv = img->string();
-  } else if (img && img->is_object()) {
-    if (auto u = img->find("url"); u && u->is_string()) {
-      url_sv = u->string();
-    }
-    if (auto d = img->find("detail"); d && !d->is_null()) {
-      const std::string_view val = d->is_string() ? d->string() : std::string_view();
-      if (val == "low") {
-        detail = chat::ImageDetail::kLow;
-      } else if (val == "high") {
-        detail = chat::ImageDetail::kHigh;
-      } else if (val != "auto") {
-        return Bad(std::format(R"({}.image_url.detail must be "auto", "low" or "high")", where),
-                   where + ".image_url.detail");
-      }
-    }
-  }
-  if (auto id = part.find("file_id"); id && !id->is_null()) {
-    if (img && !img->is_null()) return Bad("ambiguous file_id and image_url", where);
-    return FileImage(id->string(), charge, detail);
-  }
-  if (url_sv.empty()) {
-    return Bad(where + ".image_url is required for input_image", where + ".image_url");
-  }
-  const std::uint64_t b64_bound = ((url_sv.size() * 3) / 4) + 64;
-  if (memory != nullptr && !charge.Add(*memory, b64_bound)) {
-    return std::unexpected(MemoryRefusal(*memory, b64_bound, "input_image content part"));
-  }
-  auto parsed = chat::ParseMediaSource(url_sv, "image/png", 64ULL * 1024 * 1024, false);
-  if (!parsed) {
-    return Bad(std::format("{}.image_url: {}", where, parsed.error()), where + ".image_url");
-  }
-  std::string media_type = std::move(parsed->media_type);
-  parsed = std::expected<chat::ParsedMediaSource, std::string>();
-  return chat::ImagePart{
-      .media_type = std::move(media_type), .source = std::string(url_sv), .detail = detail};
-}
-
 std::expected<chat::Content, Error> ParseMessageContent(const json::Value& content,
                                                         const std::string& at, Role role,
                                                         Ignored& ignored, RequestMemory* memory,
@@ -148,19 +92,18 @@ std::expected<chat::Content, Error> ParseMessageContent(const json::Value& conte
       if (!docs) return std::unexpected(docs.error());
       auto added = AppendDocumentParts(std::move(*docs), parts, memory, charge, "input_file");
       if (!added) return std::unexpected(added.error());
-    } else if (ptype == "input_image") {
-      if (role != Role::kUser) {
-        return Bad(where + ": input_image is only supported in user messages", where + ".type",
-                   "unsupported_content_type");
-      }
-      auto img = ParseInputImage(part, where, memory, charge);
-      if (!img) return std::unexpected(std::move(img.error()));
-      parts.emplace_back(std::move(*img));
+    } else if (ptype == "input_image" || ptype == "input_video") {
+      const bool video = ptype == "input_video";
+      if (role != Role::kUser)
+        return Bad(where + ": unsupported media role", where + ".type", "unsupported_content_type");
+      auto media = ParseVisualPart(part, where, video, memory, charge);
+      if (!media) return std::unexpected(std::move(media.error()));
+      parts.emplace_back(std::move(*media));
       for (std::size_t k = 0; k < part.size(); ++k) {
         const std::string_view key = part.key(k);
-        if (key != "type" && key != "image_url" && key != "file_id" && key != "detail") {
+        if (key != "type" && key != (video ? "video_url" : "image_url") && key != "file_id" &&
+            key != "detail" && key != "cache_control")
           ignored.Add("input[].content[].", key);
-        }
       }
     } else {
       return Bad(std::format("{}.type '{}' is not supported", where, ptype), where + ".type",
@@ -583,7 +526,7 @@ std::expected<ChatRequest, Error> ParseResponsesRequest(std::string_view body,
         }
       }
     } else if (key == "model") {
-      if (!v.is_string() || v.string().empty() || !ModelNameFits(v.string())) {
+      if (!v.is_string() || v.string().empty() || v.string().size() > kMaxModelBytes) {
         return Bad(std::format("model must be a string of 1 to {} bytes", kMaxModelBytes), "model");
       }
       request.model = std::string(v.string());
@@ -705,7 +648,7 @@ std::expected<ChatRequest, Error> ParseResponsesRequest(std::string_view body,
                       if (memory && !charge.Add(*memory, 2 * sizeof(chat::MessagePart)))
                         return std::unexpected(
                             MemoryRefusal(*memory, 2 * sizeof(chat::MessagePart), "tool images"));
-                      auto image = ParseInputImage(p, where, memory, charge);
+                      auto image = ParseVisualPart(p, where, false, memory, charge);
                       if (!image) return std::unexpected(std::move(image.error()));
                       images.emplace_back(std::move(*image));
                       continue;
@@ -888,13 +831,10 @@ std::expected<ChatRequest, Error> ParseResponsesRequest(std::string_view body,
         return Bad(std::format("{} must be an object", key), name);
       }
     } else if (key == "service_tier") {
-      if (!v.is_null()) {
-        const auto tier = v.is_string() ? ParseServiceTier(v.string()) : std::nullopt;
-        if (!tier)
-          return Bad("service_tier must be auto, default, flex, scale, fast or priority", name);
-        request.tier_requested = true;
-        request.tier = *tier;
-      }
+      if (v.is_null()) continue;
+      const auto tier = v.is_string() ? ParseServiceTier(v.string()) : std::nullopt;
+      if (!tier) return Bad("service_tier must be auto, default, flex, scale or priority", name);
+      request.tier = *tier;
     } else if (key == "user" || key == "safety_identifier" || key == "prompt_cache_key") {
       if (!v.is_null() && !v.is_string()) {
         return Bad(std::format("{} must be a string", key), name);

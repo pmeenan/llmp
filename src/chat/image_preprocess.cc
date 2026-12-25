@@ -400,6 +400,19 @@ std::expected<FittedSize, std::string> FitSizeOf(std::uint32_t width, std::uint3
         std::sqrt(static_cast<float>(min_pixels) / (static_cast<float>(h) * static_cast<float>(w)));
     h_bar = by(static_cast<float>(h) * beta, ceil);
     w_bar = by(static_cast<float>(w) * beta, ceil);
+    // Padded video has a hard per-frame cap. Rounding both sides up to
+    // reach the minimum can exceed it even when the source would fit.
+    if (spec.pad == ResizePad::kBottomRight && max_pixels > 0 && h_bar * w_bar > max_pixels) {
+      const auto cells = max_pixels / f / f;
+      if (cells == 0) return std::unexpected("the frame cannot fit one aligned cell");
+      if (w_bar >= h_bar) {
+        h_bar = std::min(h_bar, cells * f);
+        w_bar = std::max<std::int64_t>(f, max_pixels / h_bar / f * f);
+      } else {
+        w_bar = std::min(w_bar, cells * f);
+        h_bar = std::max<std::int64_t>(f, max_pixels / w_bar / f * f);
+      }
+    }
   }
   if (w_bar <= 0 || h_bar <= 0 || w_bar > 65536 || h_bar > 65536)
     return std::unexpected("the image's fitted size is out of range");
