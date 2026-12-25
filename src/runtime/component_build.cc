@@ -1398,6 +1398,11 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
     spec::PolicyRule composition = *stored_policy;
     const bool forced = recipe.serving_rule != nullptr;
     if (forced) composition = *recipe.serving_rule;
+    // Independent classifier inputs share the dense causal prefill pass.
+    // Keep the explicit diagnostic solo arm available for comparisons.
+    if (chat_assets && *chat_assets &&
+        (*chat_assets)->role(settings.architecture) != ChatAssets::Role::kChat)
+      composition.prompts_alone = false;
     if (options.prompts_alone) composition.prompts_alone = *options.prompts_alone;
     if (options.joined_prompt_rows) composition.joined_prompt_rows = *options.joined_prompt_rows;
     auto indexed = components::StageIndexedMasks(hold->spec, 0);

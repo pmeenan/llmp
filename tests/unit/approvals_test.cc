@@ -292,9 +292,16 @@ TEST(Approvals, PerformanceStatusIsTrackedSeparatelyFromServingApproval) {
 
   // A5 qualifies the two remaining Nano formats. DSpark Lightning
   // remains slower and the two unmeasured entries retain their status.
-  EXPECT_EQ(qualified, total - 3U);
-  EXPECT_EQ(unresolved, 0U);
-  EXPECT_EQ(slower, 1U);
+  // F2 adds a slower reranker and guard with unresolved phase timings.
+  const auto* rank = rt::FindApprovalNamed("qwen3-reranker-0.6b");
+  const auto* guard = rt::FindApprovalNamed("qwen3guard-gen-0.6b");
+  ASSERT_NE(rank, nullptr);
+  ASSERT_NE(guard, nullptr);
+  EXPECT_EQ(rank->performance, rt::PerformanceStatus::kSlower);
+  EXPECT_EQ(guard->performance, rt::PerformanceStatus::kUnresolved);
+  EXPECT_EQ(qualified, total - 5U);
+  EXPECT_EQ(unresolved, 1U);
+  EXPECT_EQ(slower, 2U);
   EXPECT_EQ(unmeasured, 2U);
 
   const rt::Approval* cascade_bf16 = rt::FindApprovalNamed("nemotron-labs-cascade-3-30b-a3b");

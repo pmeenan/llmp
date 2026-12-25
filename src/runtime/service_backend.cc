@@ -79,7 +79,9 @@ std::vector<api::ModelInfo> NodeBackend::Models() const {
       const auto& l = static_cast<Llm&>(*m);
       api::ModelInfo info;
       info.name = entry.name;
-      info.chat = true;
+      info.rerank = l.role() == ChatAssets::Role::kRerank;
+      info.moderation = l.role() == ChatAssets::Role::kModeration;
+      info.chat = !info.rerank && !info.moderation;
       info.context = l.usable_context();
       info.render_bytes = l.render_bytes();
       info.display_name = entry.name;
@@ -98,8 +100,8 @@ std::vector<api::ModelInfo> NodeBackend::Models() const {
       info.max_completion_tokens = l.usable_context();
       info.default_parameters = l.sampling_defaults();
       info.has_default_parameters = true;
-      info.tools = l.tool_format() != nullptr;
-      info.thinking = l.think_start().has_value();
+      info.tools = info.chat && l.tool_format() != nullptr;
+      info.thinking = info.chat && l.think_start().has_value();
       if (!info.architecture.empty()) {
         info.description = std::format("{} ({})", entry.name, info.architecture);
       }
@@ -113,7 +115,7 @@ std::vector<api::ModelInfo> NodeBackend::Models() const {
       info.audio = audio != nullptr;
       info.translation = false;  // Audio chat translation has no verified model yet.
       info.transcription = audio != nullptr && !audio->audio_input.transcribe.empty();
-      info.fim = chat::DetectFimTokens(l.tokenizer()).has_value();
+      info.fim = info.chat && chat::DetectFimTokens(l.tokenizer()).has_value();
       models.push_back(std::move(info));
       continue;
     }

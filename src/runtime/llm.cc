@@ -1508,6 +1508,7 @@ Status Llm::AdoptChatAssets(std::expected<ChatAssets, std::string> assets,
     if (!chosen) return Error(chosen.error());
     candidate.chat = std::move(*chosen);
   }
+  role_ = assets->role(settings_.architecture);
   // Publication cannot fail or allocate. The candidate takes every old payload
   // and its independent charge, keeping old+new funded through the last swap.
   static_assert(std::is_nothrow_swappable_v<decltype(template_)>);

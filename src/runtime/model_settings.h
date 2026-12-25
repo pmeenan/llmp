@@ -350,6 +350,18 @@ std::expected<ArtifactFacts, std::string> ArtifactFactsOf(
 // what the artifact keeps (a patched template, a tokenizer experiment).
 inline constexpr std::size_t kMaxTokenizerBytes = std::size_t{64} << 20U;
 struct ChatAssets {
+  enum class Role : std::uint8_t { kChat, kRerank, kModeration };
+  Role role(std::string_view architecture) const {
+    if (architecture != "qwen3" || !chat_template) return Role::kChat;
+    const auto& text = *chat_template;
+    if (text.contains("<Instruct>:") && text.contains("<Query>:") && text.contains("<Document>:") &&
+        text.contains("Judge whether the Document"))
+      return Role::kRerank;
+    if (text.contains("<BEGIN SAFETY POLICY>") && text.contains("Safety: Controversial") &&
+        text.contains("<BEGIN UNSAFE CONTENT CATEGORIES>") && text.contains("Categories: None"))
+      return Role::kModeration;
+    return Role::kChat;
+  }
   tokenizer::TokenizerSpec spec;
   std::optional<std::string> chat_template;  // none: the model has no chat turns
   // Populated when assets were loaded from a Tekken v15 `tekken.json` with

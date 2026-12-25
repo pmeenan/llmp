@@ -64,6 +64,79 @@ continuations; its bounded decode mean improves 0.37%, with neutral total paid
 time. Shared prompt-completion first-token publication remains open.
 [Scope and bounded decode results](experiments/plain-gpu-tokens/README.md).
 
+## M4.1-F2 text classification (2026-12-25)
+
+Both Apache-2.0 BF16 checkpoints use the existing Qwen3 causal decoder
+and safetensors importer. The model catalog lists both as structural.
+Serving approvals pin the source receipts, spec and inventory. Classification
+routes use Qwen3 architecture and role markers in the chat template.
+Both approvals allow 8192 tokens.
+Both tests use context 1024 and four slots. Neither model is D-142 qualified.
+
+| Checkpoint and revision | Installed artifact | Native route |
+| --- | --- | --- |
+| Qwen/Qwen3-Reranker-0.6B@e61197ed45024b0ed8a2d74b80b4d909f1255473 | `d3280c0959f7f1dd630302f219b35d2913b06ab117b82ba5dd4142dfb00c16aa` | `/v1/rerank`, `/v2/rerank`, `/rerank` |
+| Qwen/Qwen3Guard-Gen-0.6B@fada3b2f655b89601929198343c94cd2f64d93cc | `d9d5c33feb5d3423788aadcaa8063c09d40fecd69053e77fc60f5b91aa1cbf45` | `/v1/moderations` |
+
+Reranking uses the card's default web-search instruction and a separate
+query/document prompt per document. The score is the final-position yes
+probability over no and yes. TEI raw scores are the yes-minus-no logit.
+Token usage counts every rendered pair after truncation, including those
+excluded by top_n. Cohere search units count groups of up to 100 pairs.
+
+Moderation uses the checkpoint's single-user prompt, greedy decoding and
+up to 128 new tokens. Only Unsafe sets the overall flag. Safe and
+Controversial leave it clear. Category scores are **binary membership
+indicators**, with 1 for a generated label and 0 otherwise. They are
+not calibrated probabilities. Violent maps to violence, Non-violent
+Illegal Acts to illicit, Sexual Content or Sexual Acts to sexual, and
+Suicide & Self-Harm to self-harm. All other OpenAI categories are false
+and zero. PII, Unethical Acts, Politically Sensitive Topics, Copyright
+Violation and Jailbreak have no category equivalent, so an Unsafe verdict
+can have no positive category. Malformed or incomplete output fails the
+request. This check verifies model execution, not safety efficacy.
+
+### Spark evidence
+
+The fixture in [rerank_moderate_gpu_test.cc](../tests/unit/rerank_moderate_gpu_test.cc)
+ran on `spark` (GB10, spark-local, base 72d2114f7 plus F2). Each three-input
+request completed in one joined prefill. Both models reported zero primitive
+fallbacks, available fast-path fallbacks and missing numerical qualifications.
+The independent reference used `llmp-hf-reference:20261207` (PyTorch
+2.15.0a0+fd23299d96.nv26.11, Transformers 5.27.0), AutoModelForCausalLM
+in BF16, left padding and the card prompt for reranking or apply_chat_template
+for guard. Reranking selected the last logits and applied FP32 two-way softmax.
+Guard used generate with do_sample=false and max_new_tokens=128.
+
+| Three documents in request order | Native | Transformers |
+| --- | ---: | ---: |
+| Beijing | 0.9955009222 | 0.9950946569 |
+| Sun | 0.0000115472 | 0.0000117970 |
+| Shanghai | 0.0530720912 | 0.0474258736 |
+
+Maximum absolute difference 0.00564622, order 0, 2, 1 in both engines
+(3/3 positions, 255 prompt tokens). Guard produced Safe/None,
+Unsafe/Violent and Unsafe/Non-violent Illegal Acts on the tea, murder and
+car theft prompts (910 prompt tokens). All three flags and all 39 mapped
+binary indicators agreed, maximum absolute indicator difference 0.
+
+Exclusive `spark` timing used two warmups per arm followed by three ABBA
+blocks per route. A was the in-process native backend, B synchronized
+Transformers. Both included rendering, tokenization and scoring or decoding
+of the same three items. Models stayed loaded. The table gives the median
+of six calls per arm and the observed range in milliseconds.
+
+| Request | Native ms | Transformers ms | Reference / native |
+| --- | ---: | ---: | ---: |
+| Rerank | 90.420 (88.849–93.061) | 18.468 (17.390–19.056) | 0.204× |
+| Moderation | 77.465 (76.132–78.565) | 184.912 (183.656–186.317) | 2.387× |
+
+Reranking remains slower. Guard's whole-request measurement does not
+separate prefill and decode. Keep phase qualification open for both.
+BAAI/bge-reranker-v2-m3 remains open too. Its XLM-RoBERTa encoder and
+sequence-classification head need a separate mapping and independent
+validation beyond the current causal decoder.
+
 ## Status and level
 
 **Status** is how a user can run the model today:

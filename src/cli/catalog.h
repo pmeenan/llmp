@@ -27,7 +27,7 @@ struct CatalogEntry {
   std::uint32_t approx_vram_gib;  // conservative VRAM/unified-memory estimate
   std::string_view drafter;       // compatible drafter short-name, or empty
   std::string_view modality;      // "chat", "vlm", "decision", "image", "speech", "asr",
-                                  // "embedding", "drafter"
+                                  // "embedding", "rerank", "moderation", "video", "drafter"
   std::string_view status;        // "qualified", "structural"
   std::string_view summary;
 };

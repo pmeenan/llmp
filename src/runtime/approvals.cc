@@ -2998,7 +2998,59 @@ constexpr std::array kGlm53Dflash2Sources{
 
 constexpr std::uint32_t kAnyOwners = std::numeric_limits<std::uint32_t>::max();
 
+constexpr std::array kQwen3RankSources{
+    SourceReceipt{"chat_template.jinja",
+                  "6f682162495ec5b39fd9005c01b6aa2a74669379fe967039f1e2cbbe8752369d", 741},
+    SourceReceipt{"config.json", "d479c427a9ca5295218063d4f9aca4f297ab4ac27487cca7af42c84643d51ef0",
+                  727},
+    SourceReceipt{"generation_config.json",
+                  "81051cd3f6e77013827148d0b8a6ead93f8ac390d5ab805f849199f0af6a08db", 214},
+    SourceReceipt{"model.safetensors",
+                  "27cd75a405b9c1b46b59abfd88aaa209e6fed2a1972cde9b70e7659537c5e65b", 1191588280},
+    SourceReceipt{"tokenizer.json",
+                  "aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492dae4", 11422654},
+    SourceReceipt{"tokenizer_config.json",
+                  "253153d0738ceb4c668d2eff957714dd2bea0b56de772a9fdccd96cbf517e6a0", 9706},
+};
+constexpr std::array kQwen3GuardSources{
+    SourceReceipt{"config.json", "4674816bdf440c113a9ca87aedfa069b67f7cabbd89e71da7d4e4a68adce4af4",
+                  727},
+    SourceReceipt{"generation_config.json",
+                  "5f0bc42aae9f779d06bf620ce685a02cb0cde802d0f27f05c7331aaf0e1fd2d7", 161},
+    SourceReceipt{"model.safetensors",
+                  "4f3ce47ebd968cddb67de08d8764f8ede7c410a7d1fb9e08145a4c7a2f2e5c0f", 1503300328},
+    SourceReceipt{"tokenizer.json",
+                  "aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492dae4", 11422654},
+    SourceReceipt{"tokenizer_config.json",
+                  "934e187433b06c5d28519e0347dd293084cf28621f00a86ae7e24e42f8b53e81", 9601},
+};
+
 constexpr std::array kApprovals{
+    // M4.1-F2, docs/model-support.md. Serving checks only.
+    Approval{.name = "qwen3-reranker-0.6b",
+             .label = "Qwen3Rank",
+             .architecture = "qwen3",
+             .container = "safetensors",
+             .sources = kQwen3RankSources,
+             .tensors = 310,
+             .inventory = "9282acdfd9beecd7269d2c940e77d21672b66a2f909fee3996d53f3dd4ac93b3",
+             .spec = "a5c37ae115b1abbbf9bfd5edc6bc8f7e67a64df8a8e7da2b5775870fc9cae084",
+             .tied_output = true,
+             .max_context = 8192,
+             .max_slots = 4,
+             .performance = PerformanceStatus::kSlower},
+    Approval{.name = "qwen3guard-gen-0.6b",
+             .label = "Qwen3Guard",
+             .architecture = "qwen3",
+             .container = "safetensors",
+             .sources = kQwen3GuardSources,
+             .tensors = 311,
+             .inventory = "3b956cfa3218191762fea3467217ace5edd012c02ef4cc2ae8372048f642b392",
+             .spec = "970db2062fac02bbe605129fb17145c336b881bafa99dd48caa4431502bbe17c",
+             .tied_output = false,
+             .max_context = 8192,
+             .max_slots = 4,
+             .performance = PerformanceStatus::kUnresolved},
     // Gemma 2 2B Q8_0 (Track1-Q8-Post81b12a79, track1-q8-qual3 on spark-b,
     // docs/experiments/m35-perf-audit/track1-q8-post81b12a79.md): D-142 qualified
     // (8/8 faster, 0 slower, 0 unresolved, greedy_ok=true, cache_n_violations=0)

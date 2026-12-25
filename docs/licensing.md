@@ -1744,3 +1744,21 @@ Stage `LICENSE` alongside `silero_vad.onnx` (2,327,524 bytes, SHA-256
 The independently implemented Apache-2.0 CPU evaluator reads only the fixed
 16 kHz tensor ranges after validating the entire file. No upstream code,
 weights or ONNX runtime are linked into the server.
+
+## Qwen text classifiers (M4.1-F2)
+
+The NAS archive holds the following unmodified Hugging Face checkpoints.
+The weights are user-installed, never bundled with the runtime.
+
+- [Qwen3-Reranker-0.6B](https://huggingface.co/Qwen/Qwen3-Reranker-0.6B/tree/e61197ed45024b0ed8a2d74b80b4d909f1255473)
+  declares Apache-2.0 in the model card. The pair prompt and yes/no scoring
+  protocol come from that card's Transformers example.
+- [Qwen3Guard-Gen-0.6B](https://huggingface.co/Qwen/Qwen3Guard-Gen-0.6B/tree/fada3b2f655b89601929198343c94cd2f64d93cc)
+  includes the Apache-2.0 LICENSE. The single-user prompt in
+  `src/runtime/service_classification.cc` adapts the user branch of its
+  tokenizer_config.json template. The runtime inserts tokenized input
+  directly and does not execute checkpoint code.
+
+Both templates are permissive core material under Apache-2.0. Retain the
+license and attribution on redistribution. Transformers and PyTorch run
+only in the reference container.

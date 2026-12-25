@@ -54,7 +54,7 @@ llmp_add_std_pch(llmp_runtime_llm)
 # on the engine's paged node, in CUDA builds; elsewhere a refusal.
 if(LLMP_CUDA)
   add_library(llmp_runtime_serving STATIC pair_service.cc serving.cc serving_diagnostics.cc serving_memory.cc serving_swap.cc
-                                          serving_trace.cc serving_warm.cc service_backend.cc service_cohort.cc
+                                          serving_trace.cc serving_warm.cc service_backend.cc service_classification.cc service_cohort.cc
                                           component_build.cc component_build_pipeline.cc component_build_vision.cc component_image_build.cc engine_video.cc serve_commands.cc
                                           serve_api.cc)
   target_link_libraries(llmp_runtime_serving PUBLIC llmp_runtime llmp_runtime_llm llmp_engine

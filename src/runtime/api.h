@@ -51,6 +51,7 @@
 #include "config/node_config.h"
 #include "execution/sampling.h"
 #include "runtime/intake_limits.h"
+#include "runtime/moderation_verdict.h"
 #include "runtime/reasoning_sig.h"
 #include "runtime/retain_mode.h"
 #include "scheduler/switching_policy.h"
@@ -453,6 +454,7 @@ struct RerankRequest {
   Truncation truncate = Truncation::kNone;
 };
 struct RerankResult {
+  MemoryCharge charge;
   // One finite score per document in input order, raw only when requested.
   std::vector<float> scores;
   std::uint64_t prompt_tokens = 0;
@@ -462,15 +464,8 @@ struct ModerationRequest {
   std::string model;
   std::vector<std::string> inputs;
 };
-struct ModerationCategory {
-  bool flagged;
-  float score;
-};
-struct ModerationVerdict {
-  bool flagged;
-  std::map<std::string, ModerationCategory> categories;
-};
 struct ModerationResult {
+  MemoryCharge charge;
   std::vector<ModerationVerdict> results;
 };
 std::expected<RerankRequest, Error> ParseRerankRequest(std::string_view body, RequestMemory& memory,

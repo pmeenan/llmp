@@ -326,6 +326,10 @@ target_compile_definitions(silero_vad_test PRIVATE
     LLMP_VAD_CLIP="${PROJECT_SOURCE_DIR}/docs/experiments/m35-p4-audio/inputs/lights.wav")
 llmp_gtest(silero_vad_test TEST_PREFIX unit. PROPERTIES LABELS unit)
 
+add_executable(rerank_moderate_test rerank_moderate_test.cc)
+target_link_libraries(rerank_moderate_test PRIVATE llmp_runtime)
+llmp_gtest(rerank_moderate_test TEST_PREFIX unit. PROPERTIES LABELS unit)
+
 add_executable(api_test api_test.cc api_tools_test.cc stream_encoder_test.cc image_wave_policy_test.cc)
 target_compile_definitions(api_test PRIVATE
     LLMP_VAD_CLIP="${PROJECT_SOURCE_DIR}/docs/experiments/m35-p4-audio/inputs/lights.24k.wav")
@@ -2626,6 +2630,10 @@ if(LLMP_CUDA)
   # tools/reference/qwen35_hidden_golden.py, through support/golden.h).
   # Clef decisions served against upstream PyTorch on real Jev requests
   # (slice P1; the published decision composition in the v1 store).
+  add_executable(rerank_moderate_gpu_test rerank_moderate_gpu_test.cc)
+  target_link_libraries(rerank_moderate_gpu_test PRIVATE llmp_runtime_serving llmp_test_v1_frozen)
+  llmp_gpu_gtest(rerank_moderate_gpu_test MODELS)
+
   add_executable(decision_serving_gpu_test decision_serving_gpu_test.cc)
   target_include_directories(decision_serving_gpu_test PRIVATE "${PROJECT_SOURCE_DIR}/tests")
   target_link_libraries(decision_serving_gpu_test PRIVATE llmp_runtime_serving llmp_artifact

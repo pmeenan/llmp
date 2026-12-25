@@ -325,6 +325,28 @@ constexpr auto kCatalog = std::to_array<CatalogEntry>({
      .modality = "image",
      .status = "qualified",
      .summary = "Fast distilled image generation on /v1/images/generations"},
+    {.short_name = "qwen3-reranker-0.6b",
+     .display_name = "Qwen3-Reranker-0.6B",
+     .repo = "Qwen/Qwen3-Reranker-0.6B",
+     .revision = "e61197ed45024b0ed8a2d74b80b4d909f1255473",
+     .format = "BF16",
+     .quant_filter = "",
+     .approx_vram_gib = 2,
+     .drafter = "",
+     .modality = "rerank",
+     .status = "structural",
+     .summary = "Cross-encoder document reranking"},
+    {.short_name = "qwen3guard-gen-0.6b",
+     .display_name = "Qwen3Guard-Gen-0.6B",
+     .repo = "Qwen/Qwen3Guard-Gen-0.6B",
+     .revision = "fada3b2f655b89601929198343c94cd2f64d93cc",
+     .format = "BF16",
+     .quant_filter = "",
+     .approx_vram_gib = 2,
+     .drafter = "",
+     .modality = "moderation",
+     .status = "structural",
+     .summary = "Single-user safety classification"},
     {.short_name = "qwen3-tts-0.6b",
      .display_name = "Qwen3-TTS-12Hz-0.6B CustomVoice",
      .repo = "Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice",
@@ -547,6 +569,8 @@ std::vector<std::string_view> CatalogModalities(std::string_view modality) {
   if (m == "image") return {"image"};
   if (m == "speech") return {"audio"};
   if (m == "asr") return {"audio", "text"};
+  if (m == "rerank") return {"text", "rerank"};
+  if (m == "moderation") return {"text", "moderation"};
   if (m == "embedding") return {"text", "embedding"};
   if (m == "video") return {"video"};
   if (m == "drafter") return {"drafter"};
@@ -572,6 +596,8 @@ std::vector<std::string_view> CatalogSupportedParameters(std::string_view modali
   if (m == "asr") {
     return {"file", "language", "prompt", "response_format"};
   }
+  if (m == "rerank") return {"query", "documents", "top_n", "return_documents", "truncate"};
+  if (m == "moderation") return {"input"};
   if (m == "embedding") {
     return {"input", "dimensions", "encoding_format"};
   }

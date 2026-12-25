@@ -794,8 +794,9 @@ Live client loops and optional provider support still need acceptance tests.
 These JSON POST routes share inference authentication, request memory,
 cancellation and model aliases. Check each model's `capabilities.endpoints`,
 `rerank` and `moderation` before selecting a pipeline. Discovery lists the
-routes even when no installed model can serve them. Native rerankers and
-guardrails still need weights, independent quality gates and D-142 qualification.
+routes even when no installed model can serve them. Native Qwen3-Reranker and
+Qwen3Guard-Gen have [real-weight comparisons](model-support.md). D-142
+phase qualification remains open.
 Unavailable pipelines return errors without scores or verdicts.
 
 - TEI `/embed` accepts `inputs` (one text or a list), optional `model`,

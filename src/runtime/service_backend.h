@@ -50,6 +50,8 @@ struct TurnRetention {
   std::uint64_t snapshot_room = 0;
 };
 
+// The dispatcher queries both interfaces on the same backend instance.
+// NOLINTNEXTLINE(misc-multiple-inheritance)
 class NodeBackend final : public api::Backend, public api::CooperativeBackend {
   class ChatWork final : public api::CooperativeBackend::Work {
    public:
@@ -355,9 +357,9 @@ class NodeBackend final : public api::Backend, public api::CooperativeBackend {
   std::expected<api::Completion, api::Error> Complete(const api::CompletionRequest& request,
                                                       api::Exchange& exchange) override;
 
-  std::expected<std::string, api::Error> InspectTokens(const api::ChatRequest&,
-                                                       const api::CompletionRequest*,
-                                                       bool) override;
+  std::expected<std::string, api::Error> InspectTokens(const api::ChatRequest& request,
+                                                       const api::CompletionRequest* raw,
+                                                       bool decode) override;
   std::expected<std::uint32_t, api::Error> CountTokens(const api::ChatRequest& request) override;
 
   // Closes a lineage handle in the node's retention entries (D-148).
@@ -366,6 +368,18 @@ class NodeBackend final : public api::Backend, public api::CooperativeBackend {
   // arrival (ServingRetention::Track, M6 B2b).
   void Arrived(const std::shared_ptr<const api::Arrival>& arrival) override;
 
+  std::expected<api::RerankResult, api::Error> Rerank(const api::RerankRequest& request,
+                                                      api::Exchange& exchange) override;
+  std::size_t RerankBatchCapacity(std::string_view model) override;
+  std::vector<std::expected<api::RerankResult, api::Error>> RerankBatch(
+      std::span<const api::RerankRequest* const> requests,
+      std::span<api::Exchange* const> exchanges) override;
+  std::expected<api::ModerationResult, api::Error> Moderate(const api::ModerationRequest& request,
+                                                            api::Exchange& exchange) override;
+  std::size_t ModerationBatchCapacity(std::string_view model) override;
+  std::vector<std::expected<api::ModerationResult, api::Error>> ModerateBatch(
+      std::span<const api::ModerationRequest* const> requests,
+      std::span<api::Exchange* const> exchanges) override;
   std::expected<api::SystemOneResult, api::Error> Decide(const api::SystemOneRequest& request,
                                                          api::Exchange& exchange) override;
   std::size_t DecisionBatchCapacity(std::string_view model) override;
@@ -450,6 +464,8 @@ class NodeBackend final : public api::Backend, public api::CooperativeBackend {
   void PreemptForTest(api::CooperativeBackend::Work& work);
 
  private:
+  struct Classification;
+  void Classify(std::span<Classification> members);
   struct Lane;
   Status AdvancePrefillWave();
   // NextUnit and Advance for one lane (lane_), its members `work`.
@@ -704,8 +720,8 @@ class NodeBackend final : public api::Backend, public api::CooperativeBackend {
     ChatWork* prompt = nullptr;
     std::array<ChatWork*, Llm::kMaxBranches> prefill{};
     std::size_t prefill_count = 0;
-    std::vector<ChatWork*> decode{};
-    std::vector<ChatWork*> output{};
+    std::vector<ChatWork*> decode;
+    std::vector<ChatWork*> output;
     bool swap = false;
     bool media_wait = false;
   };

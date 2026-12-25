@@ -1341,6 +1341,7 @@ class Llm : public Served {
   // The state layout identity (after Setup) for entry-store compatibility.
   std::string KeptLayout() const;
   // The content digest (D-138) of the artifact the model was built from.
+  ChatAssets::Role role() const { return role_; }
   const std::string& artifact_content() const { return artifact_content_; }
   const std::string& architecture() const { return architecture_; }
   // The runner's execution seal, when its source supplies one. Snapshot
@@ -2896,6 +2897,7 @@ class Llm : public Served {
   std::filesystem::path checkpoint_directory_;
   std::optional<artifact::IdentityPartition> cell_partition_;
   std::string cell_index_;
+  ChatAssets::Role role_ = ChatAssets::Role::kChat;
   std::string artifact_content_;
   std::uint64_t checkpoint_serial_ = 0;  // the next kept checkpoint file's
   Clock::duration retention_ = kTurnCheckpointRetention;

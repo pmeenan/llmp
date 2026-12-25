@@ -12091,6 +12091,18 @@ TEST(ApiRetrieval, ValidationIdentifiesFields) {
                                        memory, api::TextProtocol::kTei));
 }
 
+TEST_F(ServerTest, RetrievalRejectsWrongClassifier) {
+  Stop();
+  backend_.custom_models = {{.name = "rank", .chat = false, .rerank = true},
+                            {.name = "guard", .chat = false, .moderation = true}};
+  Start({});
+  EXPECT_THAT(Exchange(PostPath("/v1/moderations", R"({"model":"rank","input":"q"})")),
+              HasSubstr("400 Bad Request"));
+  EXPECT_THAT(
+      Exchange(PostPath("/v1/rerank", R"({"model":"guard","query":"q","documents":["d"]})")),
+      HasSubstr("400 Bad Request"));
+}
+
 TEST_F(ServerTest, RetrievalReranksAllProtocols) {
   Stop();
   backend_.custom_models = {{.name = "rank", .chat = false, .rerank = true}};
@@ -12257,12 +12269,14 @@ TEST(ApiRetrieval, RejectsInvalidBackendOutputsAndChargesRequests) {
   api::RerankRequest req;
   req.documents = {"a"};
   EXPECT_FALSE(api::RerankJson("id", req, {}));
-  EXPECT_FALSE(api::RerankJson("id", req, {.scores = {std::numeric_limits<float>::infinity()}}));
+  EXPECT_FALSE(api::RerankJson("id", req,
+                               {.charge = {}, .scores = {std::numeric_limits<float>::infinity()}}));
   api::ModerationRequest mod;
   mod.inputs = {"x"};
   EXPECT_FALSE(api::ModerationJson("id", mod, {}));
   EXPECT_FALSE(api::ModerationJson(
-      "id", mod, {.results = {{.flagged = false, .categories = {{"test", {false, -1.F}}}}}}));
+      "id", mod,
+      {.charge = {}, .results = {{.flagged = false, .categories = {{"test", {false, -1.F}}}}}}));
 }
 
 TEST_F(ServerTest, EmbeddingsRouteServesFloatBase64DimensionsBatchesAndRefusesWrongModel) {
