@@ -89,7 +89,12 @@ and license/provenance obligations stay binding. (D-121)
   reference per phase (D-085, D-142). No runtime plugin ABI. (D-028, D-052, D-053, D-080)
 - **One engine of shared components; optimize once.** Models are component
   specs over our graph IR, not per-family code; an optimization lands in the
-  component, pattern or lifecycle piece, never one model. Sharding is TP, PP
+  component, pattern or lifecycle piece, never one model. Parameterize kernels,
+  fusion matchers, and numerical-evidence rules across natural shape, encoding,
+  and layout families — never gate on one model's literal dimensions, head
+  counts, weight encoding, or fused-only layout — and check fallback and
+  missing-qualification counters (`--debug-plans` / runtime logs) at first
+  bring-up before profiling (owner, 2026-12-24). Sharding is TP, PP
   and EP of any shape, minimizing cross-device traffic. (D-107)
 - **NVIDIA first; portable boundaries when free.** No vendor types in the core;
   memory, paging, transport behind narrow providers (CUDA VMM only, for now).

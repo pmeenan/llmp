@@ -960,6 +960,22 @@ x86/Arm), and `transformers` PR `#50903` for Hy4.1-flash; vLLM
 **Scope (all pieces land as shared components, formats, and capability-gated
 kernels — never per-model code, D-107):**
 
+### Part 0 — Codebase narrow-gate inventory & generalization sweep (owner, 2026-12-24)
+
+- [ ] **Audit and generalize narrow fast-path gates before new-model bring-up:**
+      - Inventory `src/planner/fusions.cc`, `src/kernels/`,
+        `src/runtime/numerical_evidence.cc`, `src/runtime/pair_serving.cc`, and
+        `src/components/` for hardcoded single-model dimensions, head counts,
+        weight encodings (e.g. `kF32`-only where kernels support `kFloats`),
+        fused-only layouts, activation-only epilogues, or single-phase
+        lifecycle gates (`phase == kDecode`-only).
+      - Generalize every found narrow gate across its natural shape, encoding,
+        and layout family with targeted unit/GPU regression tests so new
+        models and quant formats inherit existing fast paths on Day 1.
+      - Add a bring-up check asserting zero unexplained fast-path fallbacks or
+        missing numerical qualifications (`--debug-plans` / runtime counters)
+        before running `nsys` roofline profiling on Hy4.1-flash and Dory 2.0.
+
 ### Part A — Hy4.1-flash (`hy_v4_flash`)
 
 - [ ] **Declarative mapping, native importer & mixed-precision
