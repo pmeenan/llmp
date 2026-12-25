@@ -1281,6 +1281,54 @@ TEST(PartitionTest, PrimitiveAndFusedKdaCommitMatchWholeForEveryKeptPrefix) {
   }
 }
 
+TEST(PartitionTest, ShiftedSinkhornKeepsPreviousMixAndAllOutputsOnBothRanks) {
+  for (const bool shifted : {false, true}) {
+    SCOPED_TRACE(shifted);
+    ir::Builder b;
+    b.SetComponent(1);
+    const auto x = b.Input(Format(Encoding::kF32, {64, 4, 33}));
+    const auto fn = b.Weight(Format(Encoding::kF32, {256, 24}), {.component = 1, .role = 0});
+    const auto scale = b.Input(Format(Encoding::kF32, {3}));
+    const auto base = b.Input(Format(Encoding::kF32, {24}));
+    const auto norm = b.Input(Format(Encoding::kF32, {64}));
+    const auto previous = b.Input(Format(Encoding::kF32, {4, 33}));
+    const std::array sources{x, fn, scale, base, norm, previous};
+    const auto out = b.Fused(
+        ir::FusedKind::kSinkhornHcInit, std::span(sources).first(shifted ? 6U : 5U),
+        ir::SinkhornPreParams{.streams = 4, .eps = 1e-5F, .hc_eps = 1e-6F, .iterations = 20});
+    ASSERT_EQ(out.n, shifted ? 4U : 3U);
+    for (unsigned i = 0; i < out.n; ++i) b.Output(out[i]);
+    auto graph = std::move(b).Finish();
+    ASSERT_TRUE(graph) << graph.error().detail;
+    Assignment assignment{
+        .topology = Uniform(2, kAmple), .stages = {{0, 1}}, .stage_of_layer = {0}};
+    assignment.per_layer.push_back(
+        {ComponentPlacement{.component = 1, .def = &components::defs::HcMix(), .devices = {0, 1}}});
+    auto parts = Partition(*graph, assignment);
+    if (!shifted) {
+      ASSERT_FALSE(parts);
+      EXPECT_NE(parts.error().find("partition the primitive graph"), std::string::npos);
+      continue;
+    }
+    ASSERT_TRUE(parts) << parts.error();
+    ASSERT_EQ(parts->devices.size(), 2U);
+    EXPECT_TRUE(parts->groups.empty());
+    for (const auto& device : parts->devices) {
+      const auto& local = device.graph;
+      const auto nodes = local.nodes();
+      const auto it = std::ranges::find_if(nodes, [](const auto& node) {
+        return node.key == ir::Fused(ir::FusedKind::kSinkhornHcInit);
+      });
+      ASSERT_NE(it, nodes.end());
+      ASSERT_TRUE(it->source(5).valid());
+      EXPECT_EQ(local.tensor(it->src[5]).shape().ne, graph->tensor(previous).shape().ne);
+      ASSERT_EQ(it->nout, 4U);
+      for (unsigned i = 0; i < it->nout; ++i)
+        EXPECT_EQ(local.tensor(it->out[i]).shape().ne, graph->tensor(out[i]).shape().ne);
+    }
+  }
+}
+
 TEST(PartitionTest, CommitSlicesEachSavedQkvBandForTheLocalHeads) {
   ir::Builder b;
   b.SetComponent(1);

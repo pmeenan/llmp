@@ -208,6 +208,36 @@ TEST(LlmServingPolicyTest, AnExplicitDomainCannotManufacturePhysicalStageOrOwner
   EXPECT_FALSE(rt::ValidateServingEnvelope(*domain, {}, batching, 4));
 }
 
+TEST(ComponentSetupTest, ShiftedHcMeasuresShortPrefillBeforeTheFusedChunk) {
+  std::array<llmp::model::StateLayoutDerived, 1> layouts{};
+  layouts[0].context = 512;
+  std::array batching{Source().batching};
+  for (const auto chunk : {16U, 32U, 33U, 256U, 288U, 289U}) {
+    SCOPED_TRACE(chunk);
+    layouts[0].max_rows = chunk;
+    batching[0].max_step_rows = chunk;
+    for (const auto owners : {1U, 4U}) {
+      SCOPED_TRACE(owners);
+      const auto shapes =
+          rt::ComponentSetupShapes(layouts, batching, owners, 256, {}, nullptr, {}, true, false,
+                                   false, false, false, false, true, false, /*shifted_hc=*/true);
+      ASSERT_TRUE(shapes) << shapes.error();
+      for (const bool greedy : {false, true}) {
+        for (unsigned width = 1; width <= owners; ++width) {
+          const auto has_prefill = [&](unsigned rows) {
+            return std::ranges::any_of(*shapes, [=](const auto& shape) {
+              return shape.phase == llmp::planner::Phase::kPrefill && shape.rows() == rows &&
+                     shape.segments.size() == width && shape.segments.front().greedy == greedy;
+            });
+          };
+          EXPECT_TRUE(has_prefill(width * (chunk / width)));
+          EXPECT_EQ(has_prefill(width * (32U / width)), chunk >= 32 && chunk <= 288);
+        }
+      }
+    }
+  }
+}
+
 TEST(ComponentSetupTest, AutomaticMeasurementsFollowTheActualScheduleAndComponentRowBound) {
   namespace md = llmp::model;
   namespace pl = llmp::planner;

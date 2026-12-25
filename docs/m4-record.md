@@ -59,6 +59,18 @@ DeepSeek C4 varied substantially between clean runs on the base and
 final builds, from 777 to 1,179 tok/s prefill and 44.82 to 80.05 tok/s
 decode. These single runs and the paired traces leave M4 open.
 
+[Wave 7E](experiments/m4-wave7-roofline.md#wave-7e-verification) fixed
+shifted HC partitioning and short-prefill setup sizing. Final clean 8K C1/C4
+reached 1,452/1,755 tok/s for GLM EXL3, 1,123/1,312 for GLM NVFP4
+and 916/1,136 for DeepSeek. Each rate is one final-pass observation.
+Across 7E clean attempts, GLM EXL3 C4 decode measured 84.26 / 79.29 /
+75.21 tok/s versus 85.27 in 7C. DFlash2 speedups over plain GLM ranged
+from 1.25–1.75× at C1, 1.01–1.12× at C2 and 1.03–1.14× at C4.
+DSpark C1 measured 66.69 and then 70.94 tok/s. DeepSeek prefill
+pauses grew, NVFP4 still reported 79 missing product qualifications,
+and DFlash2 needs repeat measurements. M4 remains in progress without
+D-142 qualification.
+
 **Owner note.** The Local Inference Lab checkpoint at `dec48abd` carries
 `LicenseRef-LIL-1.0`. Before publishing covered pages or distributing
 copies, follow the [recorded attribution and authorization conditions](licensing.md).

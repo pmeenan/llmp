@@ -1780,12 +1780,20 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
                 : std::min(setup_caps[i].max_segment_rows, backend_capabilities.max_joined_rows);
       }
     }
+    const bool shifted_hc =
+        std::ranges::any_of(hold->spec.stages.front().layers, [](const spec::Layer& layer) {
+          return std::ranges::any_of(layer.components, [](const spec::ComponentRef& c) {
+            const auto* shifted = c.Find("shifted");
+            const auto* enabled = shifted ? std::get_if<bool>(&shifted->value) : nullptr;
+            return c.kind == "hc.mix" && enabled && *enabled;
+          });
+        });
     auto measured = ComponentSetupShapes(
         hold->layouts, setup_caps, slots, read_align, mode, options.execution_domain.get(),
         options.diagnostic_setup_shapes, serving_policy->device_tokens(), options.hidden_prompts,
         options.injected_prompts, serving_policy->device_sampling(), options.side_steps,
         pre_admitted->model.pipeline == spec::PipelineKind::kEmbedding, options.bidirectional_spans,
-        pre_admitted->model.pipeline == spec::PipelineKind::kDecision);
+        pre_admitted->model.pipeline == spec::PipelineKind::kDecision, shifted_hc);
     if (!measured) return Error(measured.error());
     auto setup = std::move(*measured);
     const std::uint64_t fixed_catalog_bytes =
@@ -1860,7 +1868,7 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
           options.injected_prompts, serving_policy->device_sampling(), options.side_steps,
           pre_admitted->model.pipeline == spec::PipelineKind::kEmbedding,
           options.bidirectional_spans,
-          pre_admitted->model.pipeline == spec::PipelineKind::kDecision);
+          pre_admitted->model.pipeline == spec::PipelineKind::kDecision, shifted_hc);
       if (!capped_measured) return Error(capped_measured.error());
       setup = std::move(*capped_measured);
     }

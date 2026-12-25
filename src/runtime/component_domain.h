@@ -52,7 +52,7 @@ std::expected<std::vector<planner::StepShape>, std::string> ComponentSetupShapes
     std::span<const planner::StepShape> diagnostic_shapes = {}, bool device_tokens = true,
     bool hidden_prompts = false, bool injected_prompts = false, bool device_sampling = false,
     bool side_steps = false, bool all_outputs = false, bool bidirectional_spans = true,
-    bool decision_prompts = false);
+    bool decision_prompts = false, bool shifted_hc = false);
 
 }  // namespace llmp::runtime
 

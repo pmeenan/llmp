@@ -3309,7 +3309,11 @@ std::expected<Partitioned, std::string> Partitioner::Run(
     std::span<const components::CommitSave> saves, std::optional<std::uint32_t> output_device) {
   for (const ir::Node& node : g_.nodes()) {
     const Op op = node.key.op;
-    if (op == Op::kFused && node.key.fused != ir::FusedKind::kAddId &&
+    // HcMix emits the shifted form directly, before pattern selection.
+    // Its previous mix and all four outputs stay whole on each rank.
+    const bool shifted_init =
+        node.key == ir::Fused(ir::FusedKind::kSinkhornHcInit) && node.source(5).valid();
+    if (op == Op::kFused && !shifted_init && node.key.fused != ir::FusedKind::kAddId &&
         node.key.fused != ir::FusedKind::kSsmScan && node.key.fused != ir::FusedKind::kMlaKvPrep &&
         node.key.fused != ir::FusedKind::kGdnOwnersCommitHist &&
         node.key.fused != ir::FusedKind::kGdnOwnersCommitStep &&

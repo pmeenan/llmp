@@ -28,6 +28,16 @@ Environment / Repro or measurement / Observed / Expected / Impact / Links
 
 Newest first. RE-numbers are never reused.
 
+## RE-161: A full prefill chunk can underestimate plan report storage (2026-12-24, status: fixed)
+
+In [Wave 7E](experiments/m4-wave7-roofline.md#wave-7e-verification),
+the two-Spark DSpark run refused a 19-token prompt after a successful
+seven-token warmup. Both ranks lacked payment for the plan report.
+The 256-row setup probe used fused shifted Sinkhorn, while short prefill
+decomposed it. Setup now also probes the last short row count (32).
+When a fusion has a lower crossover, check the decomposed side for peak
+plan metadata as well as the largest chunk for activation space.
+
 ## RE-160: A cached Clang PCH can still refer to a removed Spark checkout (2026-12-24, status: worked-around)
 
 On Spark with SDK `aarch64-deb566c1b3e8c436`, a fresh `spark-native`

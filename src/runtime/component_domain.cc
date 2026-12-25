@@ -39,7 +39,7 @@ std::expected<std::vector<planner::StepShape>, std::string> ComponentSetupShapes
     const engine::NumericalDomain* explicit_domain,
     std::span<const planner::StepShape> diagnostic_shapes, bool device_tokens, bool hidden_prompts,
     bool injected_prompts, bool device_sampling, bool side_steps, bool all_outputs,
-    bool bidirectional_spans, bool decision_prompts) {
+    bool bidirectional_spans, bool decision_prompts, bool shifted_hc) {
   if (layouts.empty() || layouts.size() != batching.size() || owners == 0 ||
       owners > engine::kMaxRequestSlots || read_align == 0 || read_align % 256 != 0)
     return Error("setup measurement needs the actual stage and owner capacities");
@@ -92,9 +92,23 @@ std::expected<std::vector<planner::StepShape>, std::string> ComponentSetupShapes
                                      ? target.max_prompt_step_rows
                                      : std::min(target.max_prompt_step_rows, target.max_step_rows));
   const auto frontier = target.join_prefill ? std::min(joined_width, joined_cap) : 0U;
+  const auto chunk = [&] {
+    auto rows = layouts.front().max_rows;
+    if (target.max_segment_rows != 0) rows = std::min(rows, target.max_segment_rows);
+    if (target.max_step_rows != 0) rows = std::min(rows, target.max_step_rows);
+    return rows;
+  }();
+  // AcceptsSinkhornCorridor fuses shifted HC only at 33–288 total rows.
+  // Outside that range the full chunk already measures the decomposed plan.
+  constexpr std::uint32_t kShortRows = 32;
+  constexpr std::uint32_t kLastFusedRows = 288;
+  const auto short_widths = shifted_hc && chunk > kShortRows && chunk <= kLastFusedRows
+                                ? std::clamp(frontier, 1U, kShortRows)
+                                : 0U;
   std::size_t capacity =
-      (frontier > 1U ? std::size_t{2} * (frontier - 1U) : 0U) + 8 + (4U * verify_buckets) +
-      (injected_prompts ? 4U : 0U) + (hidden_prompts && injected_prompts ? 2U : 0U) +
+      (frontier > 1U ? std::size_t{2} * (frontier - 1U) : 0U) + 8 + 2U * short_widths +
+      (4U * verify_buckets) + (injected_prompts ? 4U : 0U) +
+      (hidden_prompts && injected_prompts ? 2U : 0U) +
       (device_sampling ? (2U + (2U * verify_buckets)) : 0U) + (side_steps ? 4U : 0U) +
       (target_dense
            ? (4U + (4U * verify_buckets) + (device_sampling ? (2U + (2U * verify_buckets)) : 0U))
@@ -184,13 +198,6 @@ std::expected<std::vector<planner::StepShape>, std::string> ComponentSetupShapes
     }
     return {};
   };
-  const auto chunk = [&] {
-    auto rows = layouts.front().max_rows;
-    if (batching.front().max_segment_rows != 0)
-      rows = std::min(rows, batching.front().max_segment_rows);
-    if (batching.front().max_step_rows != 0) rows = std::min(rows, batching.front().max_step_rows);
-    return rows;
-  }();
   if (decision_prompts) {
     // Standalone decision models execute only plain target prefill steps with
     // structured MaskKind::kDecision masks and sparse readout (never decode).
@@ -198,6 +205,17 @@ std::expected<std::vector<planner::StepShape>, std::string> ComponentSetupShapes
     if (auto result = add(0, planner::Phase::kPrefill, 1U, chunk, max_out, false); !result)
       return Error(result.error());
     return shapes;
+  }
+  // Probe both head modes at the largest equal per-owner length below fusion.
+  for (std::uint32_t width = 1; width <= short_widths; ++width) {
+    const auto rows = kShortRows / width;
+    for (const bool greedy : {false, true}) {
+      if (greedy && !device_tokens) continue;
+      if (auto result =
+              add(0, planner::Phase::kPrefill, width, rows, all_outputs ? rows : 1U, greedy);
+          !result)
+        return Error(result.error());
+    }
   }
   // At the same total row count each owner adds masks and independent state.
   // A full chunk per owner can split before we measure the joined frontier.
