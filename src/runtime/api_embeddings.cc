@@ -93,9 +93,26 @@ std::expected<std::vector<std::string>, Error> Texts(
   for (std::size_t i = 0; i < count; ++i) {
     auto item = scalar ? v : v.at(i);
     if (kinds && item.is_object()) {
-      if (item.size() != 1) return Bad("expected one of text, image_url or file_id", "input");
-      const auto key = item.key(0);
-      item = item.member(0);
+      // Each Cohere input corresponds to one output. Combining multiple
+      // parts into one vector requires a joint encoder.
+      std::string_view key;
+      if (field == "inputs" && !single && item.size() == 1 && item.key(0) == "content") {
+        auto parts = item.member(0);
+        if (!parts.is_array() || parts.size() != 1 || !parts.at(0).is_object())
+          return Bad("expected one content part per embedding", "inputs");
+        auto part = parts.at(0);
+        auto type = part.find("type");
+        if (!type || !type->is_string() || part.size() != 2)
+          return Bad("expected a typed embedding part", "inputs");
+        key = type->string();
+        auto value = part.find(key);
+        if (!value) return Bad("embedding part does not match type", "inputs");
+        item = *value;
+      } else {
+        if (item.size() != 1) return Bad("expected one of text, image_url or file_id", "input");
+        key = item.key(0);
+        item = item.member(0);
+      }
       if (key != "text") {
         if (key != "image_url" && key != "file_id")
           return Bad("unknown embedding input kind", "input");
@@ -220,8 +237,9 @@ std::expected<RerankRequest, Error> ParseRerankRequest(std::string_view body, Re
       direction = *parsed;
     } else if (v1 && key == "user") {
       if (!v.is_string()) return Bad("user must be a string", "user");
-    } else
+    } else {
       return Bad("unsupported rerank option", std::string(key));
+    }
   }
   r.truncate = truncate ? direction : Truncation::kNone;
   if (r.model.empty()) return Bad("specify a reranking model", "model");
@@ -251,8 +269,9 @@ std::expected<ModerationRequest, Error> ParseModerationRequest(std::string_view 
       auto texts = Texts(v, key, &memory, charge, true, false);
       if (!texts) return std::unexpected(texts.error());
       r.inputs = std::move(*texts);
-    } else
+    } else {
       return Bad("unsupported moderation option", std::string(key));
+    }
   }
   if (r.model.empty()) return Bad("specify a moderation model", "model");
   if (r.inputs.empty()) return Bad("input is required", "input");
@@ -273,7 +292,7 @@ std::expected<std::string, Error> RerankJson(std::string_view id, const RerankRe
       !std::ranges::all_of(scores, [](float s) { return std::isfinite(s); }))
     return InvalidOutput();
   std::vector<std::size_t> order(scores.size());
-  std::iota(order.begin(), order.end(), 0);
+  std::ranges::iota(order, 0);
   const auto count = std::min(order.size(), r.top_n.value_or(order.size()));
   std::partial_sort(
       order.begin(), order.begin() + static_cast<std::ptrdiff_t>(count), order.end(),
@@ -316,7 +335,8 @@ std::expected<std::string, Error> ModerationJson(std::string_view id, const Mode
     out += std::format(R"({{"flagged":{},"categories":{{)", verdict.flagged);
     std::string scores;
     for (const auto& [name, c] : verdict.categories) {
-      if (name.empty() || !(c.score >= 0 && c.score <= 1)) return InvalidOutput();
+      if (name.empty() || !std::isfinite(c.score) || c.score < 0 || c.score > 1)
+        return InvalidOutput();
       if (!scores.empty()) {
         out += ',';
         scores += ',';
@@ -338,7 +358,8 @@ std::expected<EmbeddingRequest, Error> ParseEmbeddingRequest(std::string_view bo
   auto root = document->root();
   const bool tei = protocol == TextProtocol::kTei;
   const bool cohere = protocol == TextProtocol::kCohere;
-  const auto field = tei ? "inputs" : cohere ? "texts" : "input";
+  const char* field = tei ? "inputs" : "input";
+  if (cohere) field = "texts";
   EmbeddingRequest request;
   request.protocol = protocol;
   Ignored ignored(request.ignored);
@@ -363,13 +384,20 @@ std::expected<EmbeddingRequest, Error> ParseEmbeddingRequest(std::string_view bo
       }
       request.model = std::string(v.string());
       has_model = true;
-    } else if (key == field) {
+    } else if (key == field || (cohere && (key == "inputs" || key == "images"))) {
       if (has_input) return Bad("duplicate input", field);
       has_input = true;
       auto texts = Texts(v, key, memory, charge, !cohere, false, !tei && !cohere,
-                         protocol == TextProtocol::kOpenAI ? &request.input_kinds : nullptr);
+                         cohere && key != "inputs" ? nullptr : &request.input_kinds);
       if (!texts) return std::unexpected(texts.error());
       request.inputs = std::move(*texts);
+      if (cohere && key == "images") {
+        if (auto e =
+                ChargeParser(memory, charge, request.inputs.size() * sizeof(EmbeddingInputKind),
+                             "image input kinds"))
+          return std::unexpected(*e);
+        request.input_kinds.assign(request.inputs.size(), EmbeddingInputKind::kImageUrl);
+      }
     } else if (tei && (key == "normalize" || key == "truncate")) {
       if (!v.is_bool()) return Bad("expected boolean", std::string(key));
       if (key == "normalize")
@@ -396,7 +424,7 @@ std::expected<EmbeddingRequest, Error> ParseEmbeddingRequest(std::string_view bo
     } else if (cohere && key == "input_type") {
       if (!v.is_string()) return Bad("input_type must be a string", "input_type");
       if (v.string() != "search_query" && v.string() != "search_document" &&
-          v.string() != "classification" && v.string() != "clustering")
+          v.string() != "classification" && v.string() != "clustering" && v.string() != "image")
         return Bad("invalid input_type", "input_type");
       request.input_type = v.string();
       ignored.Add("", key);
@@ -415,9 +443,9 @@ std::expected<EmbeddingRequest, Error> ParseEmbeddingRequest(std::string_view bo
         return Bad(std::format("{} must be a positive integer", key), std::string(key));
       }
       request.dimensions = static_cast<std::uint32_t>(*n);
-    } else if (tei || cohere)
+    } else if (tei || cohere) {
       return Bad("unsupported embedding option", std::string(key));
-    else if (key == "encoding_format") {
+    } else if (key == "encoding_format") {
       if (v.is_null()) continue;
       if (!v.is_string()) {
         return Bad(R"(encoding_format must be "float" or "base64")", "encoding_format");
@@ -444,7 +472,6 @@ std::expected<EmbeddingRequest, Error> ParseEmbeddingRequest(std::string_view bo
     const std::string_view fallback = DefaultModelScope::Current();
     if (!fallback.empty()) {
       request.model = std::string(fallback);
-      has_model = true;
     } else {
       return Bad("model is required", "model");
     }
@@ -534,6 +561,8 @@ std::expected<std::string, Error> EmbeddingJson(std::string_view model,
   }
   if (request.protocol == TextProtocol::kTei) return out + "]";
   if (request.protocol == TextProtocol::kCohere) {
+    if (!request.input_kinds.empty())
+      return out + "]}" + CohereMeta("input_tokens", result.prompt_tokens);
     out += R"(]},"texts":[)";
     for (const auto& text : request.inputs) {
       if (out.back() != '[') out += ',';

@@ -305,7 +305,7 @@ Status Server::Make(const config::ModelEntry& entry, const ModelSettings& settin
                                                     std::move(*charge), std::move(*tokenizer)));
     return {};
   }
-  if (!entry.composition) {
+  if (!settings.composition) {
     switch (settings.pipeline) {
       case spec::PipelineKind::kLlm: {
         if (AutomaticStartup() && !compiler_)
@@ -442,10 +442,20 @@ Status Server::Make(const config::ModelEntry& entry, const ModelSettings& settin
             .bidirectional_spans = false,
             .state_dir = roles_.state,
         };
+        auto layout = std::make_shared<VisionLayout>();
+        build_options.injected_prompts |= !entry.encoders.empty();
+        LlmBuild build = [this, entry, index, layout,
+                          build_options](const ModelSettings& resolved) mutable {
+          auto options = build_options;
+          options.media_rows = layout->media_rows;
+          return ComponentLlmBuild(node_, roles_.installed, entry, index,
+                                   std::move(options))(resolved);
+        };
         auto emb = std::make_unique<EmbeddingModel>(
-            node_, entry, settings, roles_, index,
-            ComponentLlmBuild(node_, roles_.installed, entry, index, std::move(build_options)),
-            startup_reader_);
+            node_, entry, settings, roles_, index, std::move(build), startup_reader_,
+            ComponentVisionEncoderBuilds(node_, roles_.installed, entry.encoders, index,
+                                         startup_cap_, options_.diagnostic_audio_wrap_clip),
+            layout);
         models_.push_back(std::move(emb));
         return {};
       }
@@ -540,6 +550,7 @@ Status Server::Make(const config::ModelEntry& entry, const ModelSettings& settin
   // diagnostic's explicit bytes) under its execution ceiling.
   if (startup_parser_loan_ == 0 || startup_cap_ == 0)
     return Error("image serving requires paid startup host memory");
+  if (!entry.composition) return Error("image serving requires a composition");
   if (IsVideoComposition(roles_.installed, *entry.composition)) {
     models_.push_back(std::make_unique<StagedVideo>(node_, entry, settings, index, roles_.installed,
                                                     *entry.composition, startup_cap_));
@@ -802,7 +813,7 @@ Status Server::Start(bool snapshot) {
     // Its calibration on this machine, if one is recorded for this device,
     // driver and build (calibration.h); a reading costs a small file.
     Llm::CalibrationRecord record;
-    if (!entry.composition) {
+    if (!facts->composition) {
       // Keyed by the settings its measurements depend on, as they resolve
       // without calibration.
       auto uncalibrated = ResolveSettings(entry, *facts, nullptr, options_.plain,

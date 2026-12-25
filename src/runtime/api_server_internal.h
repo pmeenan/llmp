@@ -1313,6 +1313,31 @@ struct Server::Parse {
       }
       case Route::kEmbeddings: {
         auto raw = ParseEmbeddingRequest(input, &memory, protocol);
+        // Resolve uploads within the principal's FileScope. Keep the resulting
+        // data URL in the request so the ordinary retained-byte charge covers
+        // it even when a file is deleted while a batch waits.
+        MemoryCharge media_charge;
+        if (raw && !raw->input_kinds.empty() && takes_images &&
+            takes_images(ResolveModel(raw->model))) {
+          for (std::size_t i = 0; i < raw->input_kinds.size(); ++i) {
+            auto& kind = raw->input_kinds[i];
+            if (kind != EmbeddingInputKind::kFileId) continue;
+            MemoryCharge file_charge;
+            auto image = FileImage(raw->inputs[i], file_charge);
+            if (!image) {
+              parsed = std::unexpected(image.error());
+              break;
+            }
+            if (!media_charge.Add(memory, image->source.capacity())) {
+              parsed = std::unexpected(
+                  MemoryRefusal(memory, image->source.capacity(), "embedding image URL"));
+              break;
+            }
+            raw->inputs[i] = std::move(image->source);
+            kind = EmbeddingInputKind::kImageUrl;
+          }
+          if (std::ranges::contains(raw->input_kinds, EmbeddingInputKind::kFileId)) break;
+        }
         if (raw) {
           embedding = std::move(*raw);
           embedding->ollama = channel->ollama == Ollama::kEmbed;

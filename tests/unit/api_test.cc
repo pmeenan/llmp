@@ -1888,9 +1888,11 @@ TEST(ModelsJson, TokenEmbeddingsOnlyAdvertiseOpenAi) {
 TEST(ModelsJson, EmbeddingImageInputRequiresVision) {
   api::ModelInfo model{.name = "retriever", .chat = false};
   model.embedding = true;
+  EXPECT_THAT(api::ModelJson(model, 1), HasSubstr(R"("embedding_modalities":["text"])"));
   EXPECT_THAT(api::ModelJson(model, 1),
               HasSubstr(R"("input_modalities":["text"],"output_modalities":["embeddings"])"));
   model.vision = true;
+  EXPECT_THAT(api::ModelJson(model, 1), HasSubstr(R"("embedding_modalities":["text","image"])"));
   EXPECT_THAT(
       api::ModelJson(model, 1),
       HasSubstr(R"("input_modalities":["text","image"],"output_modalities":["embeddings"])"));
@@ -12420,10 +12422,37 @@ TEST(EmbeddingInputTest, StructuredItemsKeepOrderAndRejectAmbiguousReferences) {
   EXPECT_FALSE(api::ParseEmbeddingRequest(R"({"model":"m","input":{"file_id":"a","text":"b"}})"));
   EXPECT_FALSE(api::ParseEmbeddingRequest(R"({"model":"m","input":{"file_id":""}})"));
   EXPECT_FALSE(api::ParseEmbeddingRequest(R"({"model":"m","input":{"image_url":{"url":42}}})"));
-  EXPECT_FALSE(api::ParseEmbeddingRequest(R"({"inputs":[{"image_url":"x"}]})", nullptr,
-                                          api::TextProtocol::kTei));
+  for (auto protocol : {api::TextProtocol::kTei, api::TextProtocol::kCohere}) {
+    auto mixed = api::ParseEmbeddingRequest(
+        R"({"model":"m","inputs":["a",{"image_url":"data:image/png;base64,AAAA"},{"file_id":"f"}]})",
+        nullptr, protocol);
+    ASSERT_TRUE(mixed);
+    EXPECT_EQ(mixed->input_kinds, (std::vector<Kind>{Kind::kText, Kind::kImageUrl, Kind::kFileId}));
+  }
 }
 
+TEST_F(ServerTest, EmbeddingFileResolution) {
+  Stop();
+  backend_.custom_models = {{.name = "dense", .chat = false, .embedding = true, .vision = true}};
+  Start({});
+  auto png = llmp::model::EncodePng(std::vector<std::uint8_t>(std::size_t{3} * 64 * 64), 3, 64, 64);
+  ASSERT_TRUE(png);
+  auto id = FieldOf(
+      Upload(std::string_view(reinterpret_cast<const char*>(png->data()), png->size()), "vision"),
+      "id");
+  auto send = [&](std::string_view path, std::string_view field, std::string_view file) {
+    return Exchange(PostPath(
+        std::string(path),
+        std::format(R"({{"model":"dense","{}":["query",{{"file_id":"{}"}}]}})", field, file)));
+  };
+  EXPECT_THAT(send("/v1/embeddings", "input", id), StartsWith("HTTP/1.1 200"));
+  EXPECT_THAT(send("/embed", "inputs", id), StartsWith("HTTP/1.1 200"));
+  auto reply = send("/v2/embed", "inputs", id);
+  EXPECT_THAT(reply, StartsWith("HTTP/1.1 200"));
+  EXPECT_THAT(reply, Not(HasSubstr("data:image")));
+  EXPECT_THAT(send("/v1/embeddings", "input", FieldOf(Upload("hello"), "id")),
+              StartsWith("HTTP/1.1 400"));
+}
 TEST_F(ServerTest, TextOnlyEmbeddingRejectsMixedImagesBeforeDispatch) {
   const auto response = Exchange(PostPath(
       "/v1/embeddings", R"({"model":"emb-gemma2","input":["text",{"file_id":"file-1"}]})"));

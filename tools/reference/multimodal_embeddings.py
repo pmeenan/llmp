@@ -54,6 +54,12 @@ def siglip(text, image):
                 break
             start = time.perf_counter()
             for _ in range(20):
+                if os.getenv("LLMP_REFERENCE_INTAKE"):
+                    if tower == "text":
+                        host = processor(text=[text], padding="max_length", max_length=64,
+                                         return_tensors="pt")["input_ids"]
+                    else:
+                        host = processor(images=[image], return_tensors="pt")["pixel_values"]
                 rows = encoder(host.cuda()).pooler_output
                 F.normalize(rows.float(), dim=-1).cpu()
             print("SECONDS", (time.perf_counter() - start) / 20, flush=True)

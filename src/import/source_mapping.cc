@@ -98,7 +98,8 @@ const spec::Mapping* FindImportMapping(std::string_view container, std::string_v
   for (const auto* mapping : spec::Mappings()) {
     const bool drafter = mapping->stage_recipe == nullptr &&
                          mapping->role == spec::StageRole::kDrafter && mapping->stage == component;
-    const bool spatial = mapping->stage_recipe != nullptr && mapping->stage == component;
+    const bool spatial =
+        mapping->stage_recipe != nullptr && !mapping->paired_encoder && mapping->stage == component;
     if (!spec::SupportsSource(*mapping, architecture, container) || (!drafter && !spatial))
       continue;
     if (found) return nullptr;

@@ -771,6 +771,23 @@ TEST(VisionMapping, SiglipText) {
   if (!std::filesystem::exists(dir / "config.json")) GTEST_SKIP() << "requires archived SigLIP";
   auto source = im::ReadCheckpoint(dir);
   ASSERT_TRUE(source) << source.error().reason;
+  const auto* paired = im::FindImportMapping(source->container, source->architecture, "");
+  ASSERT_NE(paired, nullptr);
+  auto combined = im::PlanSpatialComponent(*source, *paired);
+  ASSERT_TRUE(combined) << combined.error().ToString();
+  ASSERT_EQ(combined->spec.stages.size(), 2U);
+  EXPECT_EQ(combined->spec.stages[0].name, "text");
+  EXPECT_EQ(combined->spec.stages[1].name, "vision");
+  auto text_shape =
+      comp::InferSpatialStage(combined->spec, {1, 64, 1, 1}, llmp::format::Encoding::kI32);
+  ASSERT_TRUE(text_shape) << text_shape.error();
+  auto vision_shape = comp::InferSpatialStage(
+      {.pipeline = combined->spec.pipeline, .stages = {combined->spec.stages.back()}},
+      {1, 224ULL * 224, 3, 1});
+  ASSERT_TRUE(vision_shape) << vision_shape.error();
+  EXPECT_EQ(*text_shape, *vision_shape);
+  EXPECT_EQ(*text_shape, (comp::SpatialShape{1, 1, 768, 1}));
+  EXPECT_EQ(combined->canonical.tensors.size() + 2, source->tensors.size());
   const auto* mapping = im::FindImportMapping(source->container, source->architecture, "text");
   ASSERT_NE(mapping, nullptr) << source->architecture;
   auto plan = im::PlanSpatialComponent(*source, *mapping);

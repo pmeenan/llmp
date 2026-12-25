@@ -271,7 +271,7 @@ struct VisionLayout {
 // kind, at most one a kind: an image encoder (images, and video as frames)
 // and an audio encoder. Each is its own typed half on the stream; an image
 // or window is encoded by its own (VisionImage::encoder).
-class VisionLlm final : public Llm {
+class VisionLlm : public Llm {
  public:
   VisionLlm(engine::PagedNode& node, const config::ModelEntry& entry, const ModelSettings& settings,
             const config::RuntimeRoles& roles, int index, LlmBuild build, StartupReaderLoan reader,
@@ -282,6 +282,7 @@ class VisionLlm final : public Llm {
   VisionLlm& operator=(VisionLlm&&) = delete;
   ~VisionLlm() override;
 
+  bool has_encoder() const { return !halves_.empty(); }
   Status Setup() override;
   Status Register() override;
   Status Bind() override;
@@ -430,18 +431,18 @@ class VisionLlm final : public Llm {
   };
   Status InstallBatch(Half& half, std::span<const PipelineOwner> owners);
   Status RefreshTypedClosure(Half& half);
-  const catalog::Closure& MergeWithTyped(
+  static const catalog::Closure& MergeWithTyped(
       const catalog::Closure& llm, std::span<const TypedExtent> typed_extents,
       catalog::Closure& out_closure, std::vector<std::pair<catalog::ExtentId, std::uint64_t>>& from,
-      bool& stale) const;
+      bool& stale);
   std::string HalfExtra(const Half& half) const;
   // The index of the half whose contract `contract` is.
   std::uint32_t HalfOf(const VisionContract& contract) const;
   // Every half set up (a Setup that failed part way leaves it false).
   bool set_up() const {
-    return !halves_.empty() && std::ranges::all_of(halves_, [](const Half& half) {
-      return static_cast<bool>(half.typed);
-    });
+    if (halves_.empty()) return !llm() && has_paged();
+    return std::ranges::all_of(halves_,
+                               [](const Half& half) { return static_cast<bool>(half.typed); });
   }
   engine::PagedNode& node_;
   int index_;

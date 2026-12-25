@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "base/json.h"
+#include "base/media.h"
 #include "base/sha256.h"
 #include "components/component.h"
 #include "components/step.h"
@@ -36,10 +37,59 @@
 #include "spec/mapping.h"
 #include "spec/mappings/embedding_gemma2.h"
 #include "spec/spec.h"
+#include "tokenizer/unigram.h"
 
 namespace llmp::runtime::api {
 namespace {
 
+TEST(EmbeddingModelsTest, UnigramNormalizationAndBudget) {
+  // A minimal double-array trie maps 'x' to an oversized replacement.
+  std::vector<std::uint32_t> map(1 + 128);
+  map[0] = 128 * sizeof(std::uint32_t);
+  map[1 + 'x'] = 'x' | 256U | (1U << 10U);
+  map[1 + ('x' ^ 1)] = 0x80000000U;
+  std::vector<std::uint8_t> bytes(map.size() * sizeof(std::uint32_t));
+  std::memcpy(bytes.data(), map.data(), bytes.size());
+  bytes.insert(bytes.end(), {'a', 'a', 'a', 'a', 'a', 0});
+  std::string json = R"json({
+    "normalizer":{"type":"Sequence","normalizers":[
+      {"type":"Lowercase"},{"type":"Replace","pattern":{"Regex":"[!\"\\#\\$%\\&'\\(\\)\\*\\+,\\-\\.:;=\\?@\\[\\\\\\]\\^_`\\{\\|\\}\\~]"},"content":""},
+      {"type":"Replace","pattern":{"Regex":"\\s+"},"content":" "},
+      {"type":"Strip","strip_left":true,"strip_right":true},
+      {"type":"Precompiled","precompiled_charsmap":")json" +
+                     base::Base64Encode(bytes) + R"json("},
+      {"type":"Replace","pattern":{"Regex":" {2,}"},"content":" "}]},
+    "pre_tokenizer":{"type":"Metaspace","replacement":"▁","prepend_scheme":"always","split":true},
+    "post_processor":{"type":"TemplateProcessing","single":[{"Sequence":{"id":"A"}},{"SpecialToken":{"id":"</s>"}}]},
+    "model":{"type":"Unigram","byte_fallback":true,"vocab":[["</s>",0],["▁",0])json";
+  for (unsigned i = 0; i < 256; ++i) json += std::format(R"(,["<0x{:02X}>",0])", i);
+  json += "]}}";
+  auto encoder = tokenizer::Unigram::Read(json, 258);
+  ASSERT_TRUE(encoder) << encoder.error();
+  auto ids = encoder->Encode("  AND,/or! <A> ");
+  ASSERT_TRUE(ids);
+  EXPECT_EQ(*ids, (std::vector<std::int32_t>{1, 'a' + 2, 'n' + 2, 'd' + 2, '/' + 2, 'o' + 2,
+                                             'r' + 2, 1, '<' + 2, 'a' + 2, '>' + 2}));
+  auto rejected = encoder->Encode("x");
+  ASSERT_FALSE(rejected);
+  EXPECT_TRUE(rejected.error().contains("expansion"));
+  EXPECT_FALSE(encoder->Encode("and/or", [] { return true; }));
+}
+
+TEST(EmbeddingModelsTest, UnigramEncoder) {
+  std::ifstream stream(
+      "/mnt/llm/checkpoints/hf/google/"
+      "siglip-base-patch16-224@7fd15f0689c79d79e38b1c2e2e2370a7bf2761ed/tokenizer.json");
+  if (!stream) GTEST_SKIP() << "requires archived tokenizer";
+  std::string json(std::istreambuf_iterator<char>{stream}, {});
+  auto encoder = tokenizer::Unigram::Read(json, 32000);
+  ASSERT_TRUE(encoder) << encoder.error();
+  EXPECT_EQ(encoder->eos(), 1);
+  auto ids = encoder->Encode("  A RED,   square!");
+  ASSERT_TRUE(ids);
+  EXPECT_EQ(*ids, (std::vector<std::int32_t>{262, 266, 1226, 2393}));
+  EXPECT_FALSE(tokenizer::Unigram::Read(json, 31999));
+}
 TEST(EmbeddingApiTest, ParseSingleStringAndDefaults) {
   auto req = ParseEmbeddingRequest(R"({"model":"emb-gemma2","input":"hello world"})");
   ASSERT_TRUE(req.has_value()) << req.error().message;
@@ -741,7 +791,9 @@ TEST(EmbeddingPackedWaveTest, EmbedTokensSucceedsWithPagedTokenEmbeddingsSideRow
     return parts;
   };
 
-  auto emb = std::make_unique<EmbeddingModel>(node, entry, settings, roles, 0, std::move(build));
+  auto emb = std::make_unique<EmbeddingModel>(
+      node, entry, settings, roles, 0, std::move(build), StartupReaderLoan{},
+      std::vector<VisionEncoderBuild>{}, std::shared_ptr<VisionLayout>{});
   auto set = emb->Setup();
   ASSERT_TRUE(set.has_value()) << set.error();
   ASSERT_TRUE(node.MapWorkspace(emb->activations_needed(), std::max(kExtent, emb->pool_needed())));

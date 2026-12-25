@@ -13,6 +13,7 @@
 #include <limits>
 #include <numeric>
 #include <optional>
+#include <ranges>
 #include <span>
 #include <string>
 #include <string_view>
@@ -56,6 +57,47 @@ bool EmbeddingModel::DocumentRows::ValidFor(std::size_t tokens, std::uint32_t ro
   const auto bytes = patches.device ? patches.device_bytes : patches.values.size_bytes();
   return (!patches.device || patches.values.empty()) && bytes % patches.rows == 0 &&
          bytes / patches.rows == row_bytes;
+}
+
+Status EmbeddingModel::Setup() {
+  if (auto ok = VisionLlm::Setup(); !ok) return ok;
+  if (!has_encoder()) return {};
+  const auto* recipe = QueryRows(settings());
+  if (!recipe || recipe->image_pad.empty() || !image() || audio() ||
+      runner().rotary_sections() <= 1 || !tokenizer().Find(recipe->image_pad))
+    return std::unexpected("embedding artifact does not support this image encoder");
+  return {};
+}
+
+std::expected<std::vector<std::int32_t>, api::Error> EmbeddingModel::DocumentTokens(
+    const VisionImage& page, DocumentRows& rows) const {
+  const auto* recipe = QueryRows(settings());
+  if (!recipe || !image() || !page.rows || page.rows > max_input_tokens() ||
+      std::uint64_t{page.grid_w} * page.grid_h != page.rows)
+    return std::unexpected(EmbeddingError(400, "invalid document geometry"));
+  auto pad = tokenizer().Find(recipe->image_pad);
+  if (!pad) return std::unexpected(EmbeddingError(400, "missing image token"));
+  std::vector<std::int32_t> tokens;
+  std::string prompt(recipe->document_prefix);
+  prompt += image()->begin;
+  for (std::uint32_t j = 0; j < page.rows; ++j) prompt += recipe->image_pad;
+  prompt += image()->end;
+  prompt += recipe->document_suffix;
+  if (auto ok = tokenizer().Encode(prompt,
+                                   {.special = tokenizer::SpecialTokens::kParse,
+                                    .add_bos_eos = false,
+                                    .max_tokens = max_input_tokens()},
+                                   tokens);
+      !ok)
+    return std::unexpected(EmbeddingError(400, ok.error().ToString()));
+  const auto first = static_cast<std::uint32_t>(std::ranges::find(tokens, *pad) - tokens.begin());
+  if (std::ranges::count(tokens, *pad) != page.rows || first + page.rows > tokens.size() ||
+      !std::ranges::all_of(std::span(tokens).subspan(first, page.rows),
+                           [&](auto id) { return id == *pad; }))
+    return std::unexpected(EmbeddingError(400, "invalid image padding"));
+  rows = {.patches = {.first = first, .rows = page.rows},
+          .grid = {.first = first, .h = page.grid_h, .w = page.grid_w}};
+  return tokens;
 }
 
 bool EmbeddingModel::token_rows() const { return QueryRows(settings()) != nullptr; }
@@ -140,8 +182,8 @@ std::expected<std::vector<std::int32_t>, api::Error> EmbeddingModel::TokenizeInp
     const auto control = [&](auto id) {
       return tokenizer().Kind(id) == tokenizer::TokenKind::kControl;
     };
-    auto first = std::find_if_not(tokens.begin(), tokens.end(), control);
-    auto last = std::find_if_not(tokens.rbegin(), tokens.rend(), control).base();
+    auto first = std::ranges::find_if_not(tokens, control);
+    auto last = std::ranges::find_if_not(tokens | std::views::reverse, control).base();
     const auto excess = static_cast<std::ptrdiff_t>(tokens.size() - limit);
     if (last - first > excess) {
       auto from = truncate == api::Truncation::kStart ? first : last - excess;

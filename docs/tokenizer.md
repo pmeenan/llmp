@@ -30,6 +30,12 @@ first: it needs only `base`; `chat` needs `tokenizer` and `llmp_json`.
 
 ## The tokenizer
 
+Paired SigLIP uses the Unigram model and normalization sequence in
+`tokenizer.json`. Its punctuation rule preserves `/`, `<` and `>`, which
+Transformers' `SiglipTokenizer` strips. For example, `and/or` keeps its slash.
+Encoding checks for cancellation and rejects normalization beyond four times
+the input byte length before allocating the Viterbi table.
+
 Byte-level BPE encoding follows each source vocabulary. Historical agreement
 fixtures retain llama.cpp `b29c606e`; new Llama 3.2 evidence uses the locked
 `d8123504` reference (the reference-generation README records both pins):

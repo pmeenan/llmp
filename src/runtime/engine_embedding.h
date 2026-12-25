@@ -22,13 +22,18 @@
 #include <vector>
 
 #include "runtime/api.h"
+#include "runtime/engine_vision.h"
 #include "runtime/serving.h"
 
 namespace llmp::runtime {
 
-class EmbeddingModel final : public Llm {
+class EmbeddingModel final : public VisionLlm {
  public:
-  using Llm::Llm;
+  using VisionLlm::VisionLlm;
+  struct DocumentRows;
+  Status Setup() override;
+  std::expected<std::vector<std::int32_t>, api::Error> DocumentTokens(const VisionImage& page,
+                                                                      DocumentRows& rows) const;
 
   bool token_rows() const;
   void ReleaseCachedState(bool clear_slots) override;

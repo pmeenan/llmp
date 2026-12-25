@@ -21,7 +21,9 @@
 #include "base/media.h"
 #include "base/work_pulse.h"
 #include "chat/fim.h"
+#include "chat/image_decode.h"
 #include "chat/media_decode.h"
+#include "chat/media_intake.h"
 #include "chat/mp4_encode.h"
 #include "runtime/api_openapi.h"
 #include "runtime/engine_decision_llm.h"
@@ -173,10 +175,17 @@ std::vector<api::ModelInfo> NodeBackend::Models() const {
         info.context = pair->settings().context.value;
         info.max_slots = pair->settings().max_slots.value;
       }
+      if (const auto* pair = dynamic_cast<const EngineEmbedding*>(m); pair && pair->paired()) {
+        info.embedding = true;
+        info.vision = true;
+        info.context = pair->context();
+        info.max_slots = components::kMaxSpatialOwners;
+      }
       const auto* emb = m != nullptr ? dynamic_cast<const EmbeddingModel*>(m) : nullptr;
       if (emb != nullptr) {
         info.embedding = true;
         info.token_embeddings = emb->token_rows();
+        info.vision = emb->image() != nullptr;
         info.context = emb->max_input_tokens();
         info.max_slots =
             static_cast<std::uint32_t>(std::max<std::size_t>(emb->batch_capacity(), 1));
@@ -1119,9 +1128,9 @@ std::vector<std::expected<api::SystemOneResult, api::Error>> NodeBackend::Decide
     return out;
   }
   for (const auto* request : requests) {
-    if (request->decision_attention_layout) {
+    if (const auto& layout = request->decision_attention_layout) {
       Say(log_, std::format("model '{}': ignoring unsupported decision_attention_layout '{}'",
-                            model, *request->decision_attention_layout));
+                            model, *layout));
     }
   }
   std::uint64_t swap_bytes = 0;
@@ -1241,6 +1250,8 @@ std::expected<api::EmbeddingResult, api::Error> NodeBackend::Embed(
 }
 
 std::size_t NodeBackend::EmbeddingBatchCapacity(std::string_view model) {
+  if (auto* pair = dynamic_cast<EngineEmbedding*>(server_.Find(model)); pair && pair->paired())
+    return components::kMaxSpatialOwners;
   auto* emb = dynamic_cast<EmbeddingModel*>(server_.Find(model));
   return emb != nullptr ? std::max<std::size_t>(emb->batch_capacity(), 1) : 1;
 }
@@ -1260,13 +1271,6 @@ std::vector<std::expected<api::EmbeddingResult, api::Error>> NodeBackend::EmbedB
       r = std::unexpected(Failure(404, "The model does not exist", "model_not_found", "model"));
     return out;
   }
-  auto* emb = dynamic_cast<EmbeddingModel*>(m);
-  if (emb == nullptr) {
-    for (auto& r : out)
-      r = std::unexpected(Failure(400, std::format("model '{}' does not support embeddings", model),
-                                  "invalid_model_type", "model"));
-    return out;
-  }
   std::uint64_t swap_bytes = 0;
   if (server_.resident() != m) {
     swap_bytes = m->weight_read_bytes();
@@ -1274,8 +1278,238 @@ std::vector<std::expected<api::EmbeddingResult, api::Error>> NodeBackend::EmbedB
       swap_bytes += static_cast<Llm&>(*resident).state_snapshot_bytes();
   }
 
+  // Bicubic's radius is two. Each axis holds bounds, double coefficients
+  // and their fixed-point conversion (chat/image_preprocess.cc).
+  const auto resize_scratch = [](const chat::ImageDecodePlan& plan, std::uint64_t width,
+                                 std::uint64_t height) {
+    const auto axis = [](std::uint64_t in, std::uint64_t out) {
+      if (in == out) return std::uint64_t{0};
+      const auto radius = (2 * std::max(in, out) + out - 1) / out;
+      return out * (2 * sizeof(int) + (2 * radius + 1) * (sizeof(double) + sizeof(std::int32_t)));
+    };
+    return axis(plan.width, width) + axis(plan.height, height) + plan.height * width * 3;
+  };
+  if (auto* pair = dynamic_cast<EngineEmbedding*>(m); pair && pair->paired()) {
+    struct Item {
+      std::size_t request, index;
+      std::vector<std::int32_t> tokens;
+      std::vector<float> planes;
+    };
+    std::array<std::vector<Item>, 2> groups;
+    std::vector<MemoryCharge> scratch(requests.size());
+    const auto& spec = pair->image_spec();
+    const std::uint64_t pixels = std::uint64_t{spec.width} * spec.height;
+    const chat::MediaIntakeBounds limits;
+    const chat::ImageDecodeBounds bounds{limits.max_image_bytes, limits.max_image_pixels,
+                                         UINT64_MAX};
+    for (std::size_t i = 0; i < requests.size(); ++i) {
+      const auto& request = *requests[i];
+      if (request.model != model ||
+          (!request.input_kinds.empty() && request.input_kinds.size() != request.inputs.size())) {
+        out[i] = std::unexpected(Failure(400, "invalid embedding batch"));
+        continue;
+      }
+      const auto dim = pair->embedding_dim();
+      if (const auto dims = request.dimensions; dims && (*dims == 0 || *dims > dim)) {
+        out[i] =
+            std::unexpected(Failure(400, std::format("dimensions must be between 1 and {}", dim),
+                                    "invalid_dimensions", "dimensions"));
+        continue;
+      }
+      if (!exchanges[i]->Admit({.prompt_tokens = pair->context(),
+                                .max_tokens = 1,
+                                .swap_bytes = swap_bytes,
+                                .floors = {}})) {
+        out[i] = std::unexpected(Failure(499, "embedding cancelled", "cancelled"));
+        continue;
+      }
+      out[i] = api::EmbeddingResult{};
+      out[i]->model = model;
+      out[i]->embeddings.resize(request.inputs.size());
+      const std::function<bool()> cancelled = [&] { return !exchanges[i]->Continue(); };
+      auto pay = [&](std::uint64_t bytes) {
+        if (!memory_ || scratch[i].Add(*memory_, bytes)) return true;
+        out[i] = std::unexpected(
+            Failure(503, "embedding inputs exceed request memory", "request_memory_busy"));
+        return false;
+      };
+      for (std::size_t j = 0; j < request.inputs.size(); ++j) {
+        if (cancelled()) {
+          out[i] = std::unexpected(Failure(499, "embedding cancelled", "cancelled"));
+          break;
+        }
+        const auto& input = request.inputs[j];
+        const auto kind =
+            request.input_kinds.empty() ? api::EmbeddingInputKind::kText : request.input_kinds[j];
+        Item item{i, j, {}, {}};
+        if (kind == api::EmbeddingInputKind::kText) {
+          if (!pay((input.size() * 128ULL) + (pair->context() * sizeof(std::int32_t)))) break;
+          auto ids = pair->text_encoder().Encode(input, cancelled);
+          if (!ids && cancelled()) {
+            out[i] = std::unexpected(Failure(499, "embedding cancelled", "cancelled"));
+            break;
+          }
+          if (!ids ||
+              (ids->size() >= pair->context() && request.truncate == api::Truncation::kNone)) {
+            out[i] = std::unexpected(Failure(
+                400, ids ? "text exceeds encoder positions" : ids.error(), "invalid_input"));
+            break;
+          }
+          if (ids->size() >= pair->context() && request.truncate == api::Truncation::kStart)
+            ids->erase(ids->begin(), ids->end() - static_cast<std::ptrdiff_t>(pair->context() - 1));
+          ids->resize(pair->context() - 1, pair->text_encoder().eos());
+          ids->push_back(pair->text_encoder().eos());
+          item.tokens = std::move(*ids);
+        } else {
+          if (kind != api::EmbeddingInputKind::kImageUrl) {
+            out[i] = std::unexpected(Failure(400, "unresolved image"));
+            break;
+          }
+          const auto held = scratch[i].bytes();
+          if (!pay(input.size() + (pixels * 32))) break;
+          auto media = chat::ParseMediaSource(input, "image/png", limits.max_image_bytes, false);
+          if (!media) {
+            out[i] = std::unexpected(Failure(400, media.error(), "invalid_input"));
+            break;
+          }
+          auto plan = chat::PlanImageDecode(media->bytes, bounds);
+          if (!plan) {
+            out[i] = std::unexpected(Failure(400, plan.error(), "invalid_input"));
+            break;
+          }
+          if (!pay(plan->peak_bytes + resize_scratch(*plan, spec.width, spec.height))) break;
+          auto decoded = chat::DecodeImage(media->bytes, bounds, {.cancelled = &cancelled});
+          if (!decoded) {
+            out[i] = std::unexpected(Failure(cancelled() ? 499 : 400, decoded.error()));
+            break;
+          }
+          auto fitted = chat::FitImage(*decoded, spec);
+          if (!fitted) {
+            out[i] = std::unexpected(Failure(400, fitted.error()));
+            break;
+          }
+          item.planes = chat::PlanarUnit(*fitted);
+          scratch[i].ReduceTo(held + item.planes.capacity() * sizeof(float));
+        }
+        if (out[i]->prompt_tokens > UINT32_MAX - pair->context()) {
+          out[i] = std::unexpected(Failure(400, "token count overflow"));
+          break;
+        }
+        out[i]->prompt_tokens += item.tokens.empty() ? 1 : pair->context();
+        groups[item.tokens.empty() ? 1 : 0].push_back(std::move(item));
+      }
+    }
+    if (server_.resident() != m) {
+      for (std::size_t i = 0; i < out.size(); ++i) {
+        if (!out[i]) continue;
+        (void)exchanges[i]->Next(Phase::kSwap, swap_bytes);
+        if (!exchanges[i]->Continue())
+          out[i] = std::unexpected(Failure(499, "embedding cancelled", "cancelled"));
+      }
+    }
+    if (std::ranges::none_of(out, [](const auto& r) { return r.has_value(); })) return out;
+    if (auto refused = ActivateFor(*m, "the paired encoder"); refused) {
+      for (auto& r : out)
+        if (r) r = std::unexpected(*refused);
+      return out;
+    }
+    for (std::size_t i = 0; i < out.size(); ++i)
+      if (out[i]) (void)exchanges[i]->Next(Phase::kPrefill, out[i]->prompt_tokens);
+    for (std::size_t segment = 0; segment < groups.size(); ++segment) {
+      std::size_t wave = components::kMaxSpatialOwners;
+      auto& group = groups[segment];
+      for (std::size_t pos = 0; pos < group.size();) {
+        const auto start = pos;
+        std::vector<PipelineOwner> owners;
+        std::vector<const Item*> items;
+        while (pos < group.size() && owners.size() < wave) {
+          const auto& item = group[pos++];
+          auto i = item.request;
+          if (!out[i]) continue;
+          if (!exchanges[i]->Continue()) {
+            out[i] = std::unexpected(Failure(499, "embedding cancelled", "cancelled"));
+            continue;
+          }
+          auto rows = segment ? static_cast<std::uint32_t>(pixels) : pair->context();
+          owners.push_back({.rows = rows,
+                            .staged = segment ? std::as_bytes(std::span(item.planes))
+                                              : std::as_bytes(std::span(item.tokens)),
+                            .shape = components::SpatialShape{1, rows, segment ? 3U : 1U, 1},
+                            .segment = static_cast<std::uint8_t>(segment)});
+          items.push_back(&item);
+        }
+        if (items.empty()) continue;
+        const auto go_on = [&] {
+          return base::Pulse() && std::ranges::any_of(items, [&](const auto* item) {
+                   return exchanges[item->request]->Continue();
+                 });
+        };
+        auto vectors = pair->RunSegment(owners, go_on);
+        for (bool retry = true; !vectors; retry = false) {
+          if (server_.node().TakeHangCancelled()) {
+            auto error = RecoverFromHang(*m, "paired embedding");
+            for (auto& result : out)
+              if (result) result = std::unexpected(error);
+            return out;
+          }
+          if (!retry || !pair->capacity_refused() || !go_on()) break;
+          const auto needed = pair->refused_bytes();
+          if (server_.RelieveRefusedState(needed, kEncoderRefused) < needed) break;
+          vectors = pair->RunSegment(owners, go_on);
+        }
+        if (!vectors && pair->capacity_refused() && items.size() > 1) {
+          wave = items.size() / 2;
+          pos = start;
+          continue;
+        }
+        for (std::size_t j = 0; j < items.size(); ++j) {
+          const auto i = items[j]->request;
+          if (!out[i]) continue;
+          if (!exchanges[i]->Continue()) {
+            out[i] = std::unexpected(Failure(499, "embedding cancelled", "cancelled"));
+            continue;
+          }
+          if (!vectors) {
+            out[i] = std::unexpected(pair->capacity_refused()
+                                         ? Failure(503, vectors.error(), "capacity_refused")
+                                         : Failure(500, vectors.error()));
+            continue;
+          }
+          const auto& values = (*vectors)[j].values;
+          if (memory_ && !out[i]->matrix_charge.Add(*memory_, values.size() * sizeof(float))) {
+            out[i] =
+                std::unexpected(Failure(503, "embedding exceeds memory", "request_memory_busy"));
+            continue;
+          }
+          auto row =
+              EmbeddingModel::PoolAndNormalize(values, 1, static_cast<std::uint32_t>(values.size()),
+                                               requests[i]->dimensions, requests[i]->normalize);
+          if (!row) {
+            out[i] = std::unexpected(Failure(400, row.error()));
+            continue;
+          }
+          out[i]->embeddings[items[j]->index] = std::move(*row);
+        }
+      }
+    }
+    if (ladder_ && std::ranges::any_of(out, [](const auto& r) { return r.has_value(); }))
+      ladder_->Served(m->name());
+    return out;
+  }
+  auto* emb = dynamic_cast<EmbeddingModel*>(m);
+  if (emb == nullptr) {
+    for (auto& r : out)
+      r = std::unexpected(Failure(400, std::format("model '{}' does not support embeddings", model),
+                                  "invalid_model_type", "model"));
+    return out;
+  }
   struct PreparedReq {
     std::vector<std::vector<std::int32_t>> sequences;
+    std::vector<EmbeddingModel::DocumentRows> documents;
+    std::vector<std::optional<VisionImage>> pages;
+    std::vector<MemoryCharge> page_charges;
+    std::vector<std::vector<float>> patches;
+    MemoryCharge scratch;
     std::uint32_t prompt_tokens = 0;
     MemoryCharge matrix_charge;
   };
@@ -1300,7 +1534,8 @@ std::vector<std::expected<api::EmbeddingResult, api::Error>> NodeBackend::EmbedB
       continue;
     }
     // A text encoder must never tokenize an image URL or file identifier.
-    if (!requests[i]->input_kinds.empty()) {
+    if (!requests[i]->input_kinds.empty() &&
+        (!emb->image() || requests[i]->input_kinds.size() != requests[i]->inputs.size())) {
       out[i] = std::unexpected(
           Failure(400, "model does not support image embeddings", "unsupported_modality", "input"));
       continue;
@@ -1313,12 +1548,51 @@ std::vector<std::expected<api::EmbeddingResult, api::Error>> NodeBackend::EmbedB
     PreparedReq p;
     p.sequences.reserve(requests[i]->inputs.size());
     std::optional<api::Error> err;
+    const auto& kinds = requests[i]->input_kinds;
+    if (!kinds.empty()) {
+      p.documents.resize(kinds.size());
+      p.pages.resize(kinds.size());
+      p.page_charges.resize(kinds.size());
+      p.patches.resize(kinds.size());
+    }
     for (const std::string& text : requests[i]->inputs) {
       if (!exchanges[i]->Continue()) {
         err = Failure(499, "embedding cancelled during tokenization", "cancelled");
         break;
       }
-      auto toks = emb->TokenizeInput(text, requests[i]->truncate);
+      auto toks = [&]() -> std::expected<std::vector<std::int32_t>, api::Error> {
+        auto j = p.sequences.size();
+        if (kinds.empty() || kinds[j] == api::EmbeddingInputKind::kText)
+          return emb->TokenizeInput(text, requests[i]->truncate);
+        if (kinds[j] != api::EmbeddingInputKind::kImageUrl)
+          return std::unexpected(Failure(400, "unresolved image"));
+        auto pay = [&](std::uint64_t bytes) {
+          return !memory_ || p.page_charges[j].Add(*memory_, bytes);
+        };
+        const auto busy = Failure(503, "document exceeds request memory", "request_memory_busy");
+        if (!pay(text.size())) return std::unexpected(busy);
+        const chat::MediaIntakeBounds limits;
+        const chat::ImageDecodeBounds bounds{limits.max_image_bytes, limits.max_image_pixels,
+                                             UINT64_MAX};
+        auto media = chat::ParseMediaSource(text, "image/png", limits.max_image_bytes, false);
+        if (!media) return std::unexpected(Failure(400, media.error()));
+        auto plan = chat::PlanImageDecode(media->bytes, bounds);
+        if (!plan) return std::unexpected(Failure(400, plan.error()));
+        auto size = chat::FitSizeOf(plan->width, plan->height, emb->image()->input);
+        if (!size) return std::unexpected(Failure(400, size.error()));
+        if (!pay(plan->peak_bytes + resize_scratch(*plan, size->width, size->height) +
+                 32ULL * size->width * size->height))
+          return std::unexpected(busy);
+        const std::function<bool()> cancelled = [&] { return !exchanges[i]->Continue(); };
+        auto page = emb->Fit(media->bytes, bounds, 0, &cancelled);
+        if (!page) return std::unexpected(Failure(cancelled() ? 499 : 400, page.error()));
+        p.page_charges[j].ReduceTo(page->planes.capacity() * sizeof(float));
+        if (memory_ && !p.scratch.Add(*memory_, std::uint64_t{page->rows} * emb->image()->width *
+                                                    2 * sizeof(float)))
+          return std::unexpected(busy);
+        p.pages[j] = std::move(*page);
+        return emb->DocumentTokens(*p.pages[j], p.documents[j]);
+      }();
       if (!toks) {
         err = toks.error();
         break;
@@ -1376,6 +1650,48 @@ std::vector<std::expected<api::EmbeddingResult, api::Error>> NodeBackend::EmbedB
   drop_cancelled("after model swap");
   if (live.empty()) return out;
 
+  std::optional<api::Error> vision_hang;
+  std::erase_if(live, [&](std::size_t i) {
+    if (vision_hang) return false;
+    auto& p = *prepared[i];
+    for (std::size_t j = 0; j < p.pages.size(); ++j) {
+      if (!p.pages[j]) continue;
+      const std::array<const VisionImage*, 1> pages{&*p.pages[j]};
+      const auto go_on = [&] { return base::Pulse() && exchanges[i]->Continue(); };
+      auto encoded = emb->Encode(pages, go_on);
+      for (bool first = true; !encoded; first = false) {
+        if (server_.node().TakeHangCancelled()) {
+          vision_hang = RecoverFromHang(*m, "embedding vision");
+          return false;
+        }
+        if (!exchanges[i]->Continue()) {
+          out[i] = std::unexpected(Failure(499, "embedding cancelled", "cancelled"));
+          return true;
+        }
+        if (!emb->capacity_refused() || (!first && !emb->install_refused_for_room())) break;
+        const auto needed = emb->encoder_bytes();
+        if (server_.RelieveRefusedState(needed, kEncoderRefused) < needed) break;
+        encoded = emb->Encode(pages, go_on);
+      }
+      if (!encoded) {
+        out[i] = std::unexpected(emb->capacity_refused()
+                                     ? Failure(503, encoded.error(), "capacity_refused")
+                                     : Failure(500, encoded.error()));
+        return true;
+      }
+      p.patches[j] = std::move(encoded->front());
+      p.pages[j].reset();
+      p.page_charges[j].Reset();
+      p.documents[j].patches.values = p.patches[j];
+    }
+    return false;
+  });
+  if (vision_hang) {
+    for (const auto i : live) out[i] = std::unexpected(*vision_hang);
+    return out;
+  }
+  if (live.empty()) return out;
+  std::vector<EmbeddingModel::DocumentRows> documents;
   // Flatten all live requests' sequences into one combined batch on the GPU,
   // carrying per-sequence Matryoshka `dimensions` so mixed-dimension concurrent
   // requests execute in one batched wave and truncate/normalize per sequence.
@@ -1390,6 +1706,9 @@ std::vector<std::expected<api::EmbeddingResult, api::Error>> NodeBackend::EmbedB
     if (!prep) continue;
     const std::size_t start = all_seqs.size();
     for (auto& seq : prep->sequences) {
+      if (emb->image())
+        documents.push_back(prep->documents.empty() ? EmbeddingModel::DocumentRows{}
+                                                    : prep->documents[all_seqs.size() - start]);
       all_seqs.push_back(std::move(seq));
       all_dims.push_back(requests[i]->dimensions);
       normalize.push_back(requests[i]->normalize);
@@ -1404,10 +1723,10 @@ std::vector<std::expected<api::EmbeddingResult, api::Error>> NodeBackend::EmbedB
     return !cancelled[i];
   };
   std::uint64_t needed = 0;
-  auto vectors = emb->EmbedTokens(all_seqs, all_dims, {}, normalize, active, &needed);
+  auto vectors = emb->EmbedTokens(all_seqs, all_dims, {}, normalize, active, &needed, documents);
   if (!vectors && needed &&
       server_.RelieveRefusedState(needed, "embedding state refused") >= needed)
-    vectors = emb->EmbedTokens(all_seqs, all_dims, {}, normalize, active);
+    vectors = emb->EmbedTokens(all_seqs, all_dims, {}, normalize, active, nullptr, documents);
   if (!vectors) {
     std::optional<api::Error> hung;
     if (server_.node().TakeHangCancelled()) {

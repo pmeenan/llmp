@@ -1282,10 +1282,29 @@ std::expected<NormalizationCost, Error> SpatialRecipeBound(const Checkpoint& sou
   // The expansion counted over the actual source (stage_recipe.h): what it
   // holds and the comparisons it makes. What planning the component costs
   // over the source's tensors, files and metadata is charged here.
-  const auto recipe = PreflightStageRecipe(*mapping.stage_recipe, {}, UINT64_MAX, source.metadata,
-                                           source.tensors, source.container);
+  auto recipe = PreflightStageRecipe(*mapping.stage_recipe, {}, UINT64_MAX, source.metadata,
+                                     source.tensors, source.container);
   if (!recipe) return Bad("configured spatial recipe preflight failed", Rule::kConfig);
   Arithmetic arithmetic;
+  if (mapping.paired_encoder) {
+    const auto paired = PreflightStageRecipe(*mapping.paired_encoder, {}, UINT64_MAX,
+                                             source.metadata, source.tensors, source.container);
+    if (!paired) return Bad("paired encoder preflight failed", Rule::kConfig);
+    recipe->metadata_bytes = arithmetic.Add(recipe->metadata_bytes, paired->metadata_bytes);
+    recipe->tensor_bindings = arithmetic.Add(recipe->tensor_bindings, paired->tensor_bindings);
+    recipe->expansion_work = arithmetic.Add(recipe->expansion_work, paired->expansion_work);
+    recipe->raw_dimension_axes =
+        arithmetic.Add(recipe->raw_dimension_axes, paired->raw_dimension_axes);
+    recipe->raw_dimension_contracts =
+        arithmetic.Add(recipe->raw_dimension_contracts, paired->raw_dimension_contracts);
+    recipe->visited_steps = arithmetic.Add(recipe->visited_steps, paired->visited_steps);
+    recipe->source_value_lookups =
+        arithmetic.Add(recipe->source_value_lookups, paired->source_value_lookups);
+    recipe->max_source_key_bytes =
+        std::max(recipe->max_source_key_bytes, paired->max_source_key_bytes);
+    recipe->max_tensor_name_bytes =
+        std::max(recipe->max_tensor_name_bytes, paired->max_tensor_name_bytes);
+  }
   std::uint64_t metadata = recipe->metadata_bytes;
   std::uint64_t payload = 0;
   std::uint64_t source_name_bytes = 0;
@@ -2485,12 +2504,12 @@ std::expected<NormalizedPlan, Error> Build(Checkpoint&& source, const spec::Mapp
         FindImportMapping(target->source.container, target->source.architecture);
     if (!table.draft || table.draft->target_architecture.empty())
       return Bad("selected head has an invalid checkpoint source dialect");
-    const std::string_view checkpoint_architecture =
-        target_mapping && spec::SupportsSource(*target_mapping, input.architecture, input.container)
-            ? std::string_view(input.architecture)
-            : (target_mapping && table.draft->SupportsTarget(target_mapping->architecture)
-                   ? target_mapping->architecture
-                   : table.draft->target_architecture);
+    std::string_view checkpoint_architecture = table.draft->target_architecture;
+    if (target_mapping &&
+        spec::SupportsSource(*target_mapping, input.architecture, input.container))
+      checkpoint_architecture = input.architecture;
+    else if (target_mapping && table.draft->SupportsTarget(target_mapping->architecture))
+      checkpoint_architecture = target_mapping->architecture;
     const auto* checkpoint_mapping = FindImportMapping(input.container, checkpoint_architecture);
     if (!checkpoint_mapping || !target_mapping ||
         checkpoint_mapping->architecture != target_mapping->architecture ||
@@ -2650,8 +2669,8 @@ std::expected<NormalizedPlan, Error> Build(Checkpoint&& source, const spec::Mapp
       for (std::uint32_t ti = 0; ti < input.tensors.size(); ++ti) {
         if (assembled->dispositions[ti].kind == SourceDispositionKind::kAuxiliary) continue;
         const auto& t = plan.source_.tensors[ti];
-        if (!((t.mistral_bf16_mxfp8 || t.mistral_mxfp4_packed) &&
-              t.part == format::PartRole::kCodes))
+        if ((!t.mistral_bf16_mxfp8 && !t.mistral_mxfp4_packed) ||
+            t.part != format::PartRole::kCodes)
           continue;
         if (mistral_companion_idx.empty()) {
           for (std::size_t si = 0; si < input.tensors.size(); ++si) {
@@ -3115,8 +3134,8 @@ std::expected<NormalizedPlan, Error> Build(Checkpoint&& source, const spec::Mapp
       }
       raw.resize(static_cast<std::size_t>(st.extent.bytes));
       if (auto read = input.Read(st.extent, 0, raw); !read) return std::unexpected(read.error());
-      for (std::size_t b = 0; b < raw.size(); ++b) {
-        if (std::to_integer<std::uint8_t>(raw[b]) == 0xFFU) {
+      for (const auto byte : raw) {
+        if (std::to_integer<std::uint8_t>(byte) == 0xFFU) {
           return Bad("Mistral MXFP4 expert .weight_scale contains NaN E8M0 (0xFF)",
                      ItemKind::kTensor, static_cast<std::uint32_t>(it->second),
                      Rule::kQuantization);

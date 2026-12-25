@@ -824,13 +824,13 @@ explicit low-detail media input.
       - Served `POST /v1/rerank`, TEI `/embed` & `/rerank`, Cohere `/v2/embed`
         & `/v2/rerank`, structured multimodal `/v1/embeddings`, multi-vector
         MaxSim, native `Qwen3-Reranker-0.6B` (real-weight `spark` parity), and
-        native `ColQwen2.5-v0.2` text query embeddings (`spark-b` quality parity,
-        H3 query speed `0.952×` vs Transformers including tokenization).
-        Native `ColQwen2.5` image encoder, standalone `SigLIP` text encoder,
-        and reranker D-142 speed qualification were carried forward
-        ([record](m41-record.md)). H2b added native `bge-reranker-v2-m3`.
-        Both rerankers remain [slower than vLLM](model-support.md#m41-h2b-qwen3-reranker-qualification-on-spark)
-        on short and long pairs. Optimize concurrent prefill and remeasure.
+        native `ColQwen2.5-v0.2` and `SigLIP` text and image embeddings
+        ([H3b HTTP quality parity on spark-b](model-support.md#h3b-http-retrieval)),
+        and native `bge-reranker-v2-m3` cross-encoder reranking.
+        Retrieval and reranker D-142 speed qualification (both rerankers
+        remain [slower than vLLM](model-support.md#m41-h2b-qwen3-reranker-qualification-on-spark),
+        and retrieval remains slower than in-process Transformers) are tracked
+        as follow-up optimization items ([record](m41-record.md)).
 - [x] **Files API (`/v1/files`) & `file_id` references:** implemented
       `POST/GET/DELETE /v1/files` with bounded unlinked storage and `file_id`
       reuse across Chat, Responses, Messages, and Batches.

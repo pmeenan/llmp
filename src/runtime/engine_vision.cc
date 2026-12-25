@@ -206,9 +206,8 @@ std::expected<VisionContract, std::string> VisionContractOf(const spec::Stage& s
       return v != nullptr ? *v : fb;
     };
     const bool is_seconds = *text != "mmss";
-    const auto video_text = *text == "seconds_after" ? chat::VideoText::kSecondsAfter
-                            : is_seconds             ? chat::VideoText::kSeconds
-                                                     : chat::VideoText::kMmSs;
+    auto video_text = is_seconds ? chat::VideoText::kSeconds : chat::VideoText::kMmSs;
+    if (*text == "seconds_after") video_text = chat::VideoText::kSecondsAfter;
     out.video = {.frames = static_cast<std::uint32_t>(*n),
                  .cells = static_cast<std::uint32_t>(*cells),
                  .align = out.input.align,
@@ -618,6 +617,7 @@ void VisionLlm::SetVideoQualifiedForGate(bool qualified) {
 }
 
 Status VisionLlm::Setup() {
+  if (halves_.empty() && !llm()) return Llm::Setup();
   if (halves_.empty() || !layout_ptr_)
     return Error(std::format("model {}: no encoder build", name()));
   if (halves_.size() > kMaxEncoderHalves)
@@ -811,7 +811,7 @@ Status VisionLlm::RefreshTypedClosure(Half& half) {
 const catalog::Closure& VisionLlm::MergeWithTyped(
     const catalog::Closure& llm, std::span<const TypedExtent> typed_extents,
     catalog::Closure& out_closure, std::vector<std::pair<catalog::ExtentId, std::uint64_t>>& from,
-    bool& stale) const {
+    bool& stale) {
   // Made again only when the LLM's closure changed (its state grew or
   // shrank) or an encoder's did: a reference a caller holds stays valid
   // across calls between those changes.
@@ -1422,9 +1422,8 @@ Status VisionLlm::InstallBatch(Half& half, std::span<const PipelineOwner> owners
   }
   if (!geometry) {
     const std::string& msg = geometry.error();
-    if (msg.find("was not funded") != std::string::npos ||
-        msg.find("not prepaid") != std::string::npos ||
-        msg.find("over budget") != std::string::npos) {
+    if (msg.contains("was not funded") || msg.contains("not prepaid") ||
+        msg.contains("over budget")) {
       capacity_refused_ = true;
       refused_geometry_bytes_ =
           std::max<std::uint64_t>(half.typed->plan_floor_bytes(), 8ULL << 20U);
@@ -1496,12 +1495,17 @@ std::expected<std::vector<std::vector<float>>, std::string> VisionLlm::Encode(
     }
   };
   struct OnDemandGuard {
+    explicit OnDemandGuard(std::function<void()> unload) : fn(std::move(unload)) {}
+    OnDemandGuard(const OnDemandGuard&) = delete;
+    OnDemandGuard& operator=(const OnDemandGuard&) = delete;
+    OnDemandGuard(OnDemandGuard&&) = delete;
+    OnDemandGuard& operator=(OnDemandGuard&&) = delete;
     std::function<void()> fn;
     bool active = true;
     ~OnDemandGuard() {
       if (active && fn) fn();
     }
-  } on_demand_guard{unload_on_demand, true};
+  } on_demand_guard{unload_on_demand};
   std::vector<std::vector<float>> out;
   out.reserve(images.size());
   for (const VisionImage* image : images) {

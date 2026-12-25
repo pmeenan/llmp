@@ -11,6 +11,10 @@ stays at 0.x, where a minor release may break compatibility, until 1.0
 
 ## [Unreleased]
 
+- Inference v1 accepts mixed text and image embedding batches with inline
+  image data or uploaded file IDs. Model discovery lists embedding modalities.
+  SigLIP now imports both encoders and its tokenizer together (minor release).
+
 - BGE Reranker v2 M3 now scores query/document pairs on the OpenAI-compatible,
   TEI and Cohere rerank routes, with batched requests and document truncation.
 

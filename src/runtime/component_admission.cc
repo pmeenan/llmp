@@ -36,6 +36,7 @@
 #include "runtime/memory_guard.h"
 #include "runtime/numerical_evidence.h"
 #include "spec/image_family.h"
+#include "spec/stage_recipe.h"
 #include "spec/stored.h"
 
 namespace llmp::runtime {
@@ -361,12 +362,23 @@ std::expected<void, std::string> CheckComponentAdmission(
   if (!artifact::schema::IsContainerName(source.container))
     return Refused("source container is not in the artifact schema");
   if (!OriginsWellFormed(origins)) return Refused("source origins are empty or duplicate");
-  if ((model.pipeline != spec::PipelineKind::kLlm &&
-       model.pipeline != spec::PipelineKind::kEmbedding &&
-       model.pipeline != spec::PipelineKind::kDecision) ||
-      model.stages.size() != 1 || model.stages[0].role != spec::StageRole::kTarget ||
-      model.stages[0].artifact != 0 || model.stages[0].context == 0)
+  const auto* mapping = spec::FindMapping(source.architecture, source.container);
+  if (mapping && mapping->paired_encoder) {
+    if (model.pipeline != spec::PipelineKind::kImage || model.stages.size() != 2 ||
+        model.stages.front().name != mapping->stage ||
+        model.stages.back().name != mapping->paired_encoder->name ||
+        !std::ranges::all_of(model.stages, [](const auto& stage) {
+          return stage.role == spec::StageRole::kEncoder && stage.artifact == 0 &&
+                 stage.reads.empty();
+        }))
+      return Refused("invalid paired encoder stages");
+  } else if ((model.pipeline != spec::PipelineKind::kLlm &&
+              model.pipeline != spec::PipelineKind::kEmbedding &&
+              model.pipeline != spec::PipelineKind::kDecision) ||
+             model.stages.size() != 1 || model.stages[0].role != spec::StageRole::kTarget ||
+             model.stages[0].artifact != 0 || model.stages[0].context == 0) {
     return Refused("the stored pipeline is not a standalone target");
+  }
   if (source.tensors.empty() ||
       std::ranges::any_of(source.tensors, [](const auto& t) { return !Admissible(t); }))
     return Refused(kRefusedInventory);
@@ -1631,7 +1643,8 @@ ModelIndexEntry BuildModelIndexEntry(const artifact::Artifact& artifact,
       entry.modalities = {"text"};
       break;
     case spec::PipelineKind::kImage:
-      entry.modalities = {"image"};
+      entry.pipeline = std::string(spec::PipelineName(spec::PipelineKind::kEmbedding));
+      entry.modalities = {"text", "image"};
       break;
     case spec::PipelineKind::kSpeech:
       entry.modalities = {"audio"};

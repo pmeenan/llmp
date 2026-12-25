@@ -8,6 +8,8 @@ Default ColQwen query arms include tokenization through normalized host rows.
 Set LLMP_SIGLIP_ABBA=text or vision for encoder-only measurements from prepared
 host inputs to normalized host rows. These exclude tokenization and image decode.
 Set LLMP_DOCUMENT_ABBA=1 for ColQwen from a decoded page to normalized host rows.
+Set LLMP_RETRIEVAL_HTTP_PORT to measure the live HTTP endpoint including JSON
+and image decode against Transformers with its processor and an in-memory PIL page.
 See docs/model-support.md for the required artifact and reference paths.
 """
 
@@ -51,6 +53,14 @@ def main():
                  "llmp-hf-reference:20261207", "python", "/ref/multimodal_embeddings.py"]
     native = ["build/spark-local/tests/unit/embedding_retrieval_gpu_test",
               f"--gtest_filter=RetrievalGpuTest.{case}"]
+    if port := os.getenv("LLMP_RETRIEVAL_HTTP_PORT"):
+        model = "siglip" if tower else "colqwen"
+        side = "document" if tower == "vision" or os.getenv("LLMP_DOCUMENT_ABBA") else "query"
+        native = [sys.executable, str(Path(__file__).with_name("retrieval_http.py")), model,
+                  os.environ["LLMP_RETRIEVAL_PROJECTIONS"], os.environ["LLMP_RETRIEVAL_TRUTH"],
+                  "--port", port, "--time", side]
+        name += " HTTP"
+        reference[4:4] = ["-e", "LLMP_REFERENCE_INTAKE=1"]
     opts = dict(stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
     key, value = flag.split("=", 1)
     with subprocess.Popen(native, env={**os.environ, key: value}, **opts) as a:

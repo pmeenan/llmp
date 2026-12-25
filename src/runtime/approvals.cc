@@ -47,6 +47,63 @@ constexpr std::array kGemma2Sources{
                   2784495456ULL},
 };
 
+// M4.1 H3b prepared retrieval checkpoints.
+constexpr std::array kSiglipBaseSources{
+    SourceReceipt{"config.json", "cd85b3d28829722820bcb89a2cfbb4160e55fd359249a3044da724166a8d9688",
+                  432ULL},
+    SourceReceipt{"model.safetensors",
+                  "2c63cb7d1f2e95ba501893cbb8faeb4ea9a3af295498d35097126228659c2af8", 812672320ULL},
+    SourceReceipt{"preprocessor_config.json",
+                  "d11ccb80f15d358a11bdb070e92e2d889005874b7db15823d5f10d9b2533b14a", 368ULL},
+    SourceReceipt{"special_tokens_map.json",
+                  "2b6a1ff67a27e0df9ac0c7d93250fc0d87431c7b366b3d5669217104f9088a26", 409ULL},
+    SourceReceipt{"tokenizer.json",
+                  "c6e405cb7c670d56636a9402c81023a55bc6c3c53d89cf02b92f5c5005bfe920", 2399357ULL},
+    SourceReceipt{"tokenizer_config.json",
+                  "d6423dae508cc3a129d22ea443841c111832a1a73125b8f25ea8736951698bcb", 711ULL},
+};
+constexpr std::array kColQwenMergedSources{
+    SourceReceipt{"added_tokens.json",
+                  "58b54bbe36fc752f79a24a271ef66a0a0830054b4dfad94bde757d851968060b", 605ULL},
+    SourceReceipt{"config.json", "8b807b23505e978c63a9604500fc32dc65ffbd000ee8fc13fe1714466a820094",
+                  780ULL},
+    SourceReceipt{"model.safetensors",
+                  "6e9e352334d7de76775ffef18448d88e4f3be9fffb81ad769173531ea5b0ab42",
+                  6172451968ULL},
+    SourceReceipt{"special_tokens_map.json",
+                  "76862e765266b85aa9459767e33cbaf13970f327a0e88d1c65846c2ddd3a1ecd", 613ULL},
+    SourceReceipt{"tokenizer.json",
+                  "9c5ae00e602b8860cbd784ba82a8aa14e8feecec692e7076590d014d7b7fdafa", 11421896ULL},
+    SourceReceipt{"tokenizer_config.json",
+                  "a2f74e5023393afbabffce1db06a30fac09962e35636e77a18a6c31b840ee707", 7326ULL},
+};
+constexpr std::array kColQwenVisionSources{
+    SourceReceipt{"added_tokens.json",
+                  "58b54bbe36fc752f79a24a271ef66a0a0830054b4dfad94bde757d851968060b", 605ULL},
+    SourceReceipt{"chat_template.json",
+                  "94174d7176c52a7192f96fc34eb2cf23c7c2059d63cdbfadca1586ba89731fb7", 1049ULL},
+    SourceReceipt{"config.json", "926d8dfab0b8cb7cc5382f073609365851faec995eb21013414aea893938d8fc",
+                  1221ULL},
+    SourceReceipt{"generation_config.json",
+                  "c685cb6ca7485922d0c1778c30da8102e0fbeeda9d1fbe58fc19c327ac79ea8c", 249ULL},
+    SourceReceipt{"model-00001-of-00002.safetensors",
+                  "6b45c7afe391b4d9cc49f1ed3f6976f4a25ed40aa2165ed2ae118ff549355985",
+                  4997750760ULL},
+    SourceReceipt{"model-00002-of-00002.safetensors",
+                  "32c18f3342ed82c900e02a01b0a6fe7c6aef16eb8ae9a4a83547fbe6e057d512",
+                  2512111904ULL},
+    SourceReceipt{"model.safetensors.index.json",
+                  "1005cf1c7dd7e0fb6ab269c6e4f1dd33122d4fce1aae697aac44bce960626cbe", 65580ULL},
+    SourceReceipt{"preprocessor_config.json",
+                  "b29d9dc1c26965d1fb17434337fac9cd20b5504dcc90577b00aead08e99941ac", 622ULL},
+    SourceReceipt{"special_tokens_map.json",
+                  "76862e765266b85aa9459767e33cbaf13970f327a0e88d1c65846c2ddd3a1ecd", 613ULL},
+    SourceReceipt{"tokenizer.json",
+                  "9c5ae00e602b8860cbd784ba82a8aa14e8feecec692e7076590d014d7b7fdafa", 11421896ULL},
+    SourceReceipt{"tokenizer_config.json",
+                  "9e7e46f59413165450410ebae71e148f8d43955cffc2d690f9312c2810e6c1c5", 7301ULL},
+};
+
 // EmbeddingGemma-2 (EMB + EMB-SPEED, docs/experiments/m35-emb/README.md):
 // google/embeddinggemma-2@914f7f89142e33e77833254d9c9b90c3cef7303b (text-only encoder backbone).
 constexpr std::array kEmbeddingGemma2Sources{
@@ -3026,6 +3083,31 @@ constexpr std::array kQwen3GuardSources{
 };
 
 constexpr std::array kApprovals{
+    // M4.1 H3b live retrieval quality on spark-b. See docs/model-support.md.
+    Approval{.name = "colqwen2.5-v0.2",
+             .label = "ColQwenMerged",
+             .architecture = "colqwen2_5_text",
+             .container = "safetensors",
+             .sources = kColQwenMergedSources,
+             .tensors = 436,
+             .inventory = "bb3bc12902784dcac349fb32921cc844ec6dad81a12c90770792a87863f1bb9c",
+             .spec = "359d43732b525dde2ed10cc629b62dcb5e5e43f8e3e6c9d0b0ba602cb41901f0",
+             .max_context = 2048,
+             .max_slots = 2,
+             .performance = PerformanceStatus::kSlower},
+    // M4.1 H3b live retrieval quality on spark-b. See docs/model-support.md.
+    Approval{.name = "siglip-base-patch16-224",
+             .label = "SiglipBase",
+             .architecture = "siglip",
+             .container = "safetensors",
+             .sources = kSiglipBaseSources,
+             .tensors = 406,
+             .inventory = "d692c54090f01549001c63ae773d2164f616bad1b7d8392e27d94474a55d4edf",
+             .spec = "a1f089465f3ffb70ca4bb40e394ecd79edcc2c353a5dc469ba0be0a462958991",
+             .max_context = 64,
+             .max_slots = 1,
+             .policy = ApprovedPolicy::kNone,
+             .performance = PerformanceStatus::kSlower},
     // M4.1-H2 short pairs improved 5.72× (90.42 → 15.80 ms), 1.024–1.313× vs Transformers BF16.
     // H2b: all three upper bounds against vLLM were below parity (short, long C1 and C4).
     Approval{.name = "qwen3-reranker-0.6b",
@@ -5771,6 +5853,17 @@ constexpr std::array kEncoderApprovals{
              .inventory = "e324a74cc6b8ee7a44ff8c89794bbbd4e82810720e0021a46b438b1aeab6582b",
              .spec = "f4bb3f3dea824cb9aeaec313ab94ec4706f4976dba856f389c391f30696bae13",
              .max_context = 8192,
+             .policy = ApprovedPolicy::kNone,
+             .performance = PerformanceStatus::kSlower},
+    // M4.1 H3b live retrieval quality on spark-b. See docs/model-support.md.
+    Approval{.name = "colqwen2.5-base-vision",
+             .label = "ColQwenVision",
+             .architecture = "qwen2_5_vl",
+             .container = "safetensors",
+             .sources = kColQwenVisionSources,
+             .tensors = 390,
+             .inventory = "053b1183283056b9fb82516f2d8edf7f7a9ffc429740ed449adfe1dd405dd48b",
+             .spec = "73d9d888a90ee0c48b5e31ba85807aadee459c16c81d0097352c53a26763b914",
              .policy = ApprovedPolicy::kNone,
              .performance = PerformanceStatus::kSlower},
     // Gemma 3 4B QAT's SigLIP tower (the clip mapping's gemma3 projector),

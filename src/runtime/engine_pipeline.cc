@@ -1171,6 +1171,15 @@ Status EnginePipeline::SetupOnce() {
   token_config_ = std::move(parts->token_config);
   token_generation_ = std::move(parts->token_generation);
   codec_config_ = std::move(parts->codec_config);
+  if (parts->embedding_context) {
+    auto tokenizer = tokenizer::Unigram::Read(parts->decoder_tokenizer, parts->embedding_vocab);
+    if (!tokenizer) return Error(tokenizer.error());
+    unigram_ = std::make_unique<tokenizer::Unigram>(std::move(*tokenizer));
+    embedding_context_ = parts->embedding_context;
+    embedding_dim_ = parts->embedding_dim;
+    embedding_image_ = parts->embedding_image;
+    parts->decoder_tokenizer.clear();
+  }
   decoder_tokenizer_ = std::move(parts->decoder_tokenizer);
   decoder_tokenizer_config_ = std::move(parts->decoder_tokenizer_config);
   audio_input_ = std::move(parts->audio_input);
@@ -2232,16 +2241,24 @@ std::expected<std::vector<std::vector<float>>, std::string> EnginePipeline::Deco
 
 std::expected<std::vector<PipelineOutput>, std::string> EnginePipeline::RunSegment(
     std::span<const PipelineOwner> owners, const std::function<bool()>& go_on) {
+  frames_refused_bytes_ = frames_room_bytes_ = 0;
+  frames_reached_.clear();
   if (!bound_ || !typed_) return Error("pipeline is not bound");
   if (owners.empty() || owners.size() > components::kMaxSpatialOwners)
     return Error("a typed segment batch takes 1 to kMaxSpatialOwners owners");
   if (node_.InRequest(paged().stream())) return Error("a segment run opens its own request leases");
   typed_->ClearCapacityRefusal();
-  if (auto installed = InstallBatch(owners); !installed) return Error(installed.error());
+  if (auto installed = InstallBatch(owners); !installed) {
+    NoteTypedRefusal({});
+    return Error(installed.error());
+  }
   results_->assign(owners.size(), {});
   std::string digest;
   typed_->ClearCapacityRefusal();
-  if (auto ran = typed_->Run(digest, go_on); !ran) return Error(ran.error());
+  if (auto ran = typed_->Run(digest, go_on); !ran) {
+    NoteTypedRefusal({});
+    return Error(ran.error());
+  }
   if (results_->size() != owners.size()) return Error("the segment returned another batch size");
   std::vector<PipelineOutput> out = std::move(*results_);
   results_->clear();
@@ -2566,9 +2583,10 @@ std::expected<EngineDecision::Prepared, api::Error> EngineDecision::Prepare(
     if (!fitted) return refused(std::format("audio[{}]: {}", i, fitted.error()), "audio");
     for (auto& span : *fitted) {
       if (media_idx >= out.record.media_rows.size() ||
-          span.rows != out.record.media_rows[media_idx++])
+          span.rows != out.record.media_rows[media_idx])
         return std::unexpected(
             DecisionFailure(500, "an audio span's fit differs from its plan's rows"));
+      ++media_idx;
       out.images.push_back(std::make_shared<const VisionImage>(std::move(span)));
     }
   }

@@ -303,9 +303,15 @@ TEST(Approvals, PerformanceStatusIsTrackedSeparatelyFromServingApproval) {
   const auto pair = std::ranges::find(encoders, "bge-reranker-v2-m3", &rt::Approval::name);
   ASSERT_NE(pair, encoders.end());
   EXPECT_EQ(pair->performance, rt::PerformanceStatus::kSlower);
-  EXPECT_EQ(qualified, total - 6U);
+  // H3b adds the paired SigLIP and both ColQwen components.
+  for (const auto* name : {"siglip-base-patch16-224", "colqwen2.5-v0.2"}) {
+    const auto* retrieval = rt::FindApprovalNamed(name);
+    ASSERT_NE(retrieval, nullptr);
+    EXPECT_EQ(retrieval->performance, rt::PerformanceStatus::kSlower);
+  }
+  EXPECT_EQ(qualified, total - 9U);
   EXPECT_EQ(unresolved, 1U);
-  EXPECT_EQ(slower, 3U);
+  EXPECT_EQ(slower, 6U);
   EXPECT_EQ(unmeasured, 2U);
 
   const rt::Approval* cascade_bf16 = rt::FindApprovalNamed("nemotron-labs-cascade-3-30b-a3b");

@@ -50,6 +50,7 @@
 #include <vector>
 
 #include "catalog/catalog.h"
+#include "chat/image_preprocess.h"
 #include "chat/kokoro_g2p.h"
 #include "chat/speech_prompt.h"
 #include "components/decision_head.h"
@@ -71,6 +72,7 @@
 #include "runtime/voice.h"
 #include "spec/stored.h"
 #include "tokenizer/tokenizer.h"
+#include "tokenizer/unigram.h"
 
 namespace llmp::runtime {
 
@@ -422,6 +424,8 @@ struct EnginePipelineParts {
   // A Whisper encoder-decoder speech composition's kept tokenizer files and
   // encoder audio.input contract (slice WH; EngineSpeech).
   std::string decoder_tokenizer{}, decoder_tokenizer_config{};
+  std::uint32_t embedding_context = 0, embedding_vocab = 0, embedding_dim = 0;
+  chat::ImageInputSpec embedding_image{};
   std::optional<AudioInput> audio_input{};
   // An optional speech speaker encoder's audio.input contract and identity
   // (P6a-Base; EngineSpeech).
@@ -602,6 +606,9 @@ class EnginePipeline : public Served {
   std::function<void(std::string_view)> log_;
   std::string token_config_, token_generation_, codec_config_;  // EnginePipelineParts'
   std::string decoder_tokenizer_, decoder_tokenizer_config_;
+  std::uint32_t embedding_context_ = 0, embedding_dim_ = 0;
+  std::unique_ptr<tokenizer::Unigram> unigram_;
+  chat::ImageInputSpec embedding_image_{};
   std::optional<AudioInput> audio_input_;
   std::optional<AudioInput> speaker_audio_input_;
   std::string speaker_identity_;
@@ -740,6 +747,14 @@ class PairEncoder final : public EnginePipeline {
 class EngineEmbedding final : public EnginePipeline {
  public:
   using EnginePipeline::EnginePipeline;
+  bool capacity_refused() const { return refused_bytes() != 0; }
+  std::uint64_t refused_bytes() const { return frames_refused_bytes(); }
+  std::uint32_t embedding_dim() const { return embedding_dim_; }
+  bool paired() const { return unigram_ != nullptr; }
+  std::uint32_t context() const { return embedding_context_; }
+  const chat::ImageInputSpec& image_spec() const { return embedding_image_; }
+  const tokenizer::Unigram& text_encoder() const { return *unigram_; }
+  using EnginePipeline::RunSegment;
 };
 // A speech pipeline. Its voice cache is voice cloning's seam (C7): P6a binds
 // the model's own speaker encoder and reference codec there; until one is

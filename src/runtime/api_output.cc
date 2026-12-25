@@ -497,7 +497,7 @@ std::expected<std::string, Error> LiteralCompletionJson(std::string_view id, std
           first = false;
           prompt_scores +=
               std::format(R"({}:{{"logprob":{:.17g},"rank":{},"decoded_token":{}}})",
-                          Quoted(std::to_string(score.id)), *clamp_logprob(score.logprob),
+                          Quoted(std::to_string(score.id)), std::min(score.logprob, 0.0),
                           score.rank, Quoted(score.token));
         }
         prompt_scores += '}';
@@ -596,7 +596,7 @@ std::string FormatRfc3339(std::int64_t created) {
   gmtime_r(&t, &tm);
   std::array<char, 32> buf{};
   const std::size_t n = std::strftime(buf.data(), buf.size(), "%Y-%m-%dT%H:%M:%SZ", &tm);
-  return std::string(buf.data(), n);
+  return {buf.data(), n};
 }
 
 std::string JsonStringArray(std::span<const std::string_view> items) {
@@ -616,38 +616,35 @@ std::string ModelJson(const ModelInfo& model, std::int64_t created) {
   std::vector<std::string_view> inputs;
   std::vector<std::string_view> outputs;
   if (model.chat) {
-    inputs.push_back("text");
+    inputs.emplace_back("text");
     if (model.vision) inputs.emplace_back("image");
-    if (model.audio) inputs.push_back("audio");
-    outputs.push_back("text");
+    if (model.audio) inputs.emplace_back("audio");
+    outputs.emplace_back("text");
   } else if (model.speech) {
-    inputs.push_back("text");
-    outputs.push_back("audio");
+    inputs.emplace_back("text");
+    outputs.emplace_back("audio");
   } else if (model.transcription) {
-    inputs.push_back("audio");
-    outputs.push_back("text");
+    inputs.emplace_back("audio");
+    outputs.emplace_back("text");
   } else if (model.image) {
-    inputs.push_back("text");
-    outputs.push_back("image");
+    inputs.emplace_back("text");
+    outputs.emplace_back("image");
   } else if (model.video) {
-    inputs.push_back("text");
-    outputs.push_back("video");
+    inputs.emplace_back("text");
+    outputs.emplace_back("video");
   } else if (model.embedding) {
-    inputs.push_back("text");
+    inputs.emplace_back("text");
     if (model.vision) inputs.emplace_back("image");
-    outputs.push_back("embeddings");
+    outputs.emplace_back("embeddings");
   } else if (model.rerank || model.moderation) {
-    inputs.push_back("text");
-    if (model.rerank) outputs.push_back("rerank");
-    if (model.moderation) outputs.push_back("moderation");
-  } else if (model.decision) {
-    inputs.push_back("text");
-    if (model.vision) inputs.emplace_back("image");
-    if (model.audio) inputs.push_back("audio");
-    outputs.push_back("text");
+    inputs.emplace_back("text");
+    if (model.rerank) outputs.emplace_back("rerank");
+    if (model.moderation) outputs.emplace_back("moderation");
   } else {
-    inputs.push_back("text");
-    outputs.push_back("text");
+    inputs.emplace_back("text");
+    if (model.decision && model.vision) inputs.emplace_back("image");
+    if (model.decision && model.audio) inputs.emplace_back("audio");
+    outputs.emplace_back("text");
   }
 
   std::string modality;
@@ -691,12 +688,12 @@ std::string ModelJson(const ModelInfo& model, std::int64_t created) {
                         "top_logprobs",
                         "chat_template_kwargs"};
     if (model.tools) {
-      supported_params.push_back("tools");
-      supported_params.push_back("tool_choice");
+      supported_params.emplace_back("tools");
+      supported_params.emplace_back("tool_choice");
     }
     if (model.thinking) {
-      supported_params.push_back("reasoning");
-      supported_params.push_back("include_reasoning");
+      supported_params.emplace_back("reasoning");
+      supported_params.emplace_back("include_reasoning");
     }
   } else if (model.speech) {
     supported_params = {
@@ -705,7 +702,7 @@ std::string ModelJson(const ModelInfo& model, std::int64_t created) {
   } else if (model.transcription) {
     supported_params = {"file", "language", "prompt", "temperature", "response_format", "stream"};
     if (model.word_times || model.segment_times)
-      supported_params.push_back("timestamp_granularities");
+      supported_params.emplace_back("timestamp_granularities");
   } else if (model.token_embeddings) {
     supported_params = {"input", "encoding_format"};
   } else if (model.embedding) {
@@ -722,26 +719,26 @@ std::string ModelJson(const ModelInfo& model, std::int64_t created) {
 
   std::vector<std::string_view> endpoints;
   if (model.chat) {
-    endpoints.push_back("/v1/chat/completions");
-    endpoints.push_back("/v1/responses");
-    endpoints.push_back("/api/chat");
-    endpoints.push_back("/api/generate");
-    endpoints.push_back("/v1/messages");
-    endpoints.push_back("/v1/messages/count_tokens");
-    endpoints.push_back("/tokenize");
-    endpoints.push_back("/detokenize");
-    endpoints.push_back("/v1/completions");
+    endpoints.emplace_back("/v1/chat/completions");
+    endpoints.emplace_back("/v1/responses");
+    endpoints.emplace_back("/api/chat");
+    endpoints.emplace_back("/api/generate");
+    endpoints.emplace_back("/v1/messages");
+    endpoints.emplace_back("/v1/messages/count_tokens");
+    endpoints.emplace_back("/tokenize");
+    endpoints.emplace_back("/detokenize");
+    endpoints.emplace_back("/v1/completions");
     if (model.fim) {
-      endpoints.push_back("/v1/fim/completions");
-      endpoints.push_back("/infill");
+      endpoints.emplace_back("/v1/fim/completions");
+      endpoints.emplace_back("/infill");
     }
     if (model.transcription) {
-      endpoints.push_back("/v1/audio/transcriptions");
-      if (model.translation) endpoints.push_back("/v1/audio/translations");
+      endpoints.emplace_back("/v1/audio/transcriptions");
+      if (model.translation) endpoints.emplace_back("/v1/audio/translations");
     }
   }
   if (model.embedding) {
-    endpoints.push_back("/v1/embeddings");
+    endpoints.emplace_back("/v1/embeddings");
     if (!model.token_embeddings) {
       endpoints.emplace_back("/api/embed");
       endpoints.emplace_back("/embed");
@@ -756,22 +753,22 @@ std::string ModelJson(const ModelInfo& model, std::int64_t created) {
          "truncate", "truncation_direction", "user"});
   }
   if (model.moderation) {
-    endpoints.push_back("/v1/moderations");
-    supported_params.push_back("input");
+    endpoints.emplace_back("/v1/moderations");
+    supported_params.emplace_back("input");
   }
-  if (model.decision) endpoints.push_back("/v1/systemone");
+  if (model.decision) endpoints.emplace_back("/v1/systemone");
   if (model.image) {
-    endpoints.push_back("/v1/images/generations");
-    endpoints.push_back("/v1/images/edits");
-    endpoints.push_back("/sdapi/v1/txt2img");
-    endpoints.push_back("/sdapi/v1/img2img");
+    endpoints.emplace_back("/v1/images/generations");
+    endpoints.emplace_back("/v1/images/edits");
+    endpoints.emplace_back("/sdapi/v1/txt2img");
+    endpoints.emplace_back("/sdapi/v1/img2img");
   }
-  if (model.speech) endpoints.push_back("/v1/audio/speech");
+  if (model.speech) endpoints.emplace_back("/v1/audio/speech");
   if (model.transcription && !model.chat) {
-    endpoints.push_back("/v1/audio/transcriptions");
-    if (model.translation) endpoints.push_back("/v1/audio/translations");
+    endpoints.emplace_back("/v1/audio/transcriptions");
+    if (model.translation) endpoints.emplace_back("/v1/audio/translations");
   }
-  if (model.video) endpoints.push_back("/v1/videos");
+  if (model.video) endpoints.emplace_back("/v1/videos");
 
   std::vector<std::string_view> alias_views;
   alias_views.reserve(model.aliases.size());
@@ -818,7 +815,7 @@ std::string ModelJson(const ModelInfo& model, std::int64_t created) {
       R"("output_modalities":{},"tokenizer":{},"instruct_type":{}}},)"
       R"("capabilities":{{"modalities":{{"input":{},"output":{}}},"streaming":{},)"
       R"("tools":{},"reasoning":{},"json_schema":{},"vision":{},"audio":{},"fim":{},)"
-      R"("rerank":{},"moderation":{},"decision_layouts":{},"endpoints":{}}},)"
+      R"("rerank":{},"moderation":{},"decision_layouts":{},"endpoints":{}{}}},)"
       R"("top_provider":{{"context_length":{},"max_completion_tokens":{},"is_moderated":false}},)"
       R"("supported_parameters":{},"default_parameters":{},"per_request_limits":null)",
       context_json, Quoted(modality), JsonStringArray(inputs), JsonStringArray(outputs),
@@ -828,6 +825,7 @@ std::string ModelJson(const ModelInfo& model, std::int64_t created) {
       (model.chat && model.thinking) ? "true" : "false", model.chat ? "true" : "false",
       model.vision ? "true" : "false", model.audio ? "true" : "false", model.fim ? "true" : "false",
       model.rerank, model.moderation, JsonStringArray(decision_layouts), JsonStringArray(endpoints),
+      model.embedding ? R"(,"embedding_modalities":)" + JsonStringArray(inputs) : std::string{},
       context_json, max_comp_json, JsonStringArray(supported_params), default_params_json);
   if (!model.hugging_face_id.empty()) {
     out += ",\"hugging_face_id\":" + Quoted(model.hugging_face_id);
@@ -986,10 +984,10 @@ std::string OllamaShowJson(const ModelInfo& model) {
       model.architecture.empty() ? std::string("[]") : ("[" + Quoted(model.architecture) + "]");
   std::vector<std::string_view> caps;
   if (model.chat) {
-    caps.push_back("completion");
-    if (model.tools) caps.push_back("tools");
-    if (model.vision) caps.push_back("vision");
-    if (model.thinking) caps.push_back("thinking");
+    caps.emplace_back("completion");
+    if (model.tools) caps.emplace_back("tools");
+    if (model.vision) caps.emplace_back("vision");
+    if (model.thinking) caps.emplace_back("thinking");
   }
   if (model.embedding && !model.token_embeddings) {
     caps.emplace_back("embedding");
@@ -1031,10 +1029,12 @@ std::string DiscoveryJson(const DiscoveryInfo& info, const std::vector<ModelInfo
   bool any_vision = false;
   bool any_audio = false;
   bool any_speech = false;
-  bool any_transcription = false, any_translation = false;
+  bool any_transcription = false;
+  bool any_translation = false;
   bool any_image = false;
   bool any_video = false;
-  bool any_rerank = false, any_moderation = false;
+  bool any_rerank = false;
+  bool any_moderation = false;
   bool any_embedding = false;
   bool any_decision = false;
   bool any_thinking = false;
@@ -1334,11 +1334,16 @@ std::expected<std::string, Error> ClientConfigJson(std::string_view client,
     config_path = client == "pi" ? R"(,"config_path":"~/.pi/agent/models.json")"
                                  : R"(,"config_path":"~/.hermes/config.yaml")";
     const auto endpoint = Quoted(std::format("{}/v1", base_url));
-    const auto credential = auth_required ? R"("key_env":"LLMP_API_KEY")" : R"("api_key":"local")";
+    const auto* const credential =
+        auth_required ? R"("key_env":"LLMP_API_KEY")" : R"("api_key":"local")";
     std::string entries;
     std::string optional;
     std::uint32_t context = 0;
-    bool vision = false, embedding = false, speech = false, transcription = false, rerank = false;
+    bool vision = false;
+    bool embedding = false;
+    bool speech = false;
+    bool transcription = false;
+    bool rerank = false;
     for (const auto& m : models) {
       const auto id = Quoted(m.name);
       if (IsChatOnlyModel(m)) {
@@ -1350,8 +1355,9 @@ std::expected<std::string, Error> ClientConfigJson(std::string_view client,
               id, Quoted(m.display_name.empty() ? m.name : m.display_name), m.context,
               m.max_completion_tokens ? m.max_completion_tokens : m.context, m.thinking,
               m.vision ? R"(["text","image"])" : R"(["text"])", m.thinking);
-        } else
+        } else {
           entries += std::format(R"({}:{{"context_length":{}}})", id, m.context);
+        }
         if (m.vision && !vision) {
           optional += std::format(
               R"(,"auxiliary":{{"vision":{{"provider":"custom","base_url":{},"model":{},{}}}}})",

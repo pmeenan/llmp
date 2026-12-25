@@ -2515,6 +2515,25 @@ const Mapping kMapping{.architecture = "siglip_text",
 
 const Mapping& VisionQwen25Mapping() { return qwen25::kMapping; }
 const Mapping& VisionSiglipMapping() { return siglip::kMapping; }
+const Mapping& SiglipMapping() {
+  static constexpr std::array auxiliary{
+      AuxiliaryNamespace{"vision_config.hidden_act", "activation checked by recipe"},
+      AuxiliaryNamespace{"vision_config.model_type", "vision family"},
+      AuxiliaryNamespace{"text_config.hidden_act", "activation checked by recipe"},
+      AuxiliaryNamespace{"text_config.model_type", "text family"},
+      AuxiliaryNamespace{"preprocessor_config.", "image processor"}};
+  static const Mapping mapping{.architecture = "siglip",
+                               .version = 1,
+                               .pipeline = PipelineKind::kImage,
+                               .role = StageRole::kEncoder,
+                               .stage = "text",
+                               .stage_recipe = &siglip_text::kRecipe,
+                               .paired_encoder = &siglip::kRecipe,
+                               .containers = siglip::kContainers,
+                               .auxiliary = auxiliary,
+                               .ignored_tensors = siglip::kLogits};
+  return mapping;
+}
 const Mapping& SiglipTextMapping() { return siglip_text::kMapping; }
 const Mapping& VisionClipMapping() { return kMapping; }
 const Mapping& VisionQwen3VlNativeMapping() { return kNativeQwen3VlMapping; }

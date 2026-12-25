@@ -448,6 +448,9 @@ struct TokenRowRecipe {
   std::string_view prefix;
   std::string_view augmentation_token;
   std::uint32_t repetitions;
+  std::string_view document_prefix{};
+  std::string_view image_pad{};
+  std::string_view document_suffix{};
 };
 
 struct ServingRecipe {
@@ -885,6 +888,8 @@ struct Mapping {
   // An import-only configured spatial-component topology. Its ordinary
   // Stage is expanded before publication; serving reads only the stored graph.
   const StageRecipe* stage_recipe = nullptr;
+  // Independent second encoder sharing the same source and tensor table.
+  const StageRecipe* paired_encoder = nullptr;
   std::span<const ReadRule> reads{};
   // The default planning policy: the first rule whose gate holds (each
   // text at most kMaxPolicyText bytes of printable lines, each ending in

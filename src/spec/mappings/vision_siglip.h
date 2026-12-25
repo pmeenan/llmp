@@ -12,6 +12,7 @@ namespace llmp::spec::mappings {
 const Mapping& VisionClipMapping();
 
 // Native Safetensors encoder components for retrieval.
+const Mapping& SiglipMapping();
 const Mapping& SiglipTextMapping();
 const Mapping& VisionSiglipMapping();
 const Mapping& VisionQwen25Mapping();

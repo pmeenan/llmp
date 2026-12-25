@@ -2061,6 +2061,7 @@ std::span<const Mapping* const> Mappings() {
                                  &mappings::MiniMaxH3VaeEncoderMapping(),
                                  &mappings::MingTransformerMapping(),
                                  &mappings::VisionClipMapping(),
+                                 &mappings::SiglipMapping(),
                                  &mappings::SiglipTextMapping(),
                                  &mappings::XlmRobertaClassifierMapping(),
                                  &mappings::VisionSiglipMapping(),
@@ -2721,6 +2722,10 @@ Status ValidateMapping(const Mapping& m) {
   for (std::size_t i = 0; i < m.containers.size(); ++i)
     if (!IsName(m.containers[i]) || std::ranges::count(m.containers, m.containers[i]) != 1)
       return Refuse(where, "invalid or duplicate mapping container");
+  if (m.paired_encoder && (!m.stage_recipe || m.role != StageRole::kEncoder ||
+                           m.paired_encoder->role != StageRole::kEncoder ||
+                           !IsName(m.paired_encoder->name) || m.paired_encoder->name == m.stage))
+    return Refuse(where, "paired encoders need distinct encoder stages");
   if (m.stage_recipe != nullptr) {
     if (m.pipeline != PipelineKind::kImage || m.containers.empty() || !IsName(m.stage) ||
         (m.role != StageRole::kDenoiser && m.role != StageRole::kVae &&

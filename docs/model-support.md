@@ -517,6 +517,8 @@ new pin or source change.
 
 | Model | Role | Serving | Performance (D-142) | Status | Level |
 | --- | --- | --- | --- | --- | --- |
+| [SigLIP base patch16 224](#h3b-http-retrieval) | paired text and image encoders | `approved` | `slower` | One artifact, native Unigram, dense vectors | HTTP solo and mixed on spark-b |
+| [ColQwen2.5 v0.2](#h3b-http-retrieval) | merged target and base vision encoder | `approved` | `slower` | OpenAI float token matrices, context 2048, two slots | HTTP solo and mixed on spark-b |
 | [DeepSeek V4 Flash 0731](#deepseek-v4-flash-0731) UD-Q2_K_XL | target | `approved` | **`qualified`** (`7 faster`, `1 parity`, `1.010–1.997×`, `n=4` @ `662bc6a5`) | Served (M3) | paged-correct; Track 2U D-142 `n=4` swap ABBA vs `llama.cpp v1.0.0` (`t1-dsv4-q2k-662bc6a5-r2` @ `662bc6a5`, [report](experiments/m35-perf-audit/track2u-dsv4-q2k-qualify.md)): **`QUALIFIED`** (`greedy_ok=true`, `cache_n_violations=0`: `prefill_8k` `1.9965×`, `decode_8k` `1.1264×`, `c1_decode` `1.0851×`, `c2_decode` `1.0100×`, `c4_decode` `1.0119×` `[0.9856, 1.0390]` LB `0.9924×` `parity`, walls `1.123–1.153×`) |
 | [DeepSeek V4 community IQ2_XXS](#deepseek-v4-community-iq2_xxs) | target | `approved` | **`qualified`** (`7 faster`, `1 parity`, `1.017–2.141×`, `n=4` @ `46d1fdac`) | Served (M3), four-request waves; matched HTTP cells; v1 `a4fb10cc…` approved | resident-correct; D-142 `n=4` swap ABBA vs `llama.cpp v1.0.0` (`spark`, `46d1fdac-ds4-iq2xxs-abba4-r2`, `--equiv-bound 0.01`, `greedy_ok=true`, `cache_n_violations=0`, [report](experiments/m35-perf-audit/dsv4-iq2xxs-abba-qualify.md)): **`QUALIFIED`** (`pf8k 2.1409×`, `dec8k 1.1211×`, `c1 1.0949×`, `c2 1.0375×`, `c4 1.0172×` 1sLB `0.9910×` `parity`, walls `1.1491–1.1721×`) |
 | [DSpark](#dspark) for DeepSeek V4 Flash 0731 (Q8_0) | drafter | `approved` | **`qualified`** (`aba96c61-dspark-q8-abba4-r2`, `n=4` swap vs llama.cpp v1.0.0: C1 `1.1321×`, C2 `1.1810×`, C4 `1.1139×`, walls `1.205–1.245×`, 6/6 faster, [report](experiments/m35-perf-audit/dspark-dsv4-q8-abba-qualify.md)) | Served (M3), with its target | paged-correct |
@@ -645,8 +647,8 @@ text query only. There is no image timing or multimodal qualification.
 **Native retrieval experiments (M4.1 H3, 2026-12-25).** On spark-b,
 [the GPU test](../tests/unit/embedding_retrieval_gpu_test.cc) ran separate
 prepared spatial components with the same query and page as F3. The test
-composes the towers and supplies RGB planes directly. Neither model has an
-HTTP image embedding path or a multimodal approval.
+composes the towers and supplies RGB planes directly. H3b below adds the HTTP path and
+serving approvals.
 
 * SigLIP uses Transformers' 64 padded IDs and a native text tower, plus a
   native vision tower with learned-query pooling. The two 768-wide rows had
@@ -687,7 +689,62 @@ patch transfer, prompt tokenization and normalized host output. Native starts
 with RGB planes and Transformers with an in-memory PIL RGB image. Neither
 model is performance qualified.
 
-**EmbeddingGemma 2** (`google/embeddinggemma-2`) was added to the
+### H3b HTTP retrieval
+
+**Served on spark-b, 2026-12-25.** The [approval table](../src/runtime/approvals.cc)
+pins all three receipts and records slower performance. Import the archived
+`google/siglip-base-patch16-224` directory without a component selector.
+The resulting artifact `8bc77593…` holds both encoders, the native Unigram
+tokenizer and the normalization map. The text path pads to 64 positions.
+For ColQwen use the merged target `b5c30fd3…` with M-RoPE and set
+`encoder` to the base's `--component vision` import `a795d884…` in the same
+model entry (context 2048, two slots). Without the encoder it serves text only.
+
+`/v1/models` lists `capabilities.embedding_modalities`. For example,
+`{"model":"siglip","input":["a red square",{"file_id":"…"}]}` returns two
+vectors in order from `/v1/embeddings`. An `image_url` containing a data URL
+also works. Network fetches are disabled. SigLIP supports TEI `inputs` and
+Cohere `inputs` or `images`. ColQwen's per-token matrices require OpenAI
+full-width float output.
+
+The [live HTTP check](../tools/reference/retrieval_http.py) uses the H3
+reference and FP32 JSONL files above. Pass the model alias (`siglip` or
+`colqwen`), both paths in that order, and `--port`. It exercises individual
+text and PNG data URL calls, then a mixed batch using a `/v1/files` upload.
+
+| Model and batch | Minimum text / image cosine | Native score | Absolute error vs reference / FP32 |
+| --- | --- | ---: | --- |
+| SigLIP solo and mixed | 0.999999959 / 0.99999999996 | 0.115425253 | 0.000012657 / 0.000012657 |
+| ColQwen solo | 0.999430467 / 0.984911239 | 11.773884716 | 0.037818012 / 0.000194493 |
+| ColQwen mixed | 0.999501693 / 0.984893613 | 11.775748735 | 0.035953993 / 0.002058511 |
+
+The maximum ColQwen document cosine loss beyond BF16's loss against FP32
+was 0.000870 solo and 0.000655 mixed (bound 0.005). Scores are cosine
+for SigLIP and MaxSim over 15 query and 75 document rows for ColQwen.
+
+The live HTTP check used a 224×224 image without resizing and batched inputs
+on one connection. HTTP parity on real images at multiple resolutions and
+across concurrent requests remains open alongside D-142 tuning.
+
+Warm C1 exclusive [ABBA](../tools/reference/query_abba.py) with
+`LLMP_RETRIEVAL_HTTP_PORT`, the H3 fixture variables and the same four arm
+selectors above. Each cell used three blocks and 20 calls per arm. Native
+wall time includes loopback HTTP, PNG intake and JSON response parsing.
+Transformers starts with text or an in-memory PIL page and includes the
+processor and normalized CPU output. The boundaries differ, so these ratios
+describe client cost against an in-process reference. Both models remain
+open for performance qualification.
+
+| Input | Native ms | Transformers ms | Geometric speedup [95% paired CI] |
+| --- | ---: | ---: | --- |
+| SigLIP text | 6.186–6.504 | 4.367–4.450 | 0.6955× [0.6738, 0.7180] |
+| SigLIP image | 9.047–9.350 | 12.352–12.753 | 1.3695× [1.3365, 1.4032] |
+| ColQwen query | 33.654–34.615 | 30.175–30.383 | 0.8842× [0.8656, 0.9031] |
+| ColQwen image | 59.201–60.426 | 57.211–57.633 | 0.9594× [0.9389, 0.9803] |
+
+### EmbeddingGemma 2
+
+`google/embeddinggemma-2` was added to the
 [model-family research list](m35-families.md#owner-requested-research-addition-embeddinggemma-2)
 at the owner's request on 2026-10-06. **Served (M3.5, `APPR-EMB`):** slice EMB
 implemented the bidirectional stateless encoder mapping (`embedding_gemma2`),

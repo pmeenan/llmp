@@ -143,31 +143,74 @@ EnginePipelineBuild ComponentPipelineBuild(en::PagedNode& node, const config::Ru
     std::shared_ptr<const artifact::Composition> composition;
     std::vector<std::shared_ptr<const artifact::Artifact>> artifacts;
     std::shared_ptr<const PipelineAdmission> admission;
-    if (entry.artifact) {
-      auto opened = OpenInstalled(store, *entry.artifact);
-      if (!opened) return Error(opened.error());
-      auto model = spec::StoredSpec(*opened);
-      if (!model || model->pipeline != spec::PipelineKind::kImage || model->stages.size() != 1 ||
-          model->stages.front().role != spec::StageRole::kEncoder ||
-          model->stages.front().name != "rerank")
-        return Error("expected one pair encoder");
-      artifacts.push_back(std::make_shared<const artifact::Artifact>(std::move(*opened)));
-      PipelineAdmission single;
-      single.stages.kind = spec::PipelineKind::kImage;
-      single.stages.typed = {0};
-      single.stages.execution = {spec::StageExecution::kTyped};
-      single.stages.edges.emplace_back();
-      single.typed.push_back(std::move(*model));
-      single.typed_components = {0};
-      admission = std::make_shared<const PipelineAdmission>(std::move(single));
+    EnginePipelineParts parts;
+    if (!entry.composition) {
+      if (!entry.artifact) return Error("a composite pipeline is a composition");
+      auto artifact = OpenInstalled(store, *entry.artifact);
+      if (!artifact) return Error(artifact.error());
+      auto model = spec::StoredSpec(*artifact);
+      if (!model || model->pipeline != spec::PipelineKind::kImage)
+        return Error("expected a pair encoder or paired spatial encoders");
+      if (model->stages.size() == 1) {
+        if (model->stages.front().role != spec::StageRole::kEncoder ||
+            model->stages.front().name != "rerank")
+          return Error("expected one pair encoder");
+        parts.architecture = artifact->model().architecture;
+        artifacts.push_back(std::make_shared<const artifact::Artifact>(std::move(*artifact)));
+        PipelineAdmission single;
+        single.stages.kind = spec::PipelineKind::kImage;
+        single.stages.typed = {0};
+        single.stages.execution = {spec::StageExecution::kTyped};
+        single.stages.edges.emplace_back();
+        single.typed.push_back(std::move(*model));
+        single.typed_components = {0};
+        admission = std::make_shared<const PipelineAdmission>(std::move(single));
+      } else if (model->stages.size() == 2) {
+        PipelineAdmission pair;
+        pair.stages.kind = spec::PipelineKind::kEmbedding;
+        for (std::uint16_t i = 0; i < 2; ++i) {
+          const auto& stage = model->stages[i];
+          if (stage.role != spec::StageRole::kEncoder || stage.artifact != 0 ||
+              !stage.reads.empty())
+            return Error("paired encoders must be independent");
+          pair.stages.execution.push_back(spec::StageExecution::kTyped);
+          pair.stages.typed.push_back(i);
+          pair.stages.edges.push_back({.from = i, .to = i});
+          pair.typed.push_back({.pipeline = spec::PipelineKind::kImage, .stages = {stage}});
+          pair.typed_components.push_back(0);
+        }
+        auto codes = components::SpatialStageCodesInput(pair.typed.front());
+        auto length = InitialRows(pair.stages.edges.front(), pair.typed.front());
+        auto image = VisionInputOf(model->stages.back());
+        if (!codes || !length || !image || codes->entries > UINT32_MAX || codes->codebooks != 1 ||
+            image->align)
+          return Error("invalid paired encoder inputs");
+        if (auto ok = ReadKept(*artifact, "tokenizer.json", "embedding", parts.decoder_tokenizer);
+            !ok)
+          return Error(ok.error());
+        auto text_shape = components::InferSpatialStage(pair.typed.front(), {1, *length, 1, 1},
+                                                        format::Encoding::kI32);
+        auto image_shape = components::InferSpatialStage(
+            pair.typed.back(), {1, std::uint64_t{image->width} * image->height, 3, 1});
+        if (!text_shape || !image_shape || *text_shape != *image_shape || text_shape->width != 1 ||
+            text_shape->height != 1 || text_shape->images != 1 || !text_shape->channels ||
+            text_shape->channels > UINT32_MAX)
+          return Error("paired encoders must produce matching vectors");
+        parts.embedding_dim = static_cast<std::uint32_t>(text_shape->channels);
+        parts.embedding_context = *length;
+        parts.embedding_vocab = static_cast<std::uint32_t>(codes->entries);
+        parts.embedding_image = *image;
+        parts.architecture = artifact->model().architecture;
+        artifacts.push_back(std::make_shared<const artifact::Artifact>(std::move(*artifact)));
+        admission = std::make_shared<const PipelineAdmission>(std::move(pair));
+      } else {
+        return Error("expected a pair encoder or two spatial encoders");
+      }
     } else {
-      if (!entry.composition) return Error("a composite pipeline is a composition");
-
       const auto& id = *entry.composition;
       auto opened = artifact::OpenComposition(store / id, id);
       if (!opened) return Error(opened.error().ToString());
       composition = std::make_shared<const artifact::Composition>(std::move(*opened));
-
       std::vector<const artifact::Artifact*> views;
       for (const auto& component : composition->components()) {
         auto artifact = OpenInstalled(store, component.artifact);
@@ -183,10 +226,9 @@ EnginePipelineBuild ComponentPipelineBuild(en::PagedNode& node, const config::Ru
       auto admitted = ReadPipelineAdmission(*composition, views);
       if (!admitted) return Error(admitted.error());
       admission = std::make_shared<const PipelineAdmission>(std::move(*admitted));
+      parts.architecture = composition->architecture();
     }
-    EnginePipelineParts parts{.stages = admission->stages};
-    parts.architecture =
-        composition ? composition->architecture() : artifacts.front()->model().architecture;
+    parts.stages = admission->stages;
     // An encoder serves a token stage's prompt only (P1c): refused, never
     // ignored, on a pipeline without one.
     if (!entry.encoders.empty() && !admission->token_component)

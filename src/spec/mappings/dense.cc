@@ -337,7 +337,12 @@ constexpr std::array kRetrievalDialects{
                   .auxiliary = kSafetensorsAuxiliary,
                   .semantic = kHfSemantic,
                   .null_semantics = kQwen2HfNulls}};
-constexpr TokenRowRecipe kQueryRows{"Query: ", "<|endoftext|>", 10};
+constexpr TokenRowRecipe kQueryRows{"Query: ",
+                                    "<|endoftext|>",
+                                    10,
+                                    "<|im_start|>user\n",
+                                    "<|image_pad|>",
+                                    "Describe the image.<|im_end|><|endoftext|>"};
 constexpr ServingRecipe kRetrievalServing{.token_rows = &kQueryRows,
                                           .family = "generic",
                                           .name = "ColQwenText",

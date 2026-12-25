@@ -833,6 +833,11 @@ std::expected<ComponentPlan, Error> PlanSpatialComponent(const Checkpoint& compo
     return Bad("configured spatial component has no metadata budget", Rule::kBounds);
   auto read = RecipeKeys(*mapping.stage_recipe);
   if (!read) return std::unexpected(read.error());
+  if (mapping.paired_encoder) {
+    auto keys = RecipeKeys(*mapping.paired_encoder);
+    if (!keys) return std::unexpected(keys.error());
+    read->merge(*keys);
+  }
   if (auto classified =
           ClassifyComponentConfig(component, *read, mapping.auxiliary, mapping.null_semantics);
       !classified)
@@ -871,6 +876,17 @@ std::expected<ComponentPlan, Error> PlanSpatialComponent(const Checkpoint& compo
     return std::unexpected(Error{.rule = Rule::kConfig,
                                  .reason = "cannot expand configured spatial component recipe",
                                  .detail = ErrorDetail(expanded.error())});
+  spec::ModelSpec component_spec{.pipeline = spec::PipelineKind::kImage,
+                                 .stages = {std::move(expanded->stage)}};
+  if (mapping.paired_encoder) {
+    auto paired =
+        ExpandStageRecipe(*mapping.paired_encoder, family, metadata_bytes, component.metadata,
+                          component.tensors, component.container, &read_value);
+    if (!paired) return Bad("cannot expand paired encoder", Rule::kConfig);
+    component_spec.stages.push_back(std::move(paired->stage));
+    expanded->tensors.append_range(std::move(paired->tensors));
+    expanded->value_tensors.append_range(std::move(paired->value_tensors));
+  }
   std::vector<model::ImageTensor> tensors;
   std::vector<ComponentGroup> groups;
   tensors.reserve(expanded->tensors.size());
@@ -885,8 +901,6 @@ std::expected<ComponentPlan, Error> PlanSpatialComponent(const Checkpoint& compo
       group_kind = ComponentGroup::Kind::kLayer;
     groups.push_back({.kind = group_kind, .layer = tensor.layer});
   }
-  spec::ModelSpec component_spec{.pipeline = spec::PipelineKind::kImage,
-                                 .stages = {std::move(expanded->stage)}};
   spec::Canonicalize(component_spec);
   // The tensors read as parameter values are consumed, not stored.
   std::vector<std::string_view> consumed(mapping.ignored_tensors.begin(),

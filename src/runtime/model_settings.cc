@@ -861,6 +861,17 @@ std::expected<ArtifactFacts, std::string> ReadArtifactFacts(const config::ModelE
   if (!target) {
     return std::unexpected(target.error());
   }
+  if (const auto* mapping =
+          spec::FindMapping(target->model().architecture, target->model().container);
+      mapping && mapping->paired_encoder) {
+    if (entry.drafter || !entry.encoders.empty())
+      return Error("paired encoders take no external stages");
+    if (auto admitted = ReadComponentAdmission(*target); !admitted) return Error(admitted.error());
+    ArtifactFacts pipeline;
+    pipeline.composition = true;
+    pipeline.pipeline = spec::PipelineKind::kEmbedding;
+    return pipeline;
+  }
   std::optional<ja::Artifact> drafter;
   if (entry.drafter) {
     auto opened = OpenInstalled(store, *entry.drafter, dev_pair);
@@ -1973,7 +1984,7 @@ int PrintSettings(const config::NodeConfig& config, bool json_output, std::FILE*
     }
     // Its calibration as registration would read it (calibration.h).
     CalibrationRead calibration{.calibration = std::nullopt, .note = "none", .refused = false};
-    if (!entry.composition) {
+    if (!facts->composition) {
       if (auto uncalibrated = ResolveSettings(entry, *facts, nullptr, /*plain=*/false,
                                               /*trained_max=*/false, l2_cache_bytes)) {
         calibration = ReadCalibration(config.storage.state, CalibrationKeyOf(entry, *uncalibrated));
@@ -1987,7 +1998,7 @@ int PrintSettings(const config::NodeConfig& config, bool json_output, std::FILE*
       failed = true;
       continue;
     }
-    if (!entry.composition) {
+    if (!settings->composition) {
       auto assets = opened.target ? ReadChatAssets(*opened.target, entry)
                                   : std::expected<ChatAssets, std::string>(
                                         std::unexpected("opened target artifact is missing"));
