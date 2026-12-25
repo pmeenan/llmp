@@ -35,18 +35,29 @@ and creative clients.
   - ComfyUI custom-node bridge (`tools/comfyui_llmp/`), separate-process
     Wyoming adapter (`tools/llmp_wyoming.py`), and opt-in LAN mDNS
     (`client.mdns`, off by default) (`dbcfbad9f`).
-  - Native `Qwen3-Reranker-0.6B` & `Qwen3Guard-Gen-0.6B` serving (`2990a6ad4`):
+  - Native `Qwen3-Reranker-0.6B`, `BAAI/bge-reranker-v2-m3`, and
+    `Qwen3Guard-Gen-0.6B` serving (`2990a6ad4`, `497b50c70`, `ee6e6d65a`):
     real-weight `spark` parity (`3/3` ranking & flag agreement, `39/39`
-    moderation category indicators, max rerank `|Δscore| = 0.00565`,
-    moderation `2.387×` faster than Transformers; rerank `0.204×`, no D-142
-    claim), cross-request batching, hang recovery, reclaim/503, 8,192-token
-    approvals, and structural template role detection.
-  - Multimodal `/v1/embeddings` protocol, multi-vector MaxSim & native
-    `ColQwen2.5-v0.2` text query embeddings (`08c732539`): real-weight
-    `spark-b` parity (`0.999430` min cosine, `0.0232` MaxSim error, H3 query
-    speed `0.952×` vs Transformers including tokenization), response memory
-    admission, per-request cancellation, disposable KV cleanup, and
-    protocol-aware default selection.
+    moderation category indicators, max `|Δscore|` `0.00565` Qwen3 /
+    `0.000428` BGE vs FP32 Transformers), native SentencePiece Unigram
+    tokenization & declarative XLM-RoBERTa mapping, selected-label `lm_head`
+    (`5.72×` Qwen3 speedup; `1.12×–1.62×` vs Transformers), cross-request
+    batching, hang recovery, `capacity_refused()` relieve/retry/split,
+    document-only truncation, and 8,192-token approvals. Both rerankers are
+    honestly marked `kSlower` against `vLLM` under D-142
+    ([model-support.md](model-support.md)).
+  - Multimodal `/v1/embeddings` protocol, multi-vector MaxSim, single
+    prepared `SigLIP` dual-encoder artifact, and native `ColQwen2.5-v0.2`
+    text + image embeddings (`08c732539`, `0fe66fd75`, `35dba479b`):
+    production HTTP dispatch for inline data URLs, `/v1/files` `file_id`,
+    and mixed text+image batches across `/v1/embeddings`, TEI `/embed`, and
+    Cohere `/v2/embed`, truthful `/v1/models` modality discovery, and
+    real-weight `spark-b` HTTP parity (`SigLIP`: `0.999999959` text /
+    `0.99999999996` image cosine, `0.0000127` cross-modal error, `1.3695×`
+    image ABBA; `ColQwen2.5`: `0.999430`–`0.999502` query /
+    `0.984894`–`0.984911` image cosine, `0.000194`–`0.002059` MaxSim error,
+    max excess cosine loss `0.000870 <= 0.005` under D-151). Both are
+    honestly marked `kSlower` overall pending D-142 tuning.
 - **Part C — Voice, audio codecs & Realtime:**
   - Streaming TTS (`stream: true`), playback `speed`, STT `word`/`segment`
     timestamps, `srt`/`vtt`, streaming transcription, and
@@ -57,15 +68,19 @@ and creative clients.
     archived on NAS): `2.44e-06` max error across 1,923 real-speech/silence
     frames vs official Python wrapper (`5.66e-07` on 167-frame golden),
     bounded per-tick I/O evaluation, automatic commits, and barge-in.
-  - Native audio codecs via LGPL-only FFmpeg 9.1 (`46790f4e7`): `flac`,
-    Ogg `opus`, ADTS `aac`, and `m4a` speech encoding + compressed decode
-    (`mp3`/`opus`/`flac`/`ogg`/`aac`/`m4a`/`wav`) across audio routes;
-    `mp3` encoding honestly refused with HTTP 400.
+  - Native audio codecs via LGPL-only FFmpeg 9.1 + owner-approved LAME 3.100
+    in optional `media` (`46790f4e7`, `eba1f3ef4`): `mp3`, `flac`, Ogg
+    `opus`, ADTS `aac`, and `m4a` speech encoding + compressed decode
+    (`mp3`/`opus`/`flac`/`ogg`/`aac`/`m4a`/`wav`) across audio routes, plus
+    incremental sentence-level low-TTFA streaming TTS for PCM, MP3, ADTS AAC,
+    and chained Ogg Opus (WAV/FLAC/M4A remain whole-file buffered).
   - Realtime top-priority scheduling (`RequestClass::kRealtime`, same-model
     & cross-model preemption) and connected-session residency priority
     (ref-counted `{llm, asr, tts}` protection across idle release, memory
     pressure, co-resident placement, and optional work, with last-resort
-    D-007 reclaim fallback) (`2cae43f98`).
+    D-007 reclaim fallback, hardware-verified on `spark` in `497b50c70`:
+    evicted 373 ordinary weight extents / 746 MiB while retaining connected
+    Realtime weights) (`2cae43f98`, `497b50c70`).
 - **Part D — Fast-mode exploration → `service_tier` scheduling & `detail: "low"`:**
   - [Cross-GPU fast-mode exploration](experiments/m41-fast-mode-exploration.md)
     (`4338e323c`) across `sm_86`, `sm_89`, and `sm_121a` (10 models, 8
@@ -86,33 +101,29 @@ and creative clients.
   Ollama endpoints, OpenAI Responses WS / Chat / files / batches / tokenize,
   live `Qwen3-Reranker-0.6B` & `Qwen3Guard-Gen-0.6B`, Realtime Silero VAD,
   audio codecs, and ComfyUI / Wyoming bridges.
-- **Workstation `cpu` preset (`08c732539`):** `6,251 / 6,251` passed, `0`
+- **Workstation `cpu` preset (`ec02699ea`):** `6,265 / 6,265` passed, `0`
   failed (`7` expected skips: core-only media refusal, absent Qwen-Image
-  composition, 5 GPU-only format groups).
-- **`spark` (`spark-native`, `08c732539`):** `6,325` non-GPU passed (`9`
+  composition, 5 GPU-only format groups; Silero VAD passed).
+- **`spark` (`spark-native`, `ec02699ea`):** `6,354` non-GPU passed (`3`
   verified skips) and `1,175` GPU passed (`2` verified skips, `6` disabled
-  timing benchmarks), `0` failed.
-- **`spark-b` (`spark-native`, `08c732539`):** `6,325` non-GPU passed (`9`
+  timing benchmarks), `0` failed (Silero VAD passed; `7,529` total).
+- **`spark-b` (`spark-native`, `ec02699ea`):** `6,354` non-GPU passed (`3`
   verified skips) and `1,175` GPU passed (`2` verified skips, `6` disabled
-  timing benchmarks), `0` failed.
-- **M4.1-F5 (`2cae43f98`):** `546 / 546` workstation unit tests passed
-  (`0` skipped, `0` failed), pinned Clang syntax checks passed on all
-  modified CUDA serving TUs, `llmp_boundaries.py` (`1,309` files) and
-  `llmp_literals.py` (`603` files) passed with `0` problems.
+  timing benchmarks), `0` failed (Silero VAD passed; `7,529` total).
 
-## Carried forward
+## Open follow-ups (non-blocking)
 
-- `mp3` speech encoding (requires bundling an external MP3 encoder; decode
-  works natively, encode returns honest HTTP 400).
-- True low-TTFA incremental compressed audio encoding during TTS synthesis
-  (current streaming delivers chunks after full waveform encode).
-- Native `ColQwen2.5` image encoder (needs Qwen2.5-VL windowed vision
-  attention) and standalone `SigLIP` text encoder + learned-query pooling;
-  `BAAI/bge-reranker-v2-m3` (XLM-RoBERTa encoder); `Qwen3-Reranker-0.6B`
-  D-142 speed qualification (selected-logit head optimization).
-- Native `pi` and `hermes` binary CLI runs (wire contracts verified live;
-  upstream packages were not installed on the test hosts) and hardware GPU
-  residency verification of `2cae43f98`.
-- **Owner license note:** `vidore/colqwen2.5-v0.2` card README notes a
-  Qwen RESEARCH LICENSE AGREEMENT conflict against the base card's
-  Apache-2.0 tag (recorded in [licensing.md](licensing.md)).
+- D-142 performance optimization for cross-encoder rerankers (`Qwen3-Reranker`
+  and `BGE-reranker-v2-m3` vs `vLLM`: concurrent prefill, BGE TF32/F16 under
+  D-151, shape bucketing) and multimodal retrieval encoders (`SigLIP` text
+  and `ColQwen2.5` vs in-process Transformers; multi-resolution real-image
+  and concurrent-batch HTTP parity).
+- Native `pi` and `hermes` binary CLI runs (wire contracts verified live
+  6/6; upstream packages were not installed on the test hosts).
+- **Owner license notes:**
+  - `vidore/colqwen2.5-v0.2` card README notes a Qwen RESEARCH LICENSE
+    AGREEMENT conflict against the base card's Apache-2.0 tag (recorded in
+    [licensing.md](licensing.md)).
+  - `LAME 3.100` (`LGPL-2.0-or-later AND LGPL-2.1-or-later`, with `fft.c`
+    provenance note) approved by owner on 2026-12-25 for the optional `media`
+    module (recorded in [licensing.md](licensing.md)).
