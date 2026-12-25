@@ -50,6 +50,12 @@ on native Qwen 3.8 and Gemma 3/4 chat templates, and prompt inspection via
 Model settings now list the requested device placement and whether it came
 from configuration or the automatic default.
 
+The development pair now fuses shifted DeepSeek HC normalization,
+overlaps worker preparation for paged rows and fuses GLM NVFP4
+stacked, per-expert-scaled SwiGLU. [Wave 7G measurements](docs/experiments/m4-wave7-roofline.md#throughput)
+show shorter DeepSeek chunk pauses and higher GLM prefill rates.
+DeepSeek throughput varied across runs.
+
 The development pair now partitions shifted Sinkhorn layers and measures
 short-prefill plan storage at startup. This fixes DeepSeek-V4.1 startup
 and a DSpark refusal on the next prompt after warmup

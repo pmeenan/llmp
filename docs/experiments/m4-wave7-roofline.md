@@ -1,7 +1,7 @@
 <!-- SPDX-FileCopyrightText: 2026 llmpalooza contributors -->
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-# Waves 7C and 7E two-Spark roofline diagnostics
+# Two-Spark roofline diagnostics through Wave 7G
 
 Wave 7C exercises `4e43a4226` (W7B-1 and W7B-2) plus the merged KV-B
 fix below. M4 remains open. The traces show which work disappeared and
@@ -61,7 +61,7 @@ request from earliest first to latest last visible delta.
 Wave 7A (`96600530c`) only supplies traced rates. Its GLM EXL3 used 256
 rows, NVFP4 forced absorbed MLA and DeepSeek staggered C4 prefill starts
 by 350 ms. Compare traced rows across waves with those differences in mind.
-Clean rows measure Waves 7C and 7E without profiler overhead. Each throughput
+Clean rows measure Waves 7C, 7E and 7G without profiler overhead. Each throughput
 cell reports one observation from the final pass of its wave. Earlier
 attempts are reported separately below. There is no independent quality
 comparison, repeated interleaved ABBA, confidence interval or D-142
@@ -76,26 +76,36 @@ qualification here.
 | GLM EXL3 | 7C clean | 1392.70 | 1745.53 | 33.94 | 53.17 | 85.27 |
 | GLM EXL3 | 7E traced | 1452.29 | 1738.07 | 31.13 | 51.49 | 78.60 |
 | GLM EXL3 | 7E clean | 1451.89 | 1754.99 | 33.56 | 51.43 | 75.21 |
+| GLM EXL3 | 7G traced | 1754.58 | 1944.28 | 32.35 | 49.80 | 80.17 |
+| GLM EXL3 | 7G clean | 1770.24 | 1948.90 | 33.74 | 51.08 | 83.82 |
 | GLM DFlash2 | 7A traced | — | — | 29.67 | 40.56 | 67.19 |
 | GLM DFlash2 | 7C traced | — | — | 41.85 | 47.42 | 75.91 |
 | GLM DFlash2 | 7C clean | — | — | 48.14 | 48.71 | 89.15 |
 | GLM DFlash2 | 7E traced | — | — | 52.50 | 53.20 | 93.12 |
 | GLM DFlash2 | 7E clean | — | — | 42.48 | 57.79 | 85.57 |
+| GLM DFlash2 | 7G traced | — | — | 56.15 | 67.25 | 121.81 |
+| GLM DFlash2 | 7G clean | — | — | 57.00 | 65.66 | 94.34 |
 | GLM NVFP4 | 7A traced | 579.61 | 845.75 | 16.24 | 27.07 | 41.92 |
 | GLM NVFP4 | 7C traced | 813.26 | 977.36 | 17.08 | 28.52 | 43.18 |
 | GLM NVFP4 | 7C clean | 809.28 | 977.03 | 18.02 | 30.18 | 47.27 |
 | GLM NVFP4 | 7E traced | 1124.02 | 1312.40 | 18.38 | 32.11 | 50.14 |
 | GLM NVFP4 | 7E clean | 1123.13 | 1312.39 | 18.93 | 32.89 | 49.31 |
+| GLM NVFP4 | 7G traced | 1226.39 | 1476.80 | 18.38 | 32.73 | 52.91 |
+| GLM NVFP4 | 7G clean | 1227.65 | 1475.33 | 19.06 | 33.74 | 55.08 |
 | DeepSeek EXL3 | 7A traced | 440.66 | 549.82 | 23.13 | 35.21 | 50.10 |
 | DeepSeek EXL3 | 7C traced | 953.93 | 1159.17 | 27.66 | 43.27 | 71.67 |
 | DeepSeek EXL3 | 7C clean | 963.94 | 1179.04 | 31.47 | 52.68 | 80.05 |
 | DeepSeek EXL3 | 7E traced | 915.30 | 1136.03 | 28.87 | 45.59 | 74.12 |
 | DeepSeek EXL3 | 7E clean | 915.87 | 1136.48 | 30.16 | 50.35 | 80.97 |
+| DeepSeek EXL3 | 7G traced | 1209.66 | 1323.31 | 28.88 | 47.25 | 80.32 |
+| DeepSeek EXL3 | 7G clean | 1050.73 | 837.26 | 32.55 | 51.32 | 81.35 |
 | DeepSeek DSpark | 7A traced | — | — | 39.15 | — | — |
 | DeepSeek DSpark | 7C traced | — | — | 42.31 | — | — |
 | DeepSeek DSpark | 7C clean | — | — | 55.36 | — | — |
 | DeepSeek DSpark | 7E traced | — | — | 68.46 | — | — |
 | DeepSeek DSpark | 7E clean | — | — | 70.94 | — | — |
+| DeepSeek DSpark | 7G traced | — | — | 54.77 | — | — |
+| DeepSeek DSpark | 7G clean | — | — | 54.71 | — | — |
 
 Across the initial, partition-only and final 7E clean runs, GLM EXL3 C4
 decode measured 84.26 / 79.29 / 75.21 tok/s, all below 7C's 85.27.
@@ -313,3 +323,104 @@ prefill fell 5% and 4%. Its longest rank-0 boundary pause grew from
   The 7C C4 mix was 29/2 clean and 20/59 traced. Both final 7E passes
   favored speculation, but the earlier partition-only run still gave
   22/52 clean at C4. Repeat before changing policy.
+
+## Wave 7G verification
+
+Both Sparks built `471ecefca` with `spark-local`, RelWithDebInfo and
+ExLlamaV3 patch 0041. The same flexible store supplied all five arms.
+One exclusive job per host ran the five clean arms followed by the five
+node traces in 7E order. A second paired job repeated all three GLM arms
+clean then traced to remove short replies. The tables use that GLM repeat
+and the original DeepSeek pair. Selection was by completion length.
+
+Chat Completions keeps EOS enabled. Only literal Completions supports
+`ignore_eos`. The initial GLM short prompt asked for comma-separated
+integers. Plain EXL3 stopped at 24 tokens for one clean C2 request,
+38 for one clean C4 request and 44 for traced C1. For the repeat,
+all three GLM arms used “List the integers from 1 through N with their
+squares, one equation per line. Start immediately and do not stop.”
+N was 500 + 10 × concurrency + zero-based request index, plus 100 for
+priming. Warmup, 8K and DeepSeek prompts were unchanged from 7E.
+The new short prompts can change routing and draft acceptance.
+
+All measured decode requests reached 64 tokens each or 128 for DSpark.
+All plain prefill requests used 8,192 prompt tokens. All ten SQLite exports
+passed `PRAGMA quick_check` and all 38 rank windows contained kernels.
+Workstation scratch at `/tmp/llmp-w7g-profiles/` holds both rank logs,
+the databases, SSE logs and `summary.md`. See `clean/` for unprofiled
+runs and `attempts/` for the earlier GLM prompts. The rank pairs below
+follow the [same definitions](#traced-time-by-rank) as earlier waves.
+
+| Model | Phase | 7G busy % | 7G gap ms | 7G collective % |
+| --- | --- | ---: | ---: | ---: |
+| GLM EXL3 | 8K C1 | 91.46/91.64 | 398.59/390.32 | 13.98/14.33 |
+| GLM EXL3 | 8K C4 | 92.84/92.17 | 1207.46/1320.34 | 15.25/14.74 |
+| GLM EXL3 | Decode C1 | 91.92/93.09 | 157.3/134.63 | 5.02/6.79 |
+| GLM EXL3 | Decode C2 | 92.68/93.5 | 185.26/164.55 | 4.89/5.99 |
+| GLM EXL3 | Decode C4 | 90.96/92.46 | 284.23/237.03 | 5.55/7.56 |
+| GLM DFlash2 | Decode C1 | 88.79/86.72 | 125.83/149.03 | 4.24/4.95 |
+| GLM DFlash2 | Decode C2 | 86.53/84.75 | 252.32/285.65 | 4.68/5.22 |
+| GLM DFlash2 | Decode C4 | 81.36/80.09 | 385.62/411.93 | 4.61/5.59 |
+| GLM NVFP4 | 8K C1 | 91.82/91.93 | 546.71/538.74 | 10.56/10.36 |
+| GLM NVFP4 | 8K C4 | 91.85/91.23 | 1808.7/1946.78 | 12.31/12.15 |
+| GLM NVFP4 | Decode C1 | 93.51/94.22 | 222.34/198.2 | 2.71/4.39 |
+| GLM NVFP4 | Decode C2 | 93.41/94.22 | 253.84/222.4 | 3.01/4.78 |
+| GLM NVFP4 | Decode C4 | 92.17/93.55 | 372.88/307.15 | 3.53/5.56 |
+| DeepSeek EXL3 | 8K C1 | 92.94/92.95 | 478.27/477.22 | 11.44/11.61 |
+| DeepSeek EXL3 | 8K C4 | 96.44/96.05 | 881.42/977.39 | 12.08/12.0 |
+| DeepSeek EXL3 | Decode C1 | 86.03/86.36 | 304.72/297.6 | 5.45/7.43 |
+| DeepSeek EXL3 | Decode C2 | 88.8/89.53 | 298.54/279.11 | 5.91/7.1 |
+| DeepSeek EXL3 | Decode C4 | 88.47/89.18 | 361.62/339.33 | 7.05/7.5 |
+| DeepSeek DSpark | Decode C1 | 84.35/84.47 | 362.98/360.1 | 17.63/7.52 |
+
+### DeepSeek EXL3
+
+Both ranks reported 40 maximum primitive fallbacks in both passes,
+down from 120. Each rank launched the 20-column `HcPostNormRowsKernel`
+600 times in C1 prefill and 4,851 times in C1 decode, up from seven
+and zero. Each thread used 64 registers and zero local bytes.
+The first C1 chunk pause measured 15.79/15.64 ms, the longest
+27.51/27.80 ms versus 597 ms on rank 0 in 7E. The seven transitions
+totaled 121/121 ms at C1 and 223/296 ms at C4, down from 1,346/1,343
+and 850/916 ms. These are traced gaps. Clean C4 prefill still fell
+to 837.26 tok/s while traced reached 1,323.31.
+
+### GLM NVFP4 and EXL3
+
+At both prefill widths on each rank, 328 of 656 NVFP4 grouped pipe
+launches now use BF16 input and output with epilogue 2 (`GroupedGlu`).
+The other 328 use BF16 input and F32 output with plain epilogue 0.
+In 7E all 656 used plain F32. On rank 0 at C1, separate
+`swiglu_clamp_kernel<float>` launches fell from 740 to 412.
+This matches the stacked gate/up path with per-expert scales. Kernel
+names identify the epilogue and types, but do not expose scale values.
+
+Both ranks selected `llmp.decode.grouped_glu.nvfp4.scale_atoms` in
+the separate `--debug-plans` run. The first 1,024-row plan on each
+rank lost exactly three missing `bf16_product_input_and_result` entries
+relative to 7E, the dense N-shards at components 6, 12 and 18 anchored
+at `fused.prepared_fp4_product`. Both passes reported 76 remaining
+missing qualifications per rank, down from 79.
+
+Clean GLM EXL3 C4 decode reached 83.82 tok/s with four full replies.
+DFlash2 measured 1.69×/1.29×/1.13× plain at C1/C2/C4. The traced C4
+rate of 121.81 tok/s exceeded clean's 94.34. These single observations
+do not establish a stable crossover. The 7E chunk markers totaled
+163/155 ms at C1 and 628/715 ms at C4 for GLM EXL3 in 7G, versus
+211/201 and 857/957 ms for NVFP4.
+
+### DSpark and DeepSeek variability
+
+DSpark reached 54.71 clean and 54.77 traced tok/s. Maximum gaps were
+25.03/16.36 ms. Both runs accepted 104 of 117 drafted tokens, as did
+7E traced. Rank 0 spent 353 ms in RDMA `Process` kernels versus 109 ms
+in 7E traced. That includes waiting and cannot isolate a network cause.
+
+A separate repeat of both DeepSeek arms (`dsrepeatlogs/`) reached
+72.81 clean and 60.30 traced tok/s for DSpark, with maximum traced
+gaps of 27.36/15.83 ms. Plain 8K C1/C4 reached 1,213.20/1,320.11 clean
+and 1,212.08/1,324.18 traced. Plain C1/C2/C4 decode measured
+29.88/49.82/79.49 clean and 28.94/45.80/74.02 traced.
+The repeat reproduced 70+ tok/s only in clean DSpark. M4 stays open.
+These runs lack independent quality measurements and interleaved ABBA
+evidence for D-142.

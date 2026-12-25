@@ -71,6 +71,18 @@ pauses grew, NVFP4 still reported 79 missing product qualifications,
 and DFlash2 needs repeat measurements. M4 remains in progress without
 D-142 qualification.
 
+[Wave 7G](experiments/m4-wave7-roofline.md#wave-7g-verification)
+verified the 7F changes on both ranks. DeepSeek C1 prefill ran 600
+HC post-norm kernels and C1 decode ran 4,851. The first chunk pause
+fell below 16 ms and maximum primitive fallbacks returned to 40.
+NVFP4 ran 328 grouped BF16 SwiGLU kernels per prefill width per rank,
+with 76 missing qualifications remaining. Clean GLM EXL3 and NVFP4
+8K C1/C4 reached 1,770/1,949 and 1,228/1,475 tok/s. DFlash2 decode
+reached 57.00/65.66/94.34 at C1/C2/C4. Clean DeepSeek C4 prefill
+varied from 837 to 1,320 and DSpark C1 from 54.71 to 72.81 tok/s.
+The [four-wave comparison](experiments/m4-wave7-roofline.md#throughput)
+is diagnostic. M4 remains open without independent D-142 qualification.
+
 **Owner note.** The Local Inference Lab checkpoint at `dec48abd` carries
 `LicenseRef-LIL-1.0`. Before publishing covered pages or distributing
 copies, follow the [recorded attribution and authorization conditions](licensing.md).
