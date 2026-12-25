@@ -776,7 +776,9 @@ using KeyScopeResolver = std::function<std::optional<AuthScope>(std::string_view
 
 // The server's limits, each from [client] (config/node_config.h): every
 // default permissive (D-102). An absent optional limit does not apply.
+class SileroVad;
 struct ServerOptions {
+  std::string vad_model;                     // Optional pinned Silero v5.1.2 ONNX path.
   std::vector<config::ClientEndpoint> bind;  // resolved (binding.h)
   HostGuard hosts;                           // the listening ports are added by Listen
   // A request's head or body with no byte arriving for this long: a 408.
@@ -1142,7 +1144,11 @@ class Server {
   void OnEvent(Connection& c, std::uint32_t events);
   void OnReadable(Connection& c);
   void CloseSocket(Connection& c, unsigned code = 1001, std::string_view echo = {});
-  void RealtimeInput(Connection& c, std::string_view input);
+  void RealtimeInput(Connection& c, std::string_view input, bool automatic = false,
+                     bool replay = false);
+  void ProcessVad(Connection& c);
+  std::deque<std::uint64_t> vad_ready_;
+  void DrainVad(Connection& c);
   void ServeRealtime(Pending& pending, Stream& stream);
   void SocketInput(Connection& c, std::string_view input);
   void CancelChannel(Connection& c);
@@ -1299,6 +1305,7 @@ class Server {
 
   Backend& backend_;
   ServerOptions options_;
+  std::shared_ptr<const SileroVad> vad_;
   // Hang recovery's ladder: options_.ladder, or the server's own.
   std::unique_ptr<HangLadder> own_ladder_;
   HangLadder* ladder_ = nullptr;

@@ -8,6 +8,7 @@
 
 #include <array>
 #include <charconv>
+#include <deque>
 #include <format>
 #include <utility>
 
@@ -19,6 +20,7 @@
 #include "runtime/api_responses.h"
 #include "runtime/api_server.h"
 #include "runtime/api_wire.h"
+#include "runtime/silero_vad.h"
 #include "runtime/stream_encoder.h"
 namespace llmp::runtime::api {
 namespace server_detail {
@@ -522,6 +524,7 @@ inline std::optional<Route> ClassifyPostRoute(std::string_view path) {
 // ---------------------------------------------------------------- Channel
 
 struct RealtimeSettings {
+  std::optional<ServerVadSettings> vad;
   std::string modalities = R"(["text"])", instructions, voice, tools = "[]", choice = R"("auto")",
               temperature = "0.8", limit = R"("inf")";
   bool Audio() const { return modalities.contains("\"audio\""); }
@@ -536,6 +539,32 @@ struct RealtimeItem {
   MemoryCharge charge;
 };
 struct RealtimeSession {
+  struct Segment {
+    std::vector<std::uint8_t> pcm;
+    std::string id;
+    bool create = false;
+    MemoryCharge charge;
+  };
+  struct Input {
+    std::string event;
+    bool audio = false;
+    MemoryCharge charge;
+  };
+  std::deque<Input> backlog;
+  std::vector<std::uint8_t> incoming;
+  MemoryCharge incoming_charge;
+  std::size_t offset = 0;
+  bool scheduled = false, auto_create = false;
+  std::deque<Segment> segments;
+  SileroVad::State vad_state;
+  std::string speech_id;
+  std::uint64_t received = 0, silent_ms = 0;
+  std::size_t processed = 0;
+  void ResetVad() {
+    vad_state = {};
+    speech_id.clear();
+    silent_ms = processed = 0;
+  }
   std::vector<RealtimeItem> history;
   std::vector<std::string> deferred;
   MemoryCharge deferred_charge;
@@ -557,8 +586,8 @@ struct RealtimeTurn {
   std::optional<AudioTranscriptionRequest> transcription;
   MemoryCharge partial_charge, terminal_charge;
   std::string AudioDelta(std::span<const std::uint8_t> bytes) const;
-  std::string ErrorEvent(const Error& error) const;
-  std::string Failed(std::string_view id) const;
+  static std::string ErrorEvent(const Error& error);
+  static std::string Failed(std::string_view id);
 };
 // One request's response, shared by the I/O thread (which writes it to the
 // socket) and the driver (which produces it). The first fields are fixed
@@ -810,8 +839,8 @@ struct Server::Channel {
       return;
     }
     if (realtime) {
-      PutBody(realtime->ErrorEvent(error));
-      if (!realtime->transcription) PutBody(realtime->Failed(id));
+      PutBody(RealtimeTurn::ErrorEvent(error));
+      if (!realtime->transcription) PutBody(RealtimeTurn::Failed(id));
     } else if (!head_sent) {
       const std::string json =
           websocket

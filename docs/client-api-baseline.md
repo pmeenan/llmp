@@ -107,7 +107,7 @@ llmpalooza requirements informed by the linked protocol references.
 | `GET /llmp/v1/archive`, `GET /llmp/v1/archive/{repo...}` | Added in M3.11 Wave 5 (optional-auth): checkpoint archive discovery (returns `200 OK` with `"available":false` when unset or unmounted). |
 | `GET /v1/models`, `GET /v1/models/{id}` | List of configured, supported model IDs, including unloaded models, in the OpenAI shape by default and in the Anthropic list shape (from M3.5, with Messages, [plan](plan.md)) when the request carries `anthropic-version` or `x-api-key`. Claude Code's opt-in discovery sends `x-api-key` only when an API key or helper is configured and a bare bearer `Authorization` otherwise; both shapes carry `data[].id`, `display_name` and `description`, which is all Claude Code reads, so a missed discriminator cannot break discovery. Answered from the catalog with no I/O and no redirect, inside Claude Code's 3 s bound. Entries carry `display_name` and `description` naming the actual model behind an alias. Listing does not load weights or promise admission. Entries carry the D-046 OpenRouter metadata fields (`context_length`, `architecture`, `top_provider.max_completion_tokens`, `supported_parameters`, `default_parameters`, `per_request_limits`, `hugging_face_id`) plus M3.11 Wave 5 enrichments (`default`, `aliases`, `format`, `max_slots`, `capabilities` with `modalities`/`streaming`/`tools`/`reasoning`/`json_schema`/`vision`/`audio`/`fim`/`decision_layouts`/`endpoints`, `source_repo`, and `huggingface_url`) with values from the artifact, configured limits and the implemented profile only; pricing and uptime are omitted. Passing `"model": "default"` (or omitting `model`) on inference routes resolves to `client.default_model`, or falls back to the first compatible installed model, subject to the [retrieval and moderation rules](#retrieval-and-moderation-m41-b2). |
 | `POST /v1/chat/completions` | Text conversations, `file` parts with inline `file_data` or a local `file_id` in user messages: plain text (DocIn-1) or a PDF read page by page from its text layer (DocIn-2b; encrypted PDFs and image-only PDFs on a model without images refuse with `400`) and, for a model that takes images, each page also drawn as an image after its text (DocIn-2c), function tools and tool results (on M3's chat route from M3.5, [plan](plan.md); M5 re-verifies them in acceptance case 2), JSON responses and SSE streaming. Image, audio and video content parts arrive on M3's chat route in M3.5 (D-101) and carry over. |
-| `WS /v1/realtime?model=<chat-model>` | Stateful Realtime JSON events, manual turns, tool calls and optional composed audio. |
+| `WS /v1/realtime?model=<chat-model>` | Stateful Realtime JSON events, manual or server VAD turns, tool calls and optional composed audio. |
 | `POST /v1/responses` | Text input/history, instructions, function calls/results, JSON responses and SSE streaming; stateless full-history operation. `input_image` parts for models validated for images (D-101). |
 | `POST /v1/messages` | On the runtime from M3.5 with the Claude Code profile ([plan](plan.md)); M5 re-verifies it. Messages accepts text and system blocks, tools and results, JSON responses and SSE streaming. Plain-text `document` blocks use `text`, `base64` or `content` sources (DocIn-1). A `base64` PDF yields one framed document per page (DocIn-2b), including the page image for vision models (DocIn-2c). Local `file` sources accept a `file_id` for documents and images. Encrypted PDFs, image-only PDFs on models without vision and `url` sources return 400. Honor supported version semantics and handle the beta query independently of routing. `image` blocks for models validated for images (D-101). |
 | `POST /tokenize`, `POST /detokenize` | Inspect chat or literal prompts and decode token IDs using the selected model. |
@@ -282,7 +282,33 @@ and `response.output_audio_transcript.delta` / `.done`. Offering
 `conversation.item.created` and `response.content_part.added` / `.done`.
 The server sends `session.created`. Use `session.update` to select text
 or audio, instructions, voice, function tools and sampling settings.
-Only manual turns (`turn_detection: null`) and mono 24 kHz PCM16 are supported.
+Audio is mono 24 kHz PCM16. Manual turns (`turn_detection: null`) are the default.
+To enable automatic turns, set `LLMP_VAD_MODEL` before starting the server
+(or set `ServerOptions::vad_model` when embedding it) to the
+[pinned Silero ONNX file](licensing.md#silero-vad-v512). With no explicit
+path the server looks for `silero_vad.onnx` at the root of the installed
+model store. A transcription
+model is also required. Request detection in a session update, for example
+
+```json
+{"type":"session.update","session":{"turn_detection":{"type":"server_vad","threshold":0.5,"prefix_padding_ms":300,"silence_duration_ms":500,"create_response":true,"interrupt_response":true}}}
+```
+
+The example shows the defaults. Missing or invalid weights give
+`vad_model_unavailable`. Detection runs on 32 ms frames. The start time
+includes available pre-roll and the stop time includes trailing silence,
+both measured from the beginning of incoming audio. The two
+`input_audio_buffer.speech_started` and `input_audio_buffer.speech_stopped`
+events identify the same item as the automatic commit. Set
+`interrupt_response` to false to let an active response finish, or
+`create_response` to false for transcription without automatic generation.
+A partial turn detection update preserves omitted settings. Pre-roll must
+leave room for a 32 ms frame. Continuous speech commits before the next
+frame would exceed the buffer limit. New speech also supersedes pending
+automatic replies when interruption is enabled. Clearing the buffer drops
+uncommitted segments and resets detection while preserving the audio clock.
+
+For manual turns, use the following sequence.
 Add text or function results with `conversation.item.create`. For speech,
 append base64 chunks with `input_audio_buffer.append` (at most 16 MiB
 decoded in total, also bounded by the body and request memory limits).
@@ -323,6 +349,24 @@ and later compute. Embeddings report total and paging time.
 (`size_vram`) from the catalog on demand. `size` is artifact weight bytes.
 The advisory `expires_at` is null without a current hint. Expiry and loss
 of residency clear it. See the D-045 advisory signals below.
+
+#### Realtime VAD numerical check (2026-12-25)
+
+The x86-64 CPU build compared every 16 kHz frame against the pinned
+v5.1.2 Python `OnnxWrapper` with ONNX Runtime 1.32.0 (CPU, one thread).
+[Silero's English recording](https://models.silero.ai/vad_models/en.wav)
+(SHA-256 `89f17d9c94c4b31eb320f424628bcbc920abaddbee6e2760fd868bfb1d9a2e47`)
+gave maximum absolute probability error 2.44379e-6 over 1,923 frames.
+The [lights fixture](experiments/m35-p4-audio/inputs/lights.wav)
+gave 5.66244e-7 over 167 frames. Both use signed PCM16 divided by 32768,
+16 leading silent frames, zero padding to a multiple of 512 samples,
+then 32 trailing silent frames. Reset state once per file. The gate is
+strictly below 1e-4. Run `silero_vad_test` with `LLMP_VAD_MODEL` set
+for the built-in lights comparison. To repeat the recording check, set
+`LLMP_VAD_REFERENCE` to a file containing consecutive little-endian float32
+records of 512 normalized samples followed by the wrapper's probability.
+This comparison isolates network inference. The WebSocket tests use
+24 kHz PCM16 through the streaming resampler.
 
 ### Messages
 

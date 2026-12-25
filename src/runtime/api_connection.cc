@@ -1789,8 +1789,10 @@ void Server::Flush(Connection& c) {
             auto& rt = *c.ws->realtime;
             for (auto& item : turn->history) rt.history.push_back(std::move(item));
             bool failed_asr = turn->transcription && turn->history.empty();
+            if (failed_asr) rt.auto_create = false;
             c.channel.reset();
-            if (!draining_ && !c.close_after && !rt.deferred.empty()) {
+            if (!draining_ && !c.close_after &&
+                (rt.auto_create || !rt.deferred.empty() || !rt.segments.empty())) {
               auto deferred = std::exchange(rt.deferred, {});
               auto charge = std::move(rt.deferred_charge);
               auto create = std::exchange(rt.pending_create, std::nullopt);
@@ -1799,9 +1801,11 @@ void Server::Flush(Connection& c) {
               for (std::size_t i = 0; i < deferred.size(); ++i) {
                 if (failed_asr && create == i) continue;
                 auto& input = deferred[i];
-                RealtimeInput(c, input);
+                RealtimeInput(c, input, false, true);
                 if (c.dead || c.ws->closing) return;
               }
+              DrainVad(c);
+              if (c.dead || c.ws->closing) return;
               continue;
             }
           } else
@@ -4922,7 +4926,25 @@ void Server::Loop() {
       }
     }
     if (!draining_) PumpBatch();
+    // One bounded VAD batch globally per poll, round-robin across sockets.
+    if (!draining_ && !vad_ready_.empty()) {
+      auto id = vad_ready_.front();
+      vad_ready_.pop_front();
+      if (auto it = connections_.find(id); it != connections_.end()) {
+        auto& c = *it->second;
+        if (!c.dead && c.ws && !c.ws->closing && c.ws->realtime) {
+          auto& rt = *c.ws->realtime;
+          ProcessVad(c);
+          if (!c.dead && !c.ws->closing) {
+            rt.scheduled = !rt.incoming.empty() || !rt.backlog.empty();
+            if (rt.scheduled) vad_ready_.push_back(id);
+            Flush(c);
+          }
+        }
+      }
+    }
     Clock::time_point next = Sweep(now);
+    if (!draining_ && !vad_ready_.empty()) next = now;
     if (!draining_ && !batch_pending_) next = std::min(next, batch_due_);
     if (accept_paused_until_ != Clock::time_point{}) {
       next = std::min(next, accept_paused_until_);

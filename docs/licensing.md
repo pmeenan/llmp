@@ -1729,3 +1729,17 @@ The installed `infiniband/verbs.h` offers the OpenIB.org BSD option,
 which we select. The library is dynamically linked and supplied by the
 host. Retain the upstream copyright, conditions and disclaimer with any
 redistribution of the header or binaries containing its implementation.
+
+## Silero VAD v5.1.2
+
+Optional runtime weights, permissive tier, MIT, copyright (c) 2020-present
+Silero Team. The [upstream license](https://github.com/snakers4/silero-vad/blob/6478567951ae5c9979ad7b234185b5515f4be7a1/LICENSE)
+must accompany copies of the [official ONNX file](https://github.com/snakers4/silero-vad/blob/6478567951ae5c9979ad7b234185b5515f4be7a1/src/silero_vad/data/silero_vad.onnx).
+Both are archived outside Git under
+`/mnt/llm/checkpoints/github/snakers4/silero-vad/6478567951ae5c9979ad7b234185b5515f4be7a1/`
+because the source is a GitHub release outside the Hugging Face catalog.
+Stage `LICENSE` alongside `silero_vad.onnx` (2,327,524 bytes, SHA-256
+`2623a2953f6ff3d2c1e61740c6cdb7168133479b267dfef114a4a3cc5bdd788f`).
+The independently implemented Apache-2.0 CPU evaluator reads only the fixed
+16 kHz tensor ranges after validating the entire file. No upstream code,
+weights or ONNX runtime are linked into the server.

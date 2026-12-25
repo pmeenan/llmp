@@ -3979,7 +3979,8 @@ class FakeBackend final : public api::Backend {
 
   std::expected<api::AudioTranscriptionResult, api::Error> TranscribeAudio(
       const api::AudioTranscriptionRequest& request, api::Exchange& exchange) override {
-    (void)exchange;
+    while (hold_transcribe.load() && !release_transcribe.load() && exchange.Continue())
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
     translated.store(request.translate);
     ++transcribe_audio_calls;
     last_transcription_duration = request.duration_seconds;
@@ -5195,6 +5196,213 @@ TEST_F(ServerTest, RealtimeToolResult) {
   EXPECT_THAT(ReadFrame(fd, 1), HasSubstr("invalid_call_id"));
   EXPECT_THAT(RealtimeResponse(fd), HasSubstr("response.done"));
   (void)::close(fd);
+}
+TEST_F(ServerTest, RealtimeVadRequiresModel) {
+  int fd = Connect(RealtimeHandshake());
+  RealtimeOpen(fd);
+  RealtimeSend(
+      fd,
+      R"({"type":"session.update","session":{"turn_detection":{"type":"server_vad","threshold":1.1}}})");
+  EXPECT_THAT(ReadFrame(fd, 1), HasSubstr("invalid_event"));
+  RealtimeSend(fd,
+               R"({"type":"session.update","session":{"turn_detection":{"type":"server_vad"}}})");
+  EXPECT_THAT(ReadFrame(fd, 1), HasSubstr("vad_model_unavailable"));
+  (void)::close(fd);
+}
+
+// Split across frame boundaries. Include 500 ms of leading silence
+// and 1.5 s of trailing silence around one second of speech.
+void SendVadSpeech(int fd) {
+  std::ifstream input(LLMP_VAD_CLIP, std::ios::binary);
+  input.seekg(44);
+  std::vector<std::uint8_t> pcm(48000 * 3);
+  ASSERT_TRUE(input.read(reinterpret_cast<char*>(pcm.data() + 24000), 48000));
+  auto append = [&](std::span<const std::uint8_t> bytes) {
+    RealtimeSend(fd, R"({"type":"input_audio_buffer.append","audio":")" +
+                         llmp::base::Base64Encode(bytes) + R"("})");
+  };
+  for (std::size_t pos = 0; pos < pcm.size(); pos += 6000)
+    append(std::span(pcm).subspan(pos, 6000));
+}
+
+void AppendVad(int fd, std::span<const std::uint8_t> pcm) {
+  RealtimeSend(fd, R"({"type":"input_audio_buffer.append","audio":")" +
+                       llmp::base::Base64Encode(pcm) + R"("})");
+}
+
+TEST_F(ServerTest, RealtimeVadYieldsAndClearCancelsLargeAppend) {
+  const auto* path = std::getenv("LLMP_VAD_MODEL");  // NOLINT(concurrency-mt-unsafe)
+  if (!path) GTEST_SKIP() << "Set LLMP_VAD_MODEL to Silero v5.1.2";
+  Stop();
+  api::ServerOptions options;
+  options.vad_model = path;
+  options.intake.max_body = 4 * 1024 * 1024;
+  Start(options);
+  int fd = Connect(RealtimeHandshake());
+  RealtimeOpen(fd);
+  RealtimeSend(
+      fd,
+      R"({"type":"session.update","session":{"turn_detection":{"type":"server_vad","threshold":0}}})");
+  ASSERT_THAT(ReadFrame(fd, 1), HasSubstr("session.updated"));
+  // The session update is a sentinel for reaching the end of the first append.
+  AppendVad(fd, std::vector<std::uint8_t>(2 * 1024 * 1024));
+  RealtimeSend(fd, R"({"type":"session.update","session":{"instructions":"sentinel"}})");
+  ASSERT_THAT(ReadFrame(fd, 1), HasSubstr("speech_started"));
+  EXPECT_THAT(Exchange("GET /v1/models HTTP/1.1\r\nHost: localhost\r\n\r\n"),
+              StartsWith("HTTP/1.1 200 "));
+  RealtimeSend(fd, R"({"type":"input_audio_buffer.clear"})");
+  EXPECT_THAT(ReadFrame(fd, 1), HasSubstr("input_audio_buffer.cleared"));
+  EXPECT_THAT(ReadFrame(fd, 1), HasSubstr("sentinel"));
+  (void)::close(fd);
+}
+
+TEST_F(ServerTest, RealtimeVadForceCommitAndPartialUpdate) {
+  const auto* path = std::getenv("LLMP_VAD_MODEL");  // NOLINT(concurrency-mt-unsafe)
+  if (!path) GTEST_SKIP() << "Set LLMP_VAD_MODEL to Silero v5.1.2";
+  Stop();
+  api::ServerOptions options;
+  options.vad_model = path;
+  options.intake.max_body = 6144;
+  Start(options);
+  int fd = Connect(RealtimeHandshake());
+  RealtimeOpen(fd);
+  RealtimeSend(
+      fd,
+      R"({"type":"session.update","session":{"turn_detection":{"type":"server_vad","prefix_padding_ms":128}}})");
+  EXPECT_THAT(ReadFrame(fd, 1), HasSubstr("invalid_prefix_padding"));
+  RealtimeSend(
+      fd,
+      R"({"type":"session.update","session":{"turn_detection":{"type":"server_vad","threshold":0,"prefix_padding_ms":0,"create_response":false}}})");
+  ASSERT_THAT(ReadFrame(fd, 1), HasSubstr("session.updated"));
+  RealtimeSend(
+      fd, R"({"type":"session.update","session":{"turn_detection":{"silence_duration_ms":64}}})");
+  ASSERT_THAT(ReadFrame(fd, 1),
+              AllOf(HasSubstr("session.updated"), HasSubstr(R"("create_response":false)")));
+  for (int i = 0; i < 2; ++i) {
+    AppendVad(fd, std::vector<std::uint8_t>(4000));
+    AppendVad(fd, std::vector<std::uint8_t>(2144));
+    EXPECT_THAT(ReadFrame(fd, 1), HasSubstr("speech_started"));
+    EXPECT_THAT(ReadFrame(fd, 1), HasSubstr("speech_stopped"));
+    EXPECT_THAT(ReadFrame(fd, 1), HasSubstr("input_audio_buffer.committed"));
+    EXPECT_THAT(ReadFrame(fd, 1), HasSubstr("conversation.item.created"));
+    EXPECT_THAT(ReadFrame(fd, 1), HasSubstr("input_audio_transcription.completed"));
+  }
+  RealtimeSend(fd, R"({"type":"response.create","response":{"turn_detection":null}})");
+  EXPECT_THAT(RealtimeRead(fd), HasSubstr("response.created"));
+  (void)::close(fd);
+}
+
+TEST_F(ServerTest, RealtimeVadSupersedesAutomaticResponse) {
+  const auto* path = std::getenv("LLMP_VAD_MODEL");  // NOLINT(concurrency-mt-unsafe)
+  if (!path) GTEST_SKIP() << "Set LLMP_VAD_MODEL to Silero v5.1.2";
+  Stop();
+  api::ServerOptions options;
+  options.vad_model = path;
+  Start(options);
+  std::vector<std::uint8_t> pcm(144000);
+  std::ifstream input(LLMP_VAD_CLIP, std::ios::binary);
+  input.seekg(44);
+  ASSERT_TRUE(input.read(reinterpret_cast<char*>(pcm.data() + 24000), 48000));
+  auto both = pcm;
+  both.insert(both.end(), pcm.begin(), pcm.end());
+  for (bool during_asr : {false, true}) {
+    int fd = Connect(RealtimeHandshake());
+    RealtimeOpen(fd);
+    RealtimeSend(fd,
+                 R"({"type":"session.update","session":{"turn_detection":{"type":"server_vad"}}})");
+    ASSERT_THAT(ReadFrame(fd, 1), HasSubstr("session.updated"));
+    backend_.hold_transcribe = during_asr;
+    backend_.release_transcribe = false;
+    AppendVad(fd, during_asr ? pcm : both);
+    std::string events;
+    for (int i = 0; i < 8; ++i) {
+      auto event = ReadFrame(fd, 1);
+      events += event;
+      if (during_asr && event.contains("input_audio_buffer.committed")) AppendVad(fd, pcm);
+      if (during_asr && event.contains("speech_started") && events.contains("committed")) {
+        backend_.release_transcribe = true;
+        break;
+      }
+      if (!during_asr && event.contains("input_audio_buffer.committed")) break;
+    }
+    backend_.release_transcribe = true;
+    events += RealtimeRead(fd);
+    EXPECT_NE(events.find("input_audio_transcription.completed"),
+              events.rfind("input_audio_transcription.completed"));
+    EXPECT_LT(events.rfind("input_audio_transcription.completed"), events.find("response.created"));
+    EXPECT_THAT(events, HasSubstr("response.done"));
+    (void)::close(fd);
+  }
+}
+
+TEST_F(ServerTest, RealtimeVadTranscriptionOnly) {
+  auto* path = std::getenv("LLMP_VAD_MODEL");  // NOLINT(concurrency-mt-unsafe)
+  if (!path) GTEST_SKIP() << "Set LLMP_VAD_MODEL to Silero v5.1.2";
+  Stop();
+  api::ServerOptions options;
+  options.vad_model = path;
+  Start(options);
+  int fd = Connect(RealtimeHandshake());
+  RealtimeOpen(fd);
+  RealtimeSend(
+      fd,
+      R"({"type":"session.update","session":{"turn_detection":{"type":"server_vad","create_response":false,"interrupt_response":false}}})");
+  ASSERT_THAT(ReadFrame(fd, 1), HasSubstr("session.updated"));
+  SendVadSpeech(fd);
+  EXPECT_THAT(ReadFrame(fd, 1), HasSubstr("speech_started"));
+  EXPECT_THAT(ReadFrame(fd, 1), HasSubstr("speech_stopped"));
+  EXPECT_THAT(ReadFrame(fd, 1), HasSubstr("input_audio_buffer.committed"));
+  EXPECT_THAT(ReadFrame(fd, 1), HasSubstr("conversation.item.created"));
+  EXPECT_THAT(ReadFrame(fd, 1), HasSubstr("input_audio_transcription.completed"));
+  RealtimeSend(fd, R"({"type":"input_audio_buffer.clear"})");
+  EXPECT_THAT(ReadFrame(fd, 1), HasSubstr("input_audio_buffer.cleared"));
+  (void)::close(fd);
+}
+
+TEST_F(ServerTest, RealtimeVadBargeInAndAutomaticTurn) {
+  auto* path = std::getenv("LLMP_VAD_MODEL");  // NOLINT(concurrency-mt-unsafe)
+  if (!path) GTEST_SKIP() << "Set LLMP_VAD_MODEL to Silero v5.1.2";
+  Stop();
+  backend_.release = false;
+  api::ServerOptions options;
+  options.vad_model = path;
+  Start(options);
+  int fd = Connect(RealtimeHandshake());
+  RealtimeOpen(fd);
+  RealtimeSend(
+      fd,
+      R"({"type":"session.update","session":{"turn_detection":{"type":"server_vad","prefix_padding_ms":64,"threshold":0.5,"silence_duration_ms":320,"interrupt_response":true,"create_response":true}}})");
+  ASSERT_THAT(ReadFrame(fd, 1), HasSubstr("session.updated"));
+  RealtimeUser(fd, "realtime-block");
+  RealtimeSend(fd, R"({"type":"response.create"})");
+  for (int i = 0; i < 5; ++i) ASSERT_FALSE(ReadFrame(fd, 1).empty());
+  WaitStarted();
+  SendVadSpeech(fd);
+  auto first = ReadFrame(fd, 1);
+  auto second = ReadFrame(fd, 1);
+  EXPECT_THAT(first + second, AllOf(HasSubstr("speech_started"), HasSubstr("cancelled")));
+  EXPECT_TRUE(WaitFor([&] { return backend_.cancelled.load(); }));
+  auto started = llmp::base::json::Parse(first.contains("speech_started") ? first : second);
+  ASSERT_TRUE(started);
+  auto id = std::string(In(started->root(), {"item_id"}).string());
+  ASSERT_FALSE(id.empty());
+  auto begin = In(started->root(), {"audio_start_ms"}).uint64();
+  ASSERT_TRUE(begin);
+  EXPECT_GE(*begin, 400U);
+
+  auto stop = ReadFrame(fd, 1);
+  EXPECT_THAT(stop, AllOf(HasSubstr("speech_stopped"), HasSubstr(id)));
+  auto stopped = llmp::base::json::Parse(stop);
+  ASSERT_TRUE(stopped);
+  auto end = In(stopped->root(), {"audio_end_ms"}).uint64();
+  ASSERT_TRUE(end);
+  EXPECT_THAT(ReadFrame(fd, 1), AllOf(HasSubstr("input_audio_buffer.committed"), HasSubstr(id)));
+  EXPECT_THAT(RealtimeRead(fd), AllOf(HasSubstr("input_audio_transcription.completed"),
+                                      HasSubstr("response.created"), HasSubstr("response.done")));
+  (void)::close(fd);
+  Stop();
+  EXPECT_EQ(backend_.transcribe_audio_calls.load(), 1);
+  EXPECT_DOUBLE_EQ(backend_.last_transcription_duration, static_cast<double>(*end - *begin) / 1000);
 }
 TEST_F(ServerTest, RealtimeComposedAudio) {
   int fd = Connect(RealtimeHandshake());

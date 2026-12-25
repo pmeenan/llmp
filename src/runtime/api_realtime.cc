@@ -46,7 +46,36 @@ std::string Done(std::string_view id, std::string_view status, std::uint32_t inp
 std::string ChatMessageJson(std::string_view role, std::string_view text) {
   return R"({"role":)" + Quoted(role) + R"(,"content":)" + Quoted(text) + "}";
 }
-bool Update(RealtimeSettings& s, Value fields) {
+bool UpdateVad(RealtimeSettings& settings, Value fields) {
+  if (fields.is_null()) {
+    settings.vad.reset();
+    return true;
+  }
+  if (!fields.is_object() ||
+      ((!settings.vad || fields.find("type")) && Field(fields, "type") != "server_vad"))
+    return false;
+  if (!settings.vad) settings.vad.emplace();
+  auto& v = *settings.vad;
+  for (std::size_t i = 0; i < fields.size(); ++i) {
+    auto key = fields.key(i);
+    auto x = fields.member(i);
+    if (key == "type") continue;
+    if (key == "threshold" && x.float64().value_or(-1) >= 0 && *x.float64() <= 1)
+      v.threshold = *x.float64();
+    else if (key == "prefix_padding_ms" && x.uint64() && *x.uint64() <= UINT32_MAX)
+      v.prefix_padding_ms = static_cast<std::uint32_t>(*x.uint64());
+    else if (key == "silence_duration_ms" && x.uint64() && *x.uint64() <= UINT32_MAX)
+      v.silence_duration_ms = static_cast<std::uint32_t>(*x.uint64());
+    else if (key == "create_response" && x.is_bool())
+      v.create_response = x.boolean();
+    else if (key == "interrupt_response" && x.is_bool())
+      v.interrupt_response = x.boolean();
+    else
+      return false;
+  }
+  return true;
+}
+bool Update(RealtimeSettings& s, Value fields, bool session = false) {
   if (!fields.is_object()) return false;
   for (std::size_t i = 0; i < fields.size(); ++i) {
     auto key = fields.key(i);
@@ -58,43 +87,48 @@ bool Update(RealtimeSettings& s, Value fields) {
             (j && v.at(j).string() == v.at(0).string()))
           return false;
       s.modalities = JsonValue(v);
-    } else if (key == "instructions" && v.is_string())
+    } else if (key == "instructions" && v.is_string()) {
       s.instructions = v.string();
-    else if (key == "voice" && !v.string().empty())
+    } else if (key == "voice" && !v.string().empty()) {
       s.voice = v.string();
-    else if (key == "tools" && v.is_array()) {
+    } else if (key == "tools" && v.is_array()) {
       for (std::size_t j = 0; j < v.size(); ++j) {
         auto tool = v.at(j);
+        auto description = tool.find("description");
+        auto parameters = tool.find("parameters");
         if (Field(tool, "type") != "function" || Field(tool, "name").empty() ||
-            (tool.find("description") && !tool.find("description")->is_string()) ||
-            !tool.find("parameters") || !tool.find("parameters")->is_object())
+            (description && !description->is_string()) || !parameters || !parameters->is_object())
           return false;
       }
       s.tools = JsonValue(v);
     } else if (key == "tool_choice" &&
                (v.string() == "auto" || v.string() == "none" || v.string() == "required" ||
-                (Field(v, "type") == "function" && !Field(v, "name").empty())))
+                (Field(v, "type") == "function" && !Field(v, "name").empty()))) {
       s.choice = JsonValue(v);
-    else if (key == "temperature" && v.float64().value_or(-1) >= 0.6 && *v.float64() <= 1.2)
+    } else if (key == "temperature" && v.float64().value_or(-1) >= 0.6 &&
+               v.float64().value_or(-1) <= 1.2) {
       s.temperature = v.number();
-    else if ((key == "max_response_output_tokens" || key == "max_output_tokens") &&
-             (v.string() == "inf" || (v.uint64().value_or(0) > 0 && *v.uint64() <= 4096)))
+    } else if ((key == "max_response_output_tokens" || key == "max_output_tokens") &&
+               (v.string() == "inf" ||
+                (v.uint64().value_or(0) > 0 && v.uint64().value_or(0) <= 4096))) {
       s.limit = JsonValue(v);
-    else if ((key == "input_audio_format" || key == "output_audio_format") && v.string() == "pcm16")
+    } else if (((key == "input_audio_format" || key == "output_audio_format") &&
+                v.string() == "pcm16") ||
+               (key == "turn_detection" && (session ? UpdateVad(s, v) : v.is_null())) ||
+               (key == "input_audio_transcription" && v.is_null())) {
       continue;
-    else if ((key == "turn_detection" || key == "input_audio_transcription") && v.is_null())
-      continue;
-    else
+    } else {
       return false;
+    }
   }
   return true;
 }
 }  // namespace
 
-std::string RealtimeTurn::ErrorEvent(const Error& error) const {
+std::string RealtimeTurn::ErrorEvent(const Error& error) {
   return Failure(error.code.empty() ? error.type : error.code, error.message);
 }
-std::string RealtimeTurn::Failed(std::string_view id) const { return Done(id, "failed"); }
+std::string RealtimeTurn::Failed(std::string_view id) { return Done(id, "failed"); }
 std::string RealtimeTurn::AudioDelta(std::span<const std::uint8_t> bytes) const {
   return Event(beta ? "response.audio.delta" : "response.output_audio.delta",
                audio_part + R"(,"delta":)" + Quoted(base::Base64Encode(bytes)));
@@ -112,9 +146,9 @@ std::string RealtimeSession::History() const {
     std::string calls;
     do {
       const auto& item = history[i++];
-      if (item.call.empty())
+      if (item.call.empty()) {
         content = item.message;
-      else {
+      } else {
         if (!calls.empty()) calls += ",";
         calls += item.message;
       }
@@ -135,10 +169,17 @@ std::string RealtimeSession::SessionEvent(std::string_view type) const {
 }
 
 std::string RealtimeSettings::Json() const {
+  std::string detection = "null";
+  if (vad)
+    detection = std::format(
+        R"({{"type":"server_vad","threshold":{},"prefix_padding_ms":{},"silence_duration_ms":{},"create_response":{},"interrupt_response":{}}})",
+        vad->threshold, vad->prefix_padding_ms, vad->silence_duration_ms, vad->create_response,
+        vad->interrupt_response);
   return R"({"modalities":)" + modalities + R"(,"instructions":)" + Quoted(instructions) +
          R"(,"voice":)" + Quoted(voice) + R"(,"tools":)" + tools + R"(,"tool_choice":)" + choice +
          R"(,"temperature":)" + temperature + R"(,"max_response_output_tokens":)" + limit +
-         R"(,"input_audio_format":"pcm16","output_audio_format":"pcm16","turn_detection":null})";
+         R"(,"input_audio_format":"pcm16","output_audio_format":"pcm16","turn_detection":)" +
+         detection + "}";
 }
 std::string RealtimeSettings::Chat(std::string_view model, std::string_view history) const {
   std::string body = R"({"model":)" + Quoted(model) + R"(,"messages":[)";
@@ -152,10 +193,12 @@ std::string RealtimeSettings::Chat(std::string_view model, std::string_view hist
     auto doc = base::json::Parse(tools);
     for (std::size_t i = 0; i < doc->root().size(); ++i) {
       auto tool = doc->root().at(i);
+      auto parameters = tool.find("parameters");
+      if (!parameters) return {};
       if (i) body += ",";
       body += R"({"type":"function","function":{"name":)" + Quoted(Field(tool, "name")) +
               R"(,"description":)" + Quoted(Field(tool, "description")) + R"(,"parameters":)" +
-              JsonValue(*tool.find("parameters")) + "}}";
+              JsonValue(*parameters) + "}}";
     }
     body += "]";
   }
@@ -169,12 +212,138 @@ std::string RealtimeSettings::Chat(std::string_view model, std::string_view hist
 
 // Only the socket thread mutates session state. The driver owns a snapshot
 // and hands back the completed turn with the channel's final frame.
-void Server::RealtimeInput(Connection& c, std::string_view input) {
+void Server::DrainVad(Connection& c) {
+  auto& rt = *c.ws->realtime;
+  if (c.channel || !rt.incoming.empty()) return;
+  const bool superseded = rt.settings.vad && rt.settings.vad->interrupt_response &&
+                          (!rt.speech_id.empty() || !rt.segments.empty());
+  if (std::exchange(rt.auto_create, false) && !superseded) {
+    RealtimeInput(c, R"({"type":"response.create"})", true);
+    if (c.dead || c.ws->closing || c.channel) return;
+  }
+  if (rt.segments.empty()) return;
+  RealtimeInput(c, R"({"type":"input_audio_buffer.commit"})", true);
+  if (c.dead || c.ws->closing || !c.channel) return;
+  const bool newer_speech = rt.settings.vad && rt.settings.vad->interrupt_response &&
+                            (!rt.speech_id.empty() || rt.segments.size() > 1);
+  rt.auto_create = rt.segments.front().create && !newer_speech;
+  rt.segments.pop_front();
+}
+
+void Server::ProcessVad(Connection& c) {
+  auto& rt = *c.ws->realtime;
+  if (rt.incoming.empty()) {
+    if (rt.backlog.empty()) return;
+    auto next = std::move(rt.backlog.front());
+    rt.backlog.pop_front();
+    RealtimeInput(c, next.event, false, true);
+    return;
+  }
+  auto emit = [&](const std::string& event) {
+    if (rt.events.size() > options_.intake.stream_buffer ||
+        !rt.events_charge.Add(*memory_, 2 * (event.size() + 10), true)) {
+      CloseSocket(c, 1013);
+      return;
+    }
+    rt.events += WebSocketFrame(1, event);
+  };
+
+  const auto cap = std::min<std::uint64_t>(options_.intake.max_body, std::uint64_t{16} << 20);
+  constexpr std::size_t frame = 1536;
+  constexpr std::size_t frames_per_tick = 16;
+  constexpr std::size_t batch = frames_per_tick * frame;
+  const auto count = std::min({rt.incoming.size() - rt.offset, cap - rt.pcm.size(), batch});
+  auto need = rt.pcm.size() + count;
+  if (need > rt.pcm.capacity()) {
+    auto capacity = std::min<std::size_t>(cap, std::max(need, rt.pcm.capacity() * 2));
+    MemoryCharge replacement;
+    if (!replacement.Add(*memory_, capacity, true)) {
+      CloseSocket(c, 1013);
+      return;
+    }
+    rt.pcm.reserve(capacity);
+    rt.audio_charge = std::move(replacement);
+  }
+  auto bytes = std::span(rt.incoming).subspan(rt.offset, count);
+  rt.pcm.insert(rt.pcm.end(), bytes.begin(), bytes.end());
+  rt.offset += count;
+  rt.received += count;
+
+  if (!rt.settings.vad) {
+    CloseSocket(c, 1011);
+    return;
+  }
+  const auto& vad = *rt.settings.vad;
+  // Byte positions in the original PCM stream. Keep incomplete frames and
+  // pre-roll across arbitrary WebSocket packet boundaries.
+  constexpr std::size_t per_ms = 48;
+  const auto prefix = std::size_t{vad.prefix_padding_ms} * per_ms;
+  std::size_t discard = 0;
+  for (unsigned n = 0; n < frames_per_tick && rt.pcm.size() - rt.processed >= frame; ++n) {
+    auto start = rt.processed;
+    float probability =
+        vad_->PredictPcm24(rt.vad_state, std::span(rt.pcm).subspan(start).first<frame>());
+    rt.processed += frame;
+    auto origin = rt.received - rt.pcm.size();
+    if (probability >= vad.threshold) {
+      rt.silent_ms = 0;
+      if (rt.speech_id.empty()) {
+        rt.speech_id = "item_" + RequestId().substr(9);
+        emit(Event("input_audio_buffer.speech_started",
+                   R"(,"item_id":)" + Quoted(rt.speech_id) + R"(,"audio_start_ms":)" +
+                       std::to_string((origin + discard) / per_ms)));
+        if (c.dead || c.ws->closing) return;
+        if (vad.interrupt_response) {
+          rt.auto_create = false;
+          if (!rt.segments.empty()) rt.segments.back().create = false;
+        }
+        if (vad.interrupt_response && c.channel && !c.channel->realtime->transcription) {
+          RealtimeInput(c, R"({"type":"response.cancel"})", true);
+          if (c.dead || c.ws->closing) return;
+        }
+      }
+    } else if (!rt.speech_id.empty()) {
+      rt.silent_ms += 32;
+    } else if (rt.processed > prefix) {
+      discard = std::max(discard, rt.processed - prefix);
+    }
+    if (!rt.speech_id.empty() && ((rt.silent_ms && rt.silent_ms >= vad.silence_duration_ms) ||
+                                  rt.processed - discard > cap - frame)) {
+      emit(Event("input_audio_buffer.speech_stopped",
+                 R"(,"item_id":)" + Quoted(rt.speech_id) + R"(,"audio_end_ms":)" +
+                     std::to_string((origin + rt.processed) / per_ms)));
+      if (c.dead || c.ws->closing) return;
+      auto& segment = rt.segments.emplace_back();
+      if (!segment.charge.Add(
+              *memory_, rt.processed - discard + sizeof(segment) + rt.speech_id.size(), true)) {
+        CloseSocket(c, 1013);
+        return;
+      }
+      segment.id = std::exchange(rt.speech_id, {});
+      segment.create = vad.create_response;
+      segment.pcm.assign(rt.pcm.data() + discard, rt.pcm.data() + rt.processed);
+      discard = rt.processed;
+    }
+  }
+  rt.pcm.erase(rt.pcm.begin(), rt.pcm.begin() + static_cast<std::ptrdiff_t>(discard));
+  rt.processed -= discard;
+
+  if (rt.offset == rt.incoming.size() && rt.pcm.size() - rt.processed < frame) {
+    std::vector<std::uint8_t>().swap(rt.incoming);
+    rt.incoming_charge.Reset();
+    rt.offset = 0;
+    DrainVad(c);
+  }
+}
+
+void Server::RealtimeInput(Connection& c, std::string_view input, bool automatic, bool replay) {
   auto& rt = *c.ws->realtime;
   auto emit = [&](const std::string& event) {
     if (rt.events.size() > options_.intake.stream_buffer ||
-        !rt.events_charge.Add(*memory_, 2 * (event.size() + 10), true))
-      return CloseSocket(c, 1013);
+        !rt.events_charge.Add(*memory_, 2 * (event.size() + 10), true)) {
+      CloseSocket(c, 1013);
+      return;
+    }
     rt.events += WebSocketFrame(1, event);
   };
   std::string_view event_id;
@@ -183,17 +352,25 @@ void Server::RealtimeInput(Connection& c, std::string_view input) {
     emit(Failure(code, message, event_id));
   };
   MemoryCharge scratch;
-  if (!scratch.Add(*memory_, base::json::ParseWorkingBytes(input) + input.size() * 3, true))
-    return CloseSocket(c, 1013);
+  if (!scratch.Add(*memory_, base::json::ParseWorkingBytes(input) + (input.size() * 3), true)) {
+    CloseSocket(c, 1013);
+    return;
+  }
   auto doc = base::json::Parse(input);
-  if (!doc || !doc->root().is_object()) return error();
+  if (!doc || !doc->root().is_object()) {
+    error();
+    return;
+  }
   auto root = doc->root();
   event_id = Field(root, "event_id");
   auto type = Field(root, "type");
+  if (!automatic && type == "response.create" && !c.channel) rt.auto_create = false;
   if (type == "response.cancel") {
     if (!c.channel || c.channel->realtime->transcription ||
-        (root.find("response_id") && Field(root, "response_id") != c.channel->id))
-      return error("response_cancel_not_active");
+        (root.find("response_id") && Field(root, "response_id") != c.channel->id)) {
+      error("response_cancel_not_active");
+      return;
+    }
     {
       const std::scoped_lock lock(mutex_);
       auto& ch = *c.channel;
@@ -211,13 +388,35 @@ void Server::RealtimeInput(Connection& c, std::string_view input) {
           turn.history.clear();
           turn.history.push_back(std::move(item));
         }
+        if (automatic) {
+          ch.out.Append(rt.events);
+          std::string().swap(rt.events);
+          rt.events_charge.Reset();
+          ch.unread.Force(*memory_, ch.out.capacity());
+        }
         ch.PutBody(Done(ch.id, "cancelled"));
         ch.PutEnd();
         drained_.notify_all();
         return;
       }
     }
-    return error("response_cancel_not_active");
+    if (!automatic) {
+      error("response_cancel_not_active");
+      return;
+    }
+    return;
+  }
+  const auto cap = std::min<std::uint64_t>(options_.intake.max_body, std::uint64_t{16} << 20);
+  if (!automatic && !replay && type != "input_audio_buffer.clear" &&
+      (!rt.incoming.empty() || !rt.backlog.empty())) {
+    auto& pending = rt.backlog.emplace_back();
+    if (!pending.charge.Add(*memory_, sizeof(pending) + input.size(), true)) {
+      CloseSocket(c, 1013);
+      return;
+    }
+    pending.event = input;
+    pending.audio = type == "input_audio_buffer.append";
+    return;
   }
   auto valid_voice = [&](const RealtimeSettings& settings) {
     if (settings.voice.empty()) return rt.tts.empty();
@@ -228,128 +427,222 @@ void Server::RealtimeInput(Connection& c, std::string_view input) {
   if (type == "input_audio_buffer.clear") {
     std::vector<std::uint8_t>().swap(rt.pcm);
     rt.audio_charge.Reset();
-    return emit(Event("input_audio_buffer.cleared"));
+    rt.segments.clear();
+    std::erase_if(rt.backlog, [](const auto& entry) { return entry.audio; });
+    rt.received += rt.incoming.size() - rt.offset;
+    std::vector<std::uint8_t>().swap(rt.incoming);
+    rt.incoming_charge.Reset();
+    rt.offset = 0;
+    rt.ResetVad();
+    emit(Event("input_audio_buffer.cleared"));
+    return;
   }
   if (type == "input_audio_buffer.append") {
     const auto data = Field(root, "audio");
-    const auto cap = std::min<std::uint64_t>(options_.intake.max_body, std::uint64_t{16} << 20);
-    if (data.empty() || rt.pcm.size() >= cap) return error("invalid_audio_buffer");
-    auto decoded = base::Base64Decode(data, cap - rt.pcm.size());
-    if (!decoded || decoded->empty() || decoded->size() % 2) return error("invalid_audio_buffer");
+
+    if (data.empty() || (!rt.settings.vad && rt.pcm.size() >= cap)) {
+      error("invalid_audio_buffer");
+      return;
+    }
+    auto decoded = base::Base64Decode(data, rt.settings.vad ? cap : cap - rt.pcm.size());
+    if (!decoded || decoded->empty() || decoded->size() % 2) {
+      error("invalid_audio_buffer");
+      return;
+    }
+    if (rt.settings.vad) {
+      if (!rt.incoming_charge.Add(*memory_, decoded->capacity(), true)) {
+        CloseSocket(c, 1013);
+        return;
+      }
+      rt.incoming = std::move(*decoded);
+      if (!std::exchange(rt.scheduled, true)) vad_ready_.push_back(c.id);
+      return;
+    }
     auto need = rt.pcm.size() + decoded->size();
     if (need > rt.pcm.capacity()) {
       auto capacity = std::min<std::size_t>(cap, std::max(need, rt.pcm.capacity() * 2));
       MemoryCharge replacement;
-      if (!replacement.Add(*memory_, capacity, true)) return CloseSocket(c, 1013);
+      if (!replacement.Add(*memory_, capacity, true)) {
+        CloseSocket(c, 1013);
+        return;
+      }
       rt.pcm.reserve(capacity);
       rt.audio_charge = std::move(replacement);
     }
     rt.pcm.insert(rt.pcm.end(), decoded->begin(), decoded->end());
+    rt.received += decoded->size();
+
     return;
   }
   if (type == "session.update") {
-    if (!scratch.Add(*memory_, rt.settings_charge.bytes(), true)) return CloseSocket(c, 1013);
+    if (!scratch.Add(*memory_, rt.settings_charge.bytes(), true)) {
+      CloseSocket(c, 1013);
+      return;
+    }
     auto settings = rt.settings;
     auto update = root.find("session");
-    if (!update || !Update(settings, *update)) return error();
-    if (!valid_voice(settings)) return error("invalid_voice");
-    if (settings.Audio() && rt.tts.empty())
-      return error("audio_output_unavailable", "No speech synthesis model configured");
+    if (!update || !Update(settings, *update, true)) {
+      error();
+      return;
+    }
+    if (settings.vad &&
+        (cap < 1536 || (std::uint64_t{settings.vad->prefix_padding_ms} * 48) > cap - 1536)) {
+      error("invalid_prefix_padding");
+      return;
+    }
+    if (settings.vad && !vad_) {
+      error("vad_model_unavailable", "Configure a valid Silero VAD v5.1.2 model");
+      return;
+    }
+    if (settings.vad && rt.asr.empty()) {
+      error("audio_transcription_unavailable");
+      return;
+    }
+    if (!valid_voice(settings)) {
+      error("invalid_voice");
+      return;
+    }
+    if (settings.Audio() && rt.tts.empty()) {
+      error("audio_output_unavailable", "No speech synthesis model configured");
+      return;
+    }
     const auto bytes = settings.Json().size();
     MemoryCharge charge;
-    if (!charge.Add(*memory_, 2 * bytes, true)) return CloseSocket(c, 1013);
+    if (!charge.Add(*memory_, 2 * bytes, true)) {
+      CloseSocket(c, 1013);
+      return;
+    }
     auto check =
         ParseChatRequest(settings.Chat(rt.model, ChatMessageJson("user", "check")), memory_.get());
-    if (!check) return error("invalid_session", check.error().message);
+    if (!check) {
+      error("invalid_session", check.error().message);
+      return;
+    }
+    if (settings.vad.has_value() != rt.settings.vad.has_value()) rt.ResetVad();
     rt.settings = std::move(settings);
     rt.settings_charge = std::move(charge);
-    return emit(rt.SessionEvent("session.updated"));
+    emit(rt.SessionEvent("session.updated"));
+    return;
   }
   const bool edit = type == "conversation.item.delete" || type == "conversation.item.truncate";
   if (!edit && type != "conversation.item.create" && type != "response.create" &&
-      type != "input_audio_buffer.commit")
-    return error();
+      type != "input_audio_buffer.commit") {
+    error();
+    return;
+  }
   if (c.channel) {
     if (type == "conversation.item.create" || edit ||
         (type == "response.create" && c.channel->realtime->transcription && !rt.pending_create)) {
-      if (!rt.deferred_charge.Add(*memory_, input.size() + 2 * sizeof(std::string), true))
-        return CloseSocket(c, 1013);
+      if (!rt.deferred_charge.Add(*memory_, input.size() + (2 * sizeof(std::string)), true)) {
+        CloseSocket(c, 1013);
+        return;
+      }
       rt.deferred.emplace_back(input);
-      if (type == "response.create") rt.pending_create = rt.deferred.size() - 1;
+      if (type == "response.create") {
+        rt.auto_create = false;
+        rt.pending_create = rt.deferred.size() - 1;
+      }
       return;
     }
-    return error("conversation_already_has_active_response", "A turn is active");
+    error("conversation_already_has_active_response", "A turn is active");
+    return;
   }
   if (edit) {
     auto id = Field(root, "item_id");
     auto it = std::ranges::find(rt.history, id, &RealtimeItem::id);
-    if (it == rt.history.end()) return error("item_not_found");
+    if (it == rt.history.end()) {
+      error("item_not_found");
+      return;
+    }
     auto fields = R"(,"item_id":)" + Quoted(id);
     if (type == "conversation.item.delete") {
       if (!it->call.empty() &&
-          std::ranges::find(rt.history, it->call, &RealtimeItem::result) != rt.history.end())
-        return error("delete_function_output_first");
+          std::ranges::find(rt.history, it->call, &RealtimeItem::result) != rt.history.end()) {
+        error("delete_function_output_first");
+        return;
+      }
       rt.history.erase(it);
-      return emit(Event("conversation.item.deleted", fields));
+      emit(Event("conversation.item.deleted", fields));
+      return;
     }
     auto end = root.find("audio_end_ms");
     auto index = root.find("content_index");
-    if (!it->audio_bytes || !index || index->uint64() != 0 || !end || !end->uint64() ||
-        *end->uint64() > it->audio_bytes / 48)
-      return error();
-    it->audio_bytes = *end->uint64() * 48;
+    auto ms = end ? end->uint64() : std::nullopt;
+    if (!it->audio_bytes || !index || index->uint64() != 0 || !ms || *ms > it->audio_bytes / 48) {
+      error();
+      return;
+    }
+    it->audio_bytes = *ms * 48;
     // No word timings are available. Never retain a transcript beyond the cutoff.
     it->message = it->response.empty() ? ChatMessageJson("assistant", "") : R"("")";
-    return emit(
-        Event("conversation.item.truncated",
-              fields + R"(,"content_index":0,"audio_end_ms":)" + std::to_string(*end->uint64())));
+    emit(Event("conversation.item.truncated",
+               fields + R"(,"content_index":0,"audio_end_ms":)" + std::to_string(*ms)));
+    return;
   }
   if (type == "conversation.item.create") {
     auto item = root.find("item");
-    if (!item || !item->is_object()) return error();
+    if (!item || !item->is_object()) {
+      error();
+      return;
+    }
     std::string message;
     if (Field(*item, "type") == "message") {
       auto role = Field(*item, "role");
       auto content = item->find("content");
       if ((role != "user" && role != "assistant" && role != "system") || !content ||
-          !content->is_array() || !content->size())
-        return error();
+          !content->is_array() || !content->size()) {
+        error();
+        return;
+      }
       std::string text;
       for (std::size_t i = 0; i < content->size(); ++i) {
         auto part = content->at(i);
         auto kind = Field(part, "type");
-        if ((kind != "input_text" && kind != "text" && kind != "output_text") ||
-            !part.find("text") || !part.find("text")->is_string())
-          return error();
+        auto value = part.find("text");
+        if ((kind != "input_text" && kind != "text" && kind != "output_text") || !value ||
+            !value->is_string()) {
+          error();
+          return;
+        }
         text += Field(part, "text");
       }
       message = ChatMessageJson(role, text);
-    } else if (Field(*item, "type") == "function_call_output" && !Field(*item, "call_id").empty() &&
-               item->find("output") && item->find("output")->is_string()) {
+    } else if (auto output = item->find("output"); Field(*item, "type") == "function_call_output" &&
+                                                   !Field(*item, "call_id").empty() && output &&
+                                                   output->is_string()) {
       message = R"({"role":"tool","tool_call_id":)" + Quoted(Field(*item, "call_id")) +
                 R"(,"content":)" + Quoted(Field(*item, "output")) + "}";
-    } else
-      return error();
+    } else {
+      error();
+      return;
+    }
     RealtimeItem entry;
     entry.id = item->find("id") ? std::string(Field(*item, "id")) : "item_" + RequestId().substr(9);
     if (entry.id.empty() ||
-        std::ranges::find(rt.history, entry.id, &RealtimeItem::id) != rt.history.end())
-      return error("invalid_item_id");
+        std::ranges::find(rt.history, entry.id, &RealtimeItem::id) != rt.history.end()) {
+      error("invalid_item_id");
+      return;
+    }
     if (Field(*item, "type") == "function_call_output") {
       entry.result = Field(*item, "call_id");
       if (std::ranges::find(rt.history, entry.result, &RealtimeItem::call) == rt.history.end() ||
-          std::ranges::find(rt.history, entry.result, &RealtimeItem::result) != rt.history.end())
-        return error("invalid_call_id");
+          std::ranges::find(rt.history, entry.result, &RealtimeItem::result) != rt.history.end()) {
+        error("invalid_call_id");
+        return;
+      }
     }
     if (!entry.charge.Add(
             *memory_, 2 * (sizeof(entry) + message.size() + entry.id.size() + entry.result.size()),
-            true))
-      return CloseSocket(c, 1013);
+            true)) {
+      CloseSocket(c, 1013);
+      return;
+    }
     entry.message = std::move(message);
     auto json = JsonValue(*item);
     if (!item->find("id")) json.insert(1, R"("id":)" + Quoted(entry.id) + ",");
     rt.history.push_back(std::move(entry));
-    return emit(Event("conversation.item.created", R"(,"item":)" + json));
+    emit(Event("conversation.item.created", R"(,"item":)" + json));
+    return;
   }
   Pending p;
   p.route = Route::kRealtime;
@@ -361,23 +654,32 @@ void Server::RealtimeInput(Connection& c, std::string_view input) {
   ch->queued_at = Clock::now();
   std::string start;
   if (type == "input_audio_buffer.commit") {
-    if (rt.asr.empty())
-      return error("audio_transcription_unavailable", "No transcription model configured");
-    if (rt.pcm.empty()) return error("input_audio_buffer_commit_empty");
-    if (!p.charge.Add(*memory_, rt.pcm.size() + 44, true)) return CloseSocket(c, 1013);
+    if (rt.asr.empty()) {
+      error("audio_transcription_unavailable", "No transcription model configured");
+      return;
+    }
+    const auto& pcm = automatic ? rt.segments.front().pcm : rt.pcm;
+    if (pcm.empty()) {
+      error("input_audio_buffer_commit_empty");
+      return;
+    }
+    if (!p.charge.Add(*memory_, pcm.size() + 44, true)) {
+      CloseSocket(c, 1013);
+      return;
+    }
     auto& req = turn.transcription.emplace();
     req.model = rt.asr;
     req.principal_scope = rt.principal;
-    req.duration_seconds = static_cast<double>(rt.pcm.size()) / 48000;
+    req.duration_seconds = static_cast<double>(pcm.size()) / 48000;
     // Preserve every signed little-endian sample. Only the RIFF header is new.
     auto wav = std::make_shared<std::vector<std::uint8_t>>();
-    wav->reserve(rt.pcm.size() + 44);
+    wav->reserve(pcm.size() + 44);
     auto word = [&](std::size_t n, unsigned bytes = 4) {
       for (unsigned i = 0; i < bytes; ++i) wav->push_back(static_cast<std::uint8_t>(n >> (8 * i)));
     };
     auto tag = [&](std::string_view name) { wav->insert(wav->end(), name.begin(), name.end()); };
     tag("RIFF");
-    word(rt.pcm.size() + 36);
+    word(pcm.size() + 36);
     tag("WAVEfmt ");
     word(16);
     word(1, 2);
@@ -387,32 +689,54 @@ void Server::RealtimeInput(Connection& c, std::string_view input) {
     word(2, 2);
     word(16, 2);
     tag("data");
-    word(rt.pcm.size());
-    wav->insert(wav->end(), rt.pcm.begin(), rt.pcm.end());
+    word(pcm.size());
+    wav->insert(wav->end(), pcm.begin(), pcm.end());
     req.audio = std::move(wav);
     ch->model = rt.asr;
-    ch->id = "item_" + RequestId().substr(9);
+    ch->id = automatic ? rt.segments.front().id : rt.speech_id;
+    if (ch->id.empty()) ch->id = "item_" + RequestId().substr(9);
     start = Event("input_audio_buffer.committed", R"(,"item_id":)" + Quoted(ch->id));
   } else if (type == "response.create") {
-    if (!scratch.Add(*memory_, rt.settings_charge.bytes(), true)) return CloseSocket(c, 1013);
+    if (!scratch.Add(*memory_, rt.settings_charge.bytes(), true)) {
+      CloseSocket(c, 1013);
+      return;
+    }
     auto settings = rt.settings;
-    if (auto overrides = root.find("response"); overrides && !Update(settings, *overrides))
-      return error();
-    if (!valid_voice(settings)) return error("invalid_voice");
-    if (settings.Audio() && rt.tts.empty())
-      return error("audio_output_unavailable", "No speech synthesis model configured");
+    if (auto overrides = root.find("response"); overrides && !Update(settings, *overrides)) {
+      error();
+      return;
+    }
+    if (!valid_voice(settings)) {
+      error("invalid_voice");
+      return;
+    }
+    if (settings.Audio() && rt.tts.empty()) {
+      error("audio_output_unavailable", "No speech synthesis model configured");
+      return;
+    }
     auto bytes = settings.Json().size();
     for (const auto& item : rt.history) bytes += item.message.size() + 64;
-    if (!scratch.Add(*memory_, 2 * bytes, true)) return CloseSocket(c, 1013);
+    if (!scratch.Add(*memory_, 2 * bytes, true)) {
+      CloseSocket(c, 1013);
+      return;
+    }
     auto parsed =
         ParseChatRequest(settings.Chat(rt.model, rt.History()), memory_.get(), rt.principal);
-    if (!parsed) return error("invalid_request", parsed.error().message);
+    if (!parsed) {
+      error("invalid_request", parsed.error().message);
+      return;
+    }
     parsed->model = ResolveRealtimeModel(rt.model);
     const auto model = std::ranges::find(models_, parsed->model, &ModelInfo::name);
-    if (model == models_.end() || !model->chat) return error("model_not_found");
+    if (model == models_.end() || !model->chat) {
+      error("model_not_found");
+      return;
+    }
     ch->model = parsed->model;
-    if (!p.charge.Add(*memory_, RequestBytes(*parsed) + settings.voice.size(), true))
-      return CloseSocket(c, 1013);
+    if (!p.charge.Add(*memory_, RequestBytes(*parsed) + settings.voice.size(), true)) {
+      CloseSocket(c, 1013);
+      return;
+    }
     p.request = std::move(*parsed);
     if (settings.Audio()) turn.tts = rt.tts;
     turn.voice = settings.voice;
@@ -420,21 +744,31 @@ void Server::RealtimeInput(Connection& c, std::string_view input) {
     start =
         Event("response.created", R"(,"response":{"object":"realtime.response","id":)" +
                                       Quoted(ch->id) + R"(,"status":"in_progress","output":[]})");
-  } else
-    return error();
+  } else {
+    error();
+    return;
+  }
   if (backend_.CheckRegistrationReady(ch->model) ||
-      (!turn.tts.empty() && backend_.CheckRegistrationReady(turn.tts)))
-    return error("model_unavailable");
+      (!turn.tts.empty() && backend_.CheckRegistrationReady(turn.tts))) {
+    error("model_unavailable");
+    return;
+  }
   p.request.retain = rt.retain;
   if (rt.background) p.request.tier = ServiceTier::kBackground;
   p.request.stream = true;
+  // Speech boundary events precede the corresponding commit, even when
+  // the transcription driver completes before the next socket write.
+  if (automatic) ch->out.Append(rt.events);
   ch->PutBody(start);
   if (turn.transcription)
     ch->PutBody(Event(
         "conversation.item.created",
         R"(,"item":{"id":)" + Quoted(ch->id) +
             R"(,"type":"message","role":"user","content":[{"type":"input_audio","transcript":null}]})"));
-  if (!ch->unread.Add(*memory_, ch->out.capacity(), true)) return CloseSocket(c, 1013);
+  if (!ch->unread.Add(*memory_, ch->out.capacity(), true)) {
+    CloseSocket(c, 1013);
+    return;
+  }
   ch->head_sent = ch->stream = true;
   ch->last_out = ch->queued_at;
   {
@@ -442,8 +776,8 @@ void Server::RealtimeInput(Connection& c, std::string_view input) {
     std::uint64_t queued = p.charge.bytes() + video_jobs_.QueuedRequestBytes();
     for (const auto& waiting : queue_) queued += waiting.charge.bytes();
     const auto grant = std::max(memory_->grant(), memory_->used());
-    if (!stopping_ && !(options_.stall_fails && !watchdog_.health().healthy) &&
-        queued <= grant - grant / kQueueHeadroomShare &&
+    if (!stopping_ && (!options_.stall_fails || watchdog_.health().healthy) &&
+        queued <= grant - (grant / kQueueHeadroomShare) &&
         (!options_.max_queued || queue_.size() < *options_.max_queued)) {
       c.channel = ch;
       c.state = Connection::State::kBusy;
@@ -454,8 +788,16 @@ void Server::RealtimeInput(Connection& c, std::string_view input) {
       ready_.Signal();
     }
   }
-  if (!c.channel) return error("queue_full");
-  if (type == "input_audio_buffer.commit") {
+  if (!c.channel) {
+    error("queue_full");
+    return;
+  }
+  if (automatic) {
+    std::string().swap(rt.events);
+    rt.events_charge.Reset();
+  }
+  if (!automatic && type == "input_audio_buffer.commit") {
+    rt.ResetVad();
     std::vector<std::uint8_t>().swap(rt.pcm);
     rt.audio_charge.Reset();
   }
@@ -482,12 +824,12 @@ class RealtimeExchange final : public Exchange {
   }
   bool Next(Phase phase, std::uint64_t size) override { return driver_.Next(phase, size); }
   bool Continue() override { return !failed && driver_.Continue(); }
-  bool Reasoning(std::string_view) override { return Continue(); }
-  bool TranscriptDelta(std::string_view) override { return Continue(); }
+  bool Reasoning(std::string_view /*text*/) override { return Continue(); }
+  bool TranscriptDelta(std::string_view /*unused*/) override { return Continue(); }
   void Generated() override { driver_.Generated(); }
   bool Content(std::string_view delta) override {
     if (delta.empty()) return Continue();
-    if (!Fund(delta.size() * 12 + 32)) return false;
+    if (!Fund((delta.size() * 12) + 32)) return false;
     if (item_.empty()) {
       item_ = "item_" + RequestId().substr(9);
       text_index_ = index_++;
@@ -503,7 +845,7 @@ class RealtimeExchange final : public Exchange {
     return send_(Event(Name("delta"), Part() + R"(,"delta":)" + Quoted(delta)));
   }
   bool ToolCall(const chat::ToolUsePart& part) override {
-    if (!Fund(12 * (part.input_json.size() + part.name.size() + part.id.size()) + 1024))
+    if (!Fund((12 * (part.input_json.size() + part.name.size() + part.id.size())) + 1024))
       return false;
     auto call = part.id.empty() ? "call_" + RequestId().substr(9) : part.id;
     auto id = "item_" + RequestId().substr(9);
@@ -603,7 +945,7 @@ class RealtimeExchange final : public Exchange {
     return Index(text_index_) + R"(,"content_index":0,"item_id":)" + Quoted(item_);
   }
   std::string TextItem(bool done) const {
-    auto content = audio_ ? R"({"type":"audio","transcript":)" : R"({"type":"text","text":)";
+    const auto* content = audio_ ? R"({"type":"audio","transcript":)" : R"({"type":"text","text":)";
     return R"({"type":"message","role":"assistant","id":)" + Quoted(item_) +
            (done ? R"(,"status":"completed","content":[)" + std::string(content) + Quoted(text) +
                        "}]}"
@@ -637,7 +979,7 @@ void Server::ServeRealtime(Pending& p, Stream& stream) {
   auto partial = [&](std::string_view id, std::string_view delta) {
     const std::scoped_lock lock(mutex_);
     if (ch.ended || ch.gone) return false;
-    if (!turn.partial_charge.Add(*memory_, 12 * delta.size() + (turn.partial.empty() ? 512 : 0),
+    if (!turn.partial_charge.Add(*memory_, (12 * delta.size()) + (turn.partial.empty() ? 512 : 0),
                                  true))
       return false;
     turn.partial_id = id;
@@ -645,12 +987,13 @@ void Server::ServeRealtime(Pending& p, Stream& stream) {
     return true;
   };
   RealtimeExchange exchange(stream, send, ch.id, turn, *memory_, partial);
-  std::string last, failure;
+  std::string last;
+  std::string failure;
   if (turn.transcription) {
     auto result = backend_.TranscribeAudio(*turn.transcription, exchange);
-    if (!result)
+    if (!result) {
       failure = result.error().message;
-    else {
+    } else {
       auto& entry = exchange.history.emplace_back();
       entry.id = ch.id;
       entry.message = ChatMessageJson("user", result->text);
@@ -661,10 +1004,10 @@ void Server::ServeRealtime(Pending& p, Stream& stream) {
     }
   } else {
     auto result = backend_.Complete(p.request, exchange);
-    if (!result)
+    if (!result) {
       failure = result.error().message;
-    else if (exchange.failed || !exchange.Continue() ||
-             !exchange.FinishText(backend_, turn, failure)) {
+    } else if (exchange.failed || !exchange.Continue() ||
+               !exchange.FinishText(backend_, turn, failure)) {
       if (failure.empty()) failure = "Generation interrupted";
     } else {
       last = Done(ch.id, result->stopped ? "completed" : "incomplete", exchange.prompt,
@@ -675,9 +1018,9 @@ void Server::ServeRealtime(Pending& p, Stream& stream) {
     exchange.history.clear();
     exchange.terminal.clear();
     exchange.audio.clear();
-    if (turn.transcription)
+    if (turn.transcription) {
       last = Failure("audio_transcription_failed", failure);
-    else {
+    } else {
       send(Failure("response_failed", failure));
       last = Done(ch.id, "failed", exchange.prompt);
     }

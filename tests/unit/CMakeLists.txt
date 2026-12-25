@@ -320,7 +320,15 @@ llmp_gtest(embedding_test TEST_PREFIX unit. PROPERTIES LABELS unit
 
 # The chat route (D-097): requests and their bounds, the bind resolution and
 # Host guard, and the server over real loopback sockets with a fake backend.
+add_executable(silero_vad_test silero_vad_test.cc)
+target_link_libraries(silero_vad_test PRIVATE llmp_runtime llmp_test_golden)
+target_compile_definitions(silero_vad_test PRIVATE
+    LLMP_VAD_CLIP="${PROJECT_SOURCE_DIR}/docs/experiments/m35-p4-audio/inputs/lights.wav")
+llmp_gtest(silero_vad_test TEST_PREFIX unit. PROPERTIES LABELS unit)
+
 add_executable(api_test api_test.cc api_tools_test.cc stream_encoder_test.cc image_wave_policy_test.cc)
+target_compile_definitions(api_test PRIVATE
+    LLMP_VAD_CLIP="${PROJECT_SOURCE_DIR}/docs/experiments/m35-p4-audio/inputs/lights.24k.wav")
 target_link_libraries(api_test PRIVATE llmp_runtime llmp_catalog llmp_spec llmp_json llmp_test_audio)
 # DocIn-2b: the PDF routes' end-to-end tests run the real llmp-pdf when the
 # pdf module is built (they skip otherwise: read a Skipped result, RE-053).

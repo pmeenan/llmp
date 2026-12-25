@@ -769,6 +769,9 @@ int RunService(const config::NodeConfig& config, const config::RuntimeRoles& rol
       }
       options.default_model = client.default_model;
       options.model_aliases = client.aliases;
+      if (const char* path = std::getenv("LLMP_VAD_MODEL")) {  // NOLINT(concurrency-mt-unsafe)
+        options.vad_model = path;
+      }
       options.store_dir = config.storage.installed;
       options.archive_dir = config.storage.checkpoints;
       for (const std::string& origin : client.cors_allowed_origins) {

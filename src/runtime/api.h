@@ -60,6 +60,12 @@ class Value;
 }  // namespace llmp::base::json
 
 namespace llmp::runtime::api {
+
+struct ServerVadSettings {
+  double threshold = 0.5;
+  std::uint32_t prefix_padding_ms = 300, silence_duration_ms = 500;
+  bool create_response = true, interrupt_response = true;
+};
 using ServiceTier = scheduler::RequestClass;
 
 constexpr std::string_view TierName(ServiceTier tier) {

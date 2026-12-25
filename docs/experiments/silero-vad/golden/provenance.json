@@ -1,0 +1,20 @@
+{
+ "checkpoints": [],
+ "command": "/opt/python/bin/python3 -B tools/reference/silero_vad.py",
+ "date": "2026-12-25T12:18:28Z",
+ "format": "llmp-golden-provenance/1",
+ "generator": "tools/reference/silero_vad.py",
+ "host": "linux",
+ "image": "llmp-silero-reference:f4@sha256:e828af40c55ba533074900357e2e6fd4e9b5e2c72f77766f03ee15a680e9194c",
+ "inputs": {
+  "/mnt/llm/checkpoints/github/snakers4/silero-vad/6478567951ae5c9979ad7b234185b5515f4be7a1/silero_vad.onnx": "2623a2953f6ff3d2c1e61740c6cdb7168133479b267dfef114a4a3cc5bdd788f",
+  "docs/experiments/m35-p4-audio/inputs/lights.wav": "298313115b51f414acd720e9aba9fb3e9486d8d6081048ebbaa10898467853fa"
+ },
+ "outputs": {
+  "lights.json": {
+   "bytes": 3718,
+   "sha256": "9e5442df5000983e18fa4d8901cb7c4066e94ba3d58fb0caba550fa7af4d4ab4"
+  }
+ },
+ "source_pin": "snakers4/silero-vad@6478567951ae5c9979ad7b234185b5515f4be7a1, onnxruntime==1.32.0"
+}

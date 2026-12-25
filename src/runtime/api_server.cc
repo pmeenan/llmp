@@ -152,6 +152,12 @@ Server::Server(Backend& backend, ServerOptions options)
       io_wake_(platform::Waker::Open()),
       ready_(platform::Waker::Open()),
       watchdog_(options_.stall, Clock::now()) {
+  const bool configured_vad = !options_.vad_model.empty();
+  if (options_.vad_model.empty() && !options_.store_dir.empty())
+    options_.vad_model = (options_.store_dir / "silero_vad.onnx").string();
+  vad_ = SileroVad::Load(options_.vad_model);
+  if (configured_vad && !vad_)
+    Log("warning: cannot load or verify LLMP_VAD_MODEL, server VAD disabled");
   configured_background_ = options_.background_models;
   video_jobs_.set_retention_seconds(options_.video_job_retention.count());
   if (!options_.video_job_spill_dir.empty()) {
