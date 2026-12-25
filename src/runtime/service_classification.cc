@@ -2,8 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <format>
 
+#include "runtime/engine_pipeline.h"
 #include "runtime/rerank_moderate.h"
 #include "runtime/service_backend.h"
 #include "tokenizer/tokenizer.h"
@@ -91,9 +93,10 @@ struct NodeBackend::Classification {
     return !error;
   }
 
-  std::optional<api::Error> Prepare(const Llm& llm, RequestMemory& memory) {
+  std::optional<api::Error> Prepare(const tokenizer::Tokenizer& tok, std::size_t context,
+                                    RequestMemory& memory, bool pair = false) {
     if (inputs.empty()) return Failure(400, "empty classifier input", "invalid_request");
-    const auto& tok = llm.tokenizer();
+
     // Each verdict owns 13 tree nodes, including links and category strings.
     constexpr auto verdict_bytes =
         sizeof(api::ModerationVerdict) +
@@ -114,9 +117,16 @@ struct NodeBackend::Classification {
     Tokens suffix;
     const tokenizer::EncodeOptions trusted{.special = tokenizer::SpecialTokens::kParse,
                                            .add_bos_eos = false};
-    if (!tok.Encode(rank ? kRankPrefix : kGuardPrefix, trusted, prefix) ||
-        !tok.Encode(rank ? kRankSuffix : kGuardSuffix, trusted, suffix))
+    if (pair) {
+      const auto bos = tok.bos();
+      const auto eos = tok.eos();
+      if (!bos || !eos) return Failed("invalid pair framing");
+      prefix.push_back(*bos);
+      suffix.push_back(*eos);
+    } else if (!tok.Encode(rank ? kRankPrefix : kGuardPrefix, trusted, prefix) ||
+               !tok.Encode(rank ? kRankSuffix : kGuardSuffix, trusted, suffix)) {
       return Failed("invalid classifier tokenizer");
+    }
     const auto encode = [&](std::string_view text, Tokens& tokens) {
       return tok.Encode(text,
                         {.special = tokenizer::SpecialTokens::kNone,
@@ -131,16 +141,23 @@ struct NodeBackend::Classification {
       if (!header.Add(memory, bytes + tok.WorkingBytes(bytes) +
                                   (tok.OutputTokensBound(bytes) * sizeof(std::int32_t))))
         return Capacity();
-      // The separating space belongs to the first document BPE token.
-      if (!encode(std::format("<Instruct>: Given a web search query, retrieve relevant passages "
-                              "that answer the query\n<Query>: {}\n<Document>:",
-                              rank->query),
-                  prefix))
+      // XLM-R pairs use two separators. The decoder prompt instead puts
+      // its separating space in the first document BPE token.
+      if (pair) {
+        if (!encode(rank->query, prefix)) return Failed("cannot tokenize query");
+        prefix.push_back(suffix.front());
+        prefix.push_back(suffix.front());
+      } else if (!encode(
+                     std::format("<Instruct>: Given a web search query, retrieve relevant passages "
+                                 "that answer the query\n<Query>: {}\n<Document>:",
+                                 rank->query),
+                     prefix)) {
         return Failed("cannot tokenize query");
+      }
     }
     const auto fixed = prefix.size() + suffix.size() + (rank ? 0 : kGuardTokens);
-    if (fixed >= llm.usable_context()) return TooLong();
-    const auto room = llm.usable_context() - fixed;
+    if (fixed > context || (!pair && fixed == context)) return TooLong();
+    const auto room = context - fixed;
     for (const auto& input : inputs) {
       if (!Live()) return error;
       MemoryCharge scratch;
@@ -150,10 +167,11 @@ struct NodeBackend::Classification {
         return Capacity();
       Tokens body;
       body.reserve(tok.OutputTokensBound(bytes));
-      if (!encode(" " + input + (rank ? "" : "\n\n"), body)) return Failed("cannot tokenize input");
+      if (!(pair ? encode(input, body) : encode(" " + input + (rank ? "" : "\n\n"), body)))
+        return Failed("cannot tokenize input");
       std::span<const std::int32_t> kept(body);
       if (kept.size() > room) {
-        if (!rank || rank->truncate == api::Truncation::kNone) return TooLong();
+        if (!room || !rank || rank->truncate == api::Truncation::kNone) return TooLong();
         kept = rank->truncate == api::Truncation::kStart ? kept.last(room) : kept.first(room);
       }
       const auto count = prefix.size() + kept.size() + suffix.size();
@@ -170,6 +188,8 @@ struct NodeBackend::Classification {
 };
 
 std::size_t NodeBackend::RerankBatchCapacity(std::string_view model) {
+  if (const auto* pair = dynamic_cast<PairEncoder*>(server_.Find(model)))
+    return pair->settings().max_slots.value;
   const auto* llm = dynamic_cast<Llm*>(server_.Find(model));
   return llm && llm->role() == ChatAssets::Role::kRerank ? Width(*llm) : 1;
 }
@@ -244,6 +264,117 @@ void NodeBackend::Classify(std::span<Classification> members) {
     for (auto& member : members)
       if (!member.error) member.error = error;
   };
+  if (auto* pair = dynamic_cast<PairEncoder*>(server_.Find(members.front().model))) {
+    const auto& settings = pair->settings();
+    auto swap = server_.resident() == pair ? 0 : pair->weight_read_bytes();
+    if (auto* out = server_.resident(); out && out->llm())
+      swap += static_cast<Llm&>(*out).state_snapshot_bytes();
+    for (auto& m : members) {
+      if (!m.rank || m.model != members.front().model) {
+        m.error = Failure(400, "mixed classifier batch", "unsupported_model");
+        continue;
+      }
+      if (!m.Live()) continue;
+      m.error = m.Prepare(pair->tokenizer(), settings.context.value, *memory_, true);
+      if (m.error) continue;
+      if (m.scores.prompt_tokens > UINT32_MAX) {
+        m.error = TooLong();
+        continue;
+      }
+      m.Live(m.exchange->Admit({.prompt_tokens = static_cast<std::uint32_t>(m.scores.prompt_tokens),
+                                .max_tokens = 1,
+                                .swap_bytes = swap,
+                                .floors = {}}) &&
+             (!swap || m.exchange->Next(Phase::kSwap, swap)));
+    }
+    if (std::ranges::all_of(members, [](const auto& m) { return m.error.has_value(); })) return;
+    const auto hung = [&] {
+      if (!server_.node().TakeHangCancelled()) return false;
+      fail(RecoverFromHang(*pair, "pair encoder"));
+      return true;
+    };
+    const auto began = Clock::now();
+    auto activation = ActivateFor(*pair, "pair encoder");
+    if (hung()) return;
+    if (activation) {
+      fail(*activation);
+      return;
+    }
+    for (auto& m : members)
+      if (!m.error) ReportSwap(*m.exchange, began);
+    std::vector<PipelineOwner> owners;
+    std::vector<Classification*> requests;
+    auto flush = [&]() -> bool {
+      std::size_t first = 0;
+      auto width = owners.size();
+      while (first < owners.size()) {
+        const auto count = std::min(width, owners.size() - first);
+        const auto wave = std::span(owners).subspan(first, count);
+        const auto peers = std::span(requests).subspan(first, count);
+        const auto live = [&] {
+          return std::ranges::any_of(peers, [](auto* m) { return m->Live(); });
+        };
+        if (!live()) {
+          first += count;
+          continue;
+        }
+        auto outputs = pair->RunSegment(wave, live);
+        if (hung()) return false;
+        if (!outputs && pair->capacity_refused()) {
+          server_.RelieveRefusedState(pair->refused_bytes(), "pair encoder state refused");
+          if (hung()) return false;
+          if (live()) {
+            outputs = pair->RunSegment(wave, live);
+            if (hung()) return false;
+          }
+          // Preserve document order and isolate a refusal to its own request.
+          if (!outputs && pair->capacity_refused() && count > 1) {
+            width = count / 2;
+            continue;
+          }
+        }
+        for (std::size_t i = 0; i < count; ++i) {
+          auto& m = *peers[i];
+          if (!m.Live()) continue;
+          if (!outputs) {
+            m.error = pair->capacity_refused() ? Capacity() : Failed(outputs.error());
+            continue;
+          }
+          const auto& values = (*outputs)[i].values;
+          if (values.size() != 1 || !std::isfinite(values.front()) || values.front() < 0 ||
+              values.front() > 1) {
+            m.error = Failed("invalid pair classifier output");
+            continue;
+          }
+          m.scores.scores.push_back(values.front());
+        }
+        first += count;
+        server_.TouchActivity();
+      }
+      owners.clear();
+      requests.clear();
+      return true;
+    };
+    for (std::size_t doc = 0;; ++doc) {
+      bool pending = false;
+      for (auto& m : members) {
+        if (doc >= m.prompts.size() || !m.Live()) continue;
+        const auto& prompt = m.prompts[doc];
+        if (!m.Live(m.exchange->Next(Phase::kPrefill, prompt.size()))) continue;
+        pending = true;
+        owners.push_back({.rows = static_cast<std::uint32_t>(prompt.size()),
+                          .staged = std::as_bytes(std::span(prompt)),
+                          .shape = components::SpatialShape{1, prompt.size(), 1, 1}});
+        requests.push_back(&m);
+        if (owners.size() == settings.max_slots.value && !flush()) return;
+      }
+      if (!pending) break;
+    }
+    if (!flush()) return;
+    if (ladder_ && std::ranges::any_of(members, [](const auto& m) { return !m.error; }))
+      ladder_->Served(pair->name());
+    return;
+  }
   auto* target = dynamic_cast<Llm*>(server_.Find(members.front().model));
   const bool rank = members.front().rank != nullptr;
   if (!target ||
@@ -278,7 +409,7 @@ void NodeBackend::Classify(std::span<Classification> members) {
       continue;
     }
     if (!m.Live()) continue;
-    m.error = m.Prepare(model, *memory_);
+    m.error = m.Prepare(model.tokenizer(), model.usable_context(), *memory_);
     if (!m.error) total += m.prompts.size();
   }
   if (!total) return;

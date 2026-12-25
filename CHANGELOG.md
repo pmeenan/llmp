@@ -11,6 +11,9 @@ stays at 0.x, where a minor release may break compatibility, until 1.0
 
 ## [Unreleased]
 
+- BGE Reranker v2 M3 now scores query/document pairs on the OpenAI-compatible,
+  TEI and Cohere rerank routes, with batched requests and document truncation.
+
 - Qwen3 reranking projects only the requested labels and reuses short-prompt
   execution plans across requests.
 

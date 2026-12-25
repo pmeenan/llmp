@@ -292,16 +292,20 @@ TEST(Approvals, PerformanceStatusIsTrackedSeparatelyFromServingApproval) {
 
   // A5 qualifies the two remaining Nano formats. DSpark Lightning
   // remains slower and the two unmeasured entries retain their status.
-  // H2 covers short pairs only. Guard still lacks separate phase timings.
+  // H2b measured both rerankers slower than vLLM. Guard lacks phase timings.
   const auto* rank = rt::FindApprovalNamed("qwen3-reranker-0.6b");
   const auto* guard = rt::FindApprovalNamed("qwen3guard-gen-0.6b");
   ASSERT_NE(rank, nullptr);
   ASSERT_NE(guard, nullptr);
-  EXPECT_EQ(rank->performance, rt::PerformanceStatus::kUnresolved);
+  EXPECT_EQ(rank->performance, rt::PerformanceStatus::kSlower);
   EXPECT_EQ(guard->performance, rt::PerformanceStatus::kUnresolved);
-  EXPECT_EQ(qualified, total - 5U);
-  EXPECT_EQ(unresolved, 2U);
-  EXPECT_EQ(slower, 1U);
+  const auto encoders = rt::EncoderApprovals();
+  const auto pair = std::ranges::find(encoders, "bge-reranker-v2-m3", &rt::Approval::name);
+  ASSERT_NE(pair, encoders.end());
+  EXPECT_EQ(pair->performance, rt::PerformanceStatus::kSlower);
+  EXPECT_EQ(qualified, total - 6U);
+  EXPECT_EQ(unresolved, 1U);
+  EXPECT_EQ(slower, 3U);
   EXPECT_EQ(unmeasured, 2U);
 
   const rt::Approval* cascade_bf16 = rt::FindApprovalNamed("nemotron-labs-cascade-3-30b-a3b");

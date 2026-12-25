@@ -1820,11 +1820,16 @@ std::vector<CodecChunk> CodecChunks(std::uint32_t frames, std::uint32_t chunk,
 // fell short, or for a run (which measures no shortfall) the stage's
 // closure (its weights and activations), relieved like a token step's
 // refusal, at each member's progress `reached`.
-void EnginePipeline::NoteTypedRefusal(std::vector<std::uint64_t> reached) {
-  if (!typed_ || !typed_->capacity_refused()) return;
+std::uint64_t EnginePipeline::TypedRefusedBytes() const {
+  if (!typed_ || !typed_->capacity_refused()) return 0;
   std::uint64_t short_by = typed_->refused_geometry_bytes();
   if (short_by == 0) short_by = typed_->weight_read_bytes() + typed_->activations_needed();
-  short_by = std::max<std::uint64_t>(short_by, 1);
+  return std::max<std::uint64_t>(short_by, 1);
+}
+
+void EnginePipeline::NoteTypedRefusal(std::vector<std::uint64_t> reached) {
+  const auto short_by = TypedRefusedBytes();
+  if (!short_by) return;
   frames_refused_bytes_ = std::max(frames_refused_bytes_, short_by);
   frames_room_bytes_ = std::max(frames_room_bytes_, short_by);
   frames_reached_ = std::move(reached);

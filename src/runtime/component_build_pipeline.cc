@@ -85,6 +85,10 @@ std::expected<std::uint32_t, std::string> InitialRows(const spec::PipelineEdge& 
     for (const auto& layer : layers)
       for (const auto& component : layer.components) {
         if (component.kind != "embedding.position") continue;
+        if (const auto* slice = component.Find("slice")) {
+          if (const auto* enabled = std::get_if<bool>(&slice->value); enabled && *enabled)
+            return 1U;
+        }
         if (const auto* param = component.Find("positions")) {
           if (const auto* count = std::get_if<std::int64_t>(&param->value);
               count && *count > 0 && std::in_range<std::uint32_t>(*count))
@@ -135,30 +139,54 @@ EnginePipelineBuild ComponentPipelineBuild(en::PagedNode& node, const config::Ru
                                            PipelineBuildOptions options) {
   return [&node, &roles, entry, index,
           options = std::move(options)]() -> std::expected<EnginePipelineParts, std::string> {
-    if (!entry.composition) return Error("a composite pipeline is a composition");
     const auto& store = roles.installed;
-    const auto& id = *entry.composition;
-    auto opened = artifact::OpenComposition(store / id, id);
-    if (!opened) return Error(opened.error().ToString());
-    auto composition = std::make_shared<const artifact::Composition>(std::move(*opened));
+    std::shared_ptr<const artifact::Composition> composition;
     std::vector<std::shared_ptr<const artifact::Artifact>> artifacts;
-    std::vector<const artifact::Artifact*> views;
-    for (const auto& component : composition->components()) {
-      auto artifact = OpenInstalled(store, component.artifact);
-      if (!artifact) return Error(artifact.error());
-      if (artifact->model().architecture != component.architecture)
-        return Error(
-            std::format("component {}'s artifact architecture differs from the "
-                        "composition's record",
-                        component.role));
-      artifacts.push_back(std::make_shared<const artifact::Artifact>(std::move(*artifact)));
-      views.push_back(artifacts.back().get());
+    std::shared_ptr<const PipelineAdmission> admission;
+    if (entry.artifact) {
+      auto opened = OpenInstalled(store, *entry.artifact);
+      if (!opened) return Error(opened.error());
+      auto model = spec::StoredSpec(*opened);
+      if (!model || model->pipeline != spec::PipelineKind::kImage || model->stages.size() != 1 ||
+          model->stages.front().role != spec::StageRole::kEncoder ||
+          model->stages.front().name != "rerank")
+        return Error("expected one pair encoder");
+      artifacts.push_back(std::make_shared<const artifact::Artifact>(std::move(*opened)));
+      PipelineAdmission single;
+      single.stages.kind = spec::PipelineKind::kImage;
+      single.stages.typed = {0};
+      single.stages.execution = {spec::StageExecution::kTyped};
+      single.stages.edges.emplace_back();
+      single.typed.push_back(std::move(*model));
+      single.typed_components = {0};
+      admission = std::make_shared<const PipelineAdmission>(std::move(single));
+    } else {
+      if (!entry.composition) return Error("a composite pipeline is a composition");
+
+      const auto& id = *entry.composition;
+      auto opened = artifact::OpenComposition(store / id, id);
+      if (!opened) return Error(opened.error().ToString());
+      composition = std::make_shared<const artifact::Composition>(std::move(*opened));
+
+      std::vector<const artifact::Artifact*> views;
+      for (const auto& component : composition->components()) {
+        auto artifact = OpenInstalled(store, component.artifact);
+        if (!artifact) return Error(artifact.error());
+        if (artifact->model().architecture != component.architecture)
+          return Error(
+              std::format("component {}'s artifact architecture differs from the "
+                          "composition's record",
+                          component.role));
+        artifacts.push_back(std::make_shared<const artifact::Artifact>(std::move(*artifact)));
+        views.push_back(artifacts.back().get());
+      }
+      auto admitted = ReadPipelineAdmission(*composition, views);
+      if (!admitted) return Error(admitted.error());
+      admission = std::make_shared<const PipelineAdmission>(std::move(*admitted));
     }
-    auto admitted = ReadPipelineAdmission(*composition, views);
-    if (!admitted) return Error(admitted.error());
-    auto admission = std::make_shared<const PipelineAdmission>(std::move(*admitted));
     EnginePipelineParts parts{.stages = admission->stages};
-    parts.architecture = composition->architecture();
+    parts.architecture =
+        composition ? composition->architecture() : artifacts.front()->model().architecture;
     // An encoder serves a token stage's prompt only (P1c): refused, never
     // ignored, on a pipeline without one.
     if (!entry.encoders.empty() && !admission->token_component)
@@ -372,7 +400,10 @@ EnginePipelineBuild ComponentPipelineBuild(en::PagedNode& node, const config::Ru
       source->trim = [allowance_ptr, &node] {
         return serving_support::TrimExecutionMetadata(allowance_ptr, node);
       };
-      source->identity = base::Sha256{}.Update("llmp-pipeline").Update(composition->id()).Finish();
+      source->identity = base::Sha256{}
+                             .Update("llmp-pipeline")
+                             .Update(composition ? composition->id() : artifacts.front()->id())
+                             .Finish();
       // What the token stage lends (admission allowed only its row-read
       // tables, components::WithBorrowed): its artifact's tensors, each at
       // its address in the token runner's resident weights.
@@ -411,12 +442,16 @@ EnginePipelineBuild ComponentPipelineBuild(en::PagedNode& node, const config::Ru
       const auto num_pipeline = admission->stages.kind == spec::PipelineKind::kSpeech
                                     ? NumericalPipeline::kSpeech
                                     : NumericalPipeline::kEncoder;
-      source->numerics = [held, identity = source->identity, num_pipeline](
-                             std::size_t t, const spec::ModelSpec& alone, const ir::Graph& graph) {
-        return AdmittedTypedNumerics(identity, graph, alone, static_cast<std::uint16_t>(t),
-                                     held->backend->device(),
-                                     held->backend->Backend().ConstructionFunding(), num_pipeline);
-      };
+      // Encoder TF32 evidence covers vision towers. A pair classifier's
+      // scalar probability needs its own evidence before changing arithmetic.
+      if (composition)
+        source->numerics = [held, identity = source->identity, num_pipeline](
+                               std::size_t t, const spec::ModelSpec& alone,
+                               const ir::Graph& graph) {
+          return AdmittedTypedNumerics(
+              identity, graph, alone, static_cast<std::uint16_t>(t), held->backend->device(),
+              held->backend->Backend().ConstructionFunding(), num_pipeline);
+        };
       BindPipelineTyped(source, out);
       // The first geometry: one owner of one row, or of an image's pixels
       // (the executor grows to a batch's measured geometry as images do,
@@ -437,7 +472,7 @@ EnginePipelineBuild ComponentPipelineBuild(en::PagedNode& node, const config::Ru
             components::DecisionPortShapes({.rows = 1, .questions = 1, .options = 1, .tokens = 1});
         for (const auto& port : ports)
           port_bytes.emplace_back(port.shape.width * port.shape.height * 4);
-      } else if (composition->architecture() == "KokoroModel" && takes_ports) {
+      } else if (composition && composition->architecture() == "KokoroModel" && takes_ports) {
         ports = {components::SpatialInput{
             .owner = 0, .slot = 0, .shape = {1, 1, 128, 1}, .encoding = format::Encoding::kF32}};
         port_bytes.emplace_back(128 * 4);
@@ -489,7 +524,8 @@ EnginePipelineBuild ComponentPipelineBuild(en::PagedNode& node, const config::Ru
           out.batch_geometry(owners, std::make_shared<std::vector<PipelineOutput>>(owners.size()));
       if (!geometry) return Error(geometry.error());
       out.keep = held;
-      out.architecture = composition->architecture();
+      out.architecture =
+          composition ? composition->architecture() : artifacts.front()->model().architecture;
       out.construction = held->allowance;
       out.geometry_keep = geometry->keep;
       out.identity = geometry->identity;

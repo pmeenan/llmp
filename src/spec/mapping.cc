@@ -63,6 +63,7 @@
 #include "spec/mappings/vision_radio.h"
 #include "spec/mappings/vision_siglip.h"
 #include "spec/mappings/whisper.h"
+#include "spec/mappings/xlm_roberta.h"
 #include "spec/names.h"
 #include "spec/spec.h"
 #include "spec/stage_recipe.h"
@@ -2061,6 +2062,7 @@ std::span<const Mapping* const> Mappings() {
                                  &mappings::MingTransformerMapping(),
                                  &mappings::VisionClipMapping(),
                                  &mappings::SiglipTextMapping(),
+                                 &mappings::XlmRobertaClassifierMapping(),
                                  &mappings::VisionSiglipMapping(),
                                  &mappings::VisionQwen25Mapping(),
                                  &mappings::VisionQwen3VlNativeMapping(),
@@ -3412,10 +3414,8 @@ std::expected<ModelSpec, std::string> ComposeDrafter(const ModelSpec& target,
   std::vector<SourceValue> facts;
   const auto layers = static_cast<std::uint32_t>(head.layers.size());
   const auto layer_owns_kv = [](const Layer& layer) {
-    for (const ComponentRef& c : layer.components) {
-      if (c.Find("kv_layer") != nullptr) return false;
-    }
-    return true;
+    return std::ranges::none_of(
+        layer.components, [](const ComponentRef& c) { return c.Find("kv_layer") != nullptr; });
   };
   char other_flag_type = '\0';
   if (target_mapping.layer_flag_type != '\0') {

@@ -409,6 +409,13 @@ constexpr std::array kPositionParams{
     // Allow inputs shorter than `positions` (1-axis decoder tables: slice the
     // first width * height * images rows of the table).
     ParamSpec{.name = "slice", .type = ParamType::kBool, .required = false, .fallback = 0},
+    // Absolute positions may start after the padding row.
+    ParamSpec{.name = "offset",
+              .type = ParamType::kInt,
+              .required = false,
+              .least = 0,
+              .most = 1U << 24U,
+              .fallback = 0},
     // Broadcast row 0 of `table` to every position (BERT/ALBERT token_type_embeddings
     // when token_type_ids is all zeros).
     ParamSpec{.name = "constant_first", .type = ParamType::kBool, .required = false, .fallback = 0},
@@ -501,6 +508,10 @@ std::expected<void, std::string> PositionReference(RefIO& io) {
 std::expected<SpatialShape, std::string> PositionShape(const Instance& in, SpatialShape shape,
                                                        std::optional<SpatialShape> auxiliary) {
   const auto positions = static_cast<std::uint64_t>(in.params.Int("positions"));
+  const auto offset = static_cast<std::uint64_t>(in.params.Int("offset"));
+  if (offset && (!SliceTable(in) || ConstantFirst(in) || TwoAxes(in) || Side(in) || auxiliary ||
+                 offset >= positions))
+    return std::unexpected("position offset requires a sliced one-axis table");
   if ((HalfPixel(in) || ZeroPad(in) || CropSquare(in) || SwapHw(in)) && Side(in) == 0)
     return std::unexpected(
         "a position table's corners, padding, crop_square, or swap_hw apply to a resized (side) "
@@ -532,7 +543,7 @@ std::expected<SpatialShape, std::string> PositionShape(const Instance& in, Spati
   if (ConstantFirst(in)) {
     length_ok = pixels > 0 && positions >= 1;
   } else if (SliceTable(in)) {
-    length_ok = pixels > 0 && pixels <= positions;
+    length_ok = pixels > 0 && pixels <= positions - offset;
   }
   if (!SpatialElements(shape) || std::cmp_not_equal(shape.channels, in.params.Int("channels")) ||
       !length_ok)
@@ -638,8 +649,8 @@ std::expected<SpatialValue, std::string> PositionSpatialEmit(SpatialFragment& f)
     const std::uint64_t e = format::Info(fmt.encoding).element_bits / 8;
     if (fmt.layout != format::Layout::kDense || format::Info(fmt.encoding).quantized || e == 0)
       return std::unexpected("a sliced position table is not dense");
-    const auto view =
-        b.View(table, ir::ShapeOf({c, hw, n}), {e, c * e, c * hw * e, c * hw * n * e}, 0);
+    const auto view = b.View(table, ir::ShapeOf({c, hw, n}), {e, c * e, c * hw * e, c * hw * n * e},
+                             static_cast<std::uint64_t>(f.instance.params.Int("offset")) * c * e);
     const auto sliced = NormScale(b, b.Cont(b.Permute(view, {1, 0, 2, 3})));  // [w*h, c, images]
     const auto planes = b.Reshape(sliced, ir::ShapeOf({shape->width, shape->height, c, n}));
     return SpatialValue{b.Add(b.Cont(f.input), planes), *shape};
@@ -777,7 +788,8 @@ std::expected<void, std::string> PositionSpatialReference(SpatialRefIO& io) {
     for (std::uint64_t img = 0; img < n; ++img)
       for (std::uint64_t ch = 0; ch < c; ++ch)
         for (std::uint64_t p_in = 0; p_in < hw; ++p_in) {
-          const std::uint64_t p = p_in + (hw * img);
+          const std::uint64_t p =
+              p_in + (hw * img) + static_cast<std::uint64_t>(io.instance.params.Int("offset"));
           const std::uint64_t at = p_in + (hw * (ch + (c * img)));
           io.output[at] = io.input[at] + table[ch + (c * p)];
         }
@@ -1004,7 +1016,7 @@ std::expected<void, std::string> MergeReference(SpatialRefIO& io) {
       for (std::uint64_t dy = 0; dy < k; ++dy)
         for (std::uint64_t dx = 0; dx < k; ++dx)
           for (std::uint64_t ch = 0; ch < c; ++ch) {
-            if (x * k + dx >= w || y * k + dy >= h) continue;
+            if ((x * k) + dx >= w || (y * k) + dy >= h) continue;
             const std::uint64_t channel =
                 unfold ? (ch * k * k) + (dy * k) + dx
                        : (((column ? (dx * k) + dy : (dy * k) + dx) * c) + ch);
@@ -1460,9 +1472,9 @@ std::expected<void, std::string> RopeReference(SpatialRefIO& io) {
     const float step = std::pow(base, -2.0F / static_cast<float>(dims));
     const std::uint64_t bias = io.instance.params.Flag("one_indexed") ? 1ULL : 0ULL;
     for (std::uint64_t t = 0; t < n; ++t) {
-      const float px_t = static_cast<float>((t % w) + bias);
+      const auto px_t = static_cast<float>((t % w) + bias);
       const std::uint64_t py_u = (t / w) + bias;
-      const float py_t = static_cast<float>(py_u);
+      const auto py_t = static_cast<float>(py_u);
       for (std::uint64_t head = 0; head < heads; ++head)
         for (std::uint64_t axis = 0; axis < 2; ++axis) {
           const float p = (axis == 0) ? px_t : py_t;
@@ -1962,8 +1974,8 @@ std::expected<SpatialValue, std::string> WindowEmit(SpatialFragment& f) {
       bot = nw_full > 0 ? b.Concat(bot, corner, 0) : corner;
     }
   }
-  ir::TensorId result =
-      (nh_full > 0 && rem_h > 0) ? b.Concat(top, bot, 1) : (nh_full > 0 ? top : bot);
+  ir::TensorId result = nh_full > 0 ? top : bot;
+  if (nh_full > 0 && rem_h > 0) result = b.Concat(top, bot, 1);
   return SpatialValue{result, *out};
 }
 std::expected<void, std::string> WindowReference(SpatialRefIO& io) {

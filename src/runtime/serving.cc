@@ -288,6 +288,23 @@ Status Server::Make(const config::ModelEntry& entry, const ModelSettings& settin
   // kind (its settings', from its stored spec). Every LLM uses one declared
   // backend route, with an execution envelope from its actual source/state
   // and automatic startup payment by default (Start).
+  if (settings.pair_encoder) {
+    if (!opened || !opened->target) return Error("missing pair encoder artifact");
+    auto assets = ReadChatAssets(*opened->target, entry);
+    if (!assets) return Error(assets.error());
+    auto bytes = tokenizer::Tokenizer::ConstructionBytes(assets->spec);
+    if (!bytes) return Error(bytes.error().ToString());
+    auto charge = serving_support::AdmitStartup(node_, *bytes, startup_cap_);
+    if (!charge) return Error(charge.error());
+    auto tokenizer = tokenizer::Tokenizer::Create(std::move(assets->spec));
+    if (!tokenizer) return Error(tokenizer.error().ToString());
+    if (!tokenizer->bos() || !tokenizer->eos()) return Error("missing pair framing tokens");
+    auto build = ComponentPipelineBuild(node_, roles_, entry, index,
+                                        {.startup_cap = startup_cap_, .reader = startup_reader_});
+    models_.push_back(std::make_unique<PairEncoder>(node_, entry, settings, index, std::move(build),
+                                                    std::move(*charge), std::move(*tokenizer)));
+    return {};
+  }
   if (!entry.composition) {
     switch (settings.pipeline) {
       case spec::PipelineKind::kLlm: {
@@ -919,10 +936,10 @@ Status Server::Start(bool snapshot) {
   }
   // Each model's stream and owner: its place among the registered.
   std::size_t enabled_idx = 0;
-  for (std::size_t i = 0; i < config_.models.size(); ++i) {
-    if (!config_.models[i].enabled) continue;
+  for (const auto& entry : config_.models) {
+    if (!entry.enabled) continue;
     const std::size_t before = models_.size();
-    if (auto r = Make(config_.models[i], settings[enabled_idx], static_cast<int>(models_.size()),
+    if (auto r = Make(entry, settings[enabled_idx], static_cast<int>(models_.size()),
                       std::move(opened_artifacts[enabled_idx]));
         !r) {
       return r;

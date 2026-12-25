@@ -6,7 +6,7 @@
 The native text front end (M3 and M3.5; plan.md, "Tokenizer and chat templates";
 D-067, D-088): byte-level BPE for the M3 models, raw UTF-8 BPE
 for GGUF and Hugging Face vocabularies, scored SentencePiece BPE from GGUF
-or standalone ModelProto files, native
+or standalone ModelProto files, Hugging Face SentencePiece Unigram, native
 family renderers for their chat templates and a bounded, sandboxed
 Jinja-subset interpreter for any other template, stop tokens, and greedy and
 seeded sampling. All of it is CPU code with no vendor types and builds in
@@ -119,6 +119,17 @@ fixtures retain llama.cpp `b29c606e`; new Llama 3.2 evidence uses the locked
    264 to 1666: emoji and symbols the GGUF types
    NORMAL) is accepted: no merge builds it, so BPE never produces
    it (as llama.cpp), and it decodes as its own text if sampled.
+
+**SentencePiece Unigram.** The XLM-R `tokenizer.json` pipeline reads the
+precompiled double-array character map. PrecompiledCharsmap uses the
+longest matching sequence as in SentencePiece (`sentencepiece`). Hugging
+Face `tokenizers` can normalize decomposed combining-mark sequences
+differently. We collapse ASCII space runs, strip trailing Unicode
+whitespace (including U+0085) and split on Metaspace markers. Viterbi chooses the highest
+scoring segmentation and merges consecutive unknown scalars. The model
+test checks nine inputs against Hugging Face tokenizers including CJK,
+combining marks and compatibility characters. Pair framing belongs to the
+classification backend. Unigram forced-span planning is unsupported.
 
 **Gemma 4 GGUF BPE.** `tokenizer.ggml.model = "gemma4"` selects raw
 UTF-8 BPE; its optional `tokenizer.ggml.pre` must also be `gemma4`.

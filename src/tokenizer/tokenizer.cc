@@ -152,6 +152,8 @@ struct Tokenizer::Impl {
   std::vector<bool> added_tokens;
   std::vector<bool> normalized_tokens;
   std::vector<float> scores;
+  std::optional<TokenId> unigram_unknown;
+  std::vector<std::uint8_t> charsmap;
   std::vector<bool> rstrip;
   bool add_space_prefix = false;
   bool remove_extra_whitespaces = false;
@@ -280,6 +282,7 @@ struct Tokenizer::Impl {
   std::expected<Blocks, Error> TraceBlocks(std::string_view text,
                                            std::span<const SpecialSpan> spans,
                                            SpecialTokens special, bool final_boundary) const {
+    if (unigram_unknown) return std::unexpected(Error{Rule::kUnsupported, "Unigram forced spans"});
     Blocks out;
     out.ends.reserve(text.size());
     std::size_t uncertain = text.size();
@@ -386,9 +389,7 @@ struct Tokenizer::Impl {
 
         const unsigned phase =
             pre_tokenizer == PreTokenizer::kSentencePiece && model_symbols.empty() ? 0U : 1U;
-        const auto policy = (special == SpecialTokens::kNone ||
-                             !(pre_tokenizer == PreTokenizer::kSentencePiece &&
-                               model_symbols.empty()))
+        const auto policy = (special == SpecialTokens::kNone || phase != 0)
                                 ? special
                                 : SpecialTokens::kUserDefinedOnly;
         std::size_t normal = 0;
@@ -638,12 +639,12 @@ struct Tokenizer::Impl {
       }
       const auto b = static_cast<unsigned char>(bytes[at]);
       std::size_t special_length = 0;
-      const auto frozen = MatchSpecial(
-          bytes, at,
-          (options.special == SpecialTokens::kNone || !model_symbols.empty())
-              ? options.special
-              : SpecialTokens::kUserDefinedOnly,
-          &special_length, model_symbols.empty() ? 0U : 1U);
+      const auto frozen =
+          MatchSpecial(bytes, at,
+                       (options.special == SpecialTokens::kNone || !model_symbols.empty())
+                           ? options.special
+                           : SpecialTokens::kUserDefinedOnly,
+                       &special_length, model_symbols.empty() ? 0U : 1U);
       const std::uint32_t length =
           frozen >= 0 ? static_cast<std::uint32_t>(special_length) : LeadByteWidth(b);
       const auto index = static_cast<std::uint32_t>(symbols.size());
@@ -774,11 +775,113 @@ struct Tokenizer::Impl {
     return {};
   }
 
+  // Little-endian Darts double-array units in SentencePiece's precompiled map.
+  std::uint32_t Unit(std::size_t index) const {
+    const auto i = index * 4;
+    return charsmap[i] | (std::uint32_t{charsmap[i + 1]} << 8U) |
+           (std::uint32_t{charsmap[i + 2]} << 16U) | (std::uint32_t{charsmap[i + 3]} << 24U);
+  }
+  double unknown_score = 0;
+  std::expected<void, Error> EncodeUnigram(TokenId unknown, std::string_view text,
+                                           const EncodeOptions& options, std::vector<TokenId>& out,
+                                           std::size_t base) const {
+    const auto offset = [](std::uint32_t unit) { return (unit >> 10U) << ((unit & 512U) >> 6U); };
+    const auto units = Unit(0) / 4;
+    const auto pool = std::string_view(reinterpret_cast<const char*>(charsmap.data()) + 4 + Unit(0),
+                                       charsmap.size() - 4 - Unit(0));
+    std::string normalized;
+    const auto width = [](char first) {
+      auto c = static_cast<unsigned char>(first);
+      if (c < 128) return 1U;
+      if (c < 224) return 2U;
+      return c < 240 ? 3U : 4U;
+    };
+    while (!text.empty()) {
+      if (!base::Pulse())
+        return std::unexpected(Error{Rule::kCancelled, "normalization cancelled"});
+      std::size_t used = width(text.front());
+      auto replacement = text.substr(0, used);
+      auto node = offset(Unit(1));
+      for (std::size_t j = 0; j < text.size() && j < kMaxTokenBytes; ++j) {
+        const auto byte = static_cast<unsigned char>(text[j]);
+        node ^= byte;
+        if (!byte || node >= units) break;
+        const auto unit = Unit(node + 1);
+        if ((unit & 0x800000ffU) != byte) break;
+        node ^= offset(unit);
+        if ((unit & 256U) == 0) continue;
+        if (node >= units) return std::unexpected(Error{Rule::kFormat, "invalid charsmap leaf"});
+        const auto pos = Unit(node + 1) & 0x7fffffffU;
+        if (pos >= pool.size())
+          return std::unexpected(Error{Rule::kFormat, "invalid charsmap offset"});
+        const auto value = pool.substr(pos, 64);
+        const auto end = value.find('\0');
+        if (end == std::string_view::npos || end > 16 * (j + 1) ||
+            (j + 1 < text.size() && (static_cast<unsigned char>(text[j + 1]) & 192U) == 128U))
+          return std::unexpected(Error{Rule::kFormat, "invalid charsmap expansion"});
+        replacement = value.substr(0, end);
+        used = j + 1;
+      }
+      for (char ch : replacement) {
+        if (ch == ' ' && !normalized.empty() && normalized.back() == ' ') continue;
+        normalized += ch;
+      }
+      text.remove_prefix(used);
+    }
+    std::vector<char32_t> scalars;
+    if (auto valid = unicode::DecodeUtf8(normalized, scalars); !valid) return valid;
+    while (!scalars.empty() && unicode::IsWhiteSpace(scalars.back())) scalars.pop_back();
+    if (scalars.empty()) return {};
+    std::string marked;
+    if (!options.continuation && scalars.front() != U' ' && scalars.front() != U'▁') marked += "▁";
+    for (char32_t cp : scalars) unicode::AppendUtf8(cp == U' ' ? U'▁' : cp, marked);
+    // Viterbi over UTF-8 boundaries. A single unknown scalar is admitted
+    // only where no single-scalar piece exists. Fuse adjacent unknowns.
+    struct Path {
+      double score = 0;
+      std::size_t previous = 0;
+      TokenId id = -1;
+    };
+    std::vector<Path> best(marked.size() + 1);
+    const std::string_view input(marked);
+    for (std::size_t i = 0; i < input.size();) {
+      if (!base::Pulse()) return std::unexpected(Error{Rule::kCancelled, "Unigram cancelled"});
+      const auto next = i + width(input[i]);
+      auto relax = [&](std::size_t end, TokenId id, double score) {
+        auto& dest = best[end];
+        const auto candidate = best[i].score + score;
+        if (dest.id < 0 || candidate > dest.score) dest = {candidate, i, id};
+      };
+      bool single = false;
+      for (auto j = next; j <= input.size() && j - i <= longest;) {
+        const auto found = by_text.find(input.substr(i, j - i));
+        if (found != by_text.end() &&
+            kinds[static_cast<std::size_t>(found->second)] == TokenKind::kNormal) {
+          relax(j, found->second, scores[static_cast<std::size_t>(found->second)]);
+          if (j == next) single = true;
+        }
+        if (j == input.size() || input.substr(j).starts_with("▁")) break;
+        j += width(input[j]);
+      }
+      if (!single) relax(next, unknown, unknown_score);
+      i = next;
+    }
+    const auto first = out.size();
+    for (auto j = input.size(); j > 0; j = best[j].previous) {
+      auto id = best[j].id;
+      if (id == unknown && out.size() > first && out.back() == id) continue;
+      if (auto result = Emit(id, options, out, base); !result) return result;
+    }
+    std::ranges::reverse(std::span(out).subspan(first));
+    return {};
+  }
+
   // Encodes a whole fragment; generic expressions may join across spaces.
   std::expected<void, Error> EncodeFragment(std::string_view text, const EncodeOptions& options,
                                             std::vector<TokenId>& out, std::size_t base,
                                             RegexBudget& budget) const {
     if (pre_tokenizer == PreTokenizer::kSentencePiece) {
+      if (unigram_unknown) return EncodeUnigram(*unigram_unknown, text, options, out, base);
       return EncodeSentencePiece(text, options, out, base);
     }
     if (!base::Pulse())
@@ -931,7 +1034,7 @@ struct Tokenizer::Impl {
 
   std::uint64_t OutputTokensBound(std::size_t n, bool source) const {
     const auto limit = std::numeric_limits<std::uint64_t>::max();
-    const auto bytes = n == limit ? limit : Times(n + 1, 16);
+    const auto bytes = n == limit ? limit : Times(n + 1, unigram_unknown ? 18 : 16);
     std::uint64_t wrappers = 0;
     if (source) {
       wrappers = has_post_processor
@@ -1105,7 +1208,7 @@ std::expected<std::uint64_t, Error> Tokenizer::ConstructionBytes(const Tokenizer
       !add(spec.kinds.capacity(), sizeof(TokenKind)) || !add(spec.model_tokens.capacity(), 1) ||
       !add(spec.model_symbols.capacity(), 1) || !add(spec.added_tokens.capacity(), 1) ||
       !add(spec.normalized_tokens.capacity(), 1) || !add(spec.scores.capacity(), sizeof(float)) ||
-      !add(spec.rstrip.capacity(), 1) ||
+      !add(spec.charsmap.capacity(), 1) || !add(spec.rstrip.capacity(), 1) ||
       !add(spec.merges.capacity(), sizeof(std::pair<std::string, std::string>)) ||
       !add(spec.tokens.size(), sizeof(std::string) + 192) || !add(spec.merges.size(), 192))
     return fail();
@@ -1198,6 +1301,15 @@ std::expected<Tokenizer, Error> Tokenizer::Create(TokenizerSpec spec) {
   impl->added_tokens = std::move(spec.added_tokens);
   impl->normalized_tokens = std::move(spec.normalized_tokens);
   impl->scores = std::move(spec.scores);
+  if (spec.unigram_unknown) {
+    impl->unigram_unknown = spec.unigram_unknown;
+    impl->charsmap = std::move(spec.charsmap);
+    if (!spm || *impl->unigram_unknown < 0 || std::cmp_greater_equal(*impl->unigram_unknown, n) ||
+        impl->charsmap.size() < 9 || impl->Unit(0) < 4 || impl->Unit(0) % 4 != 0 ||
+        impl->Unit(0) > impl->charsmap.size() - 5 || impl->charsmap.back() != 0)
+      return fail(Rule::kFormat, "invalid Unigram specification or charsmap");
+    impl->unknown_score = static_cast<double>(*std::ranges::min_element(impl->scores)) - 10;
+  }
   impl->rstrip = std::move(spec.rstrip);
   impl->add_space_prefix = spec.add_space_prefix;
   impl->remove_extra_whitespaces = spec.remove_extra_whitespaces;
@@ -1375,6 +1487,7 @@ std::expected<Tokenizer, Error> Tokenizer::Create(TokenizerSpec spec) {
       impl->byte_text[b][3] = hex[b >> 4U];
       impl->byte_text[b][4] = hex[b & 15U];
     }
+    if (impl->unigram_unknown) continue;
     const auto it = impl->by_text.find(impl->byte_text[b]);
     // Byte-BPE valid-UTF-8 vocabularies (e.g. TriLM's 243-byte vocabulary)
     // may omit the 13 bytes that can never appear in valid UTF-8 (0xC0, 0xC1,
@@ -1474,6 +1587,7 @@ std::uint64_t Tokenizer::WorkingBytes(std::string_view text) const {
 std::uint64_t Tokenizer::WorkingBytes(std::size_t n) const {
   const auto limit = std::numeric_limits<std::uint64_t>::max();
   if (n == limit) return limit;
+  if (impl_->unigram_unknown) return Times(n + 1, 1536);
   const auto bytes = Times(n + 1, impl_->normalization == Normalization::kNfc ? 4 : 1);
   auto bound = Times(bytes, impl_->unused_model_tokens ? 128 : kEncodeBytesPerInputByte);
   const auto scratch =

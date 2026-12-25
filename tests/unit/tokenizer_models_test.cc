@@ -50,6 +50,59 @@ using llmp::test_support::LoadJson;
 using llmp::test_support::ModelsDir;
 using llmp::test_support::ReadFile;
 using tok::TokenId;
+// An identity Darts table with a single empty root. The highest individual
+// score (▁ab) loses to the path ▁a + bc. Neither a greedy search nor a BPE
+// merge order reproduces the Unigram optimum.
+TEST(Unigram, ViterbiUnknownRunsAndMalformedMaps) {
+  tok::TokenizerSpec spec;
+  spec.pre_tokenizer = tok::PreTokenizer::kSentencePiece;
+  spec.unigram_unknown = 0;
+  spec.charsmap = {4, 0, 0, 0, 0, 0, 0, 0, 0};
+  spec.remove_extra_whitespaces = true;
+  spec.add_space_prefix = true;
+  spec.tokens = {"<unk>", "▁", "▁a", "▁ab", "bc", "c"};
+  spec.kinds.assign(spec.tokens.size(), tok::TokenKind::kNormal);
+  spec.kinds.front() = tok::TokenKind::kControl;
+  spec.scores = {0, -5, -2, -1, -2, -8};
+  auto encoder = tok::Tokenizer::Create(spec);
+  ASSERT_TRUE(encoder) << encoder.error().ToString();
+  std::vector<TokenId> ids;
+  ASSERT_TRUE(encoder->Encode("abc??", {}, ids));
+  EXPECT_EQ(ids, (std::vector<TokenId>{2, 4, 0}));
+  ids.clear();
+  EXPECT_FALSE(encoder->Encode("abc", {.max_tokens = 1}, ids));
+  auto damaged = spec;
+  damaged.charsmap.front() = 8;
+  EXPECT_FALSE(tok::Tokenizer::Create(std::move(damaged)));
+  spec.unigram_unknown = 99;
+  EXPECT_FALSE(tok::Tokenizer::Create(std::move(spec)));
+}
+// Reference ids from Hugging Face tokenizers, llmp-hf-reference:20261207.
+TEST(TokenizerModels, XlmRobertaUnigram) {
+  const auto bytes =
+      ReadFile(ModelsDir() + "/models/BAAI/bge-reranker-v2-m3@953dc6f6/tokenizer.json");
+  if (!bytes) GTEST_SKIP() << "BGE tokenizer not staged";
+  auto spec = tok::ReadHfTokenizer(*bytes);
+  ASSERT_TRUE(spec) << spec.error().ToString();
+  auto tokenizer = tok::Tokenizer::Create(std::move(*spec));
+  ASSERT_TRUE(tokenizer) << tokenizer.error().ToString();
+  const auto check = [&](std::string_view input, const std::vector<TokenId>& expected) {
+    std::vector<TokenId> ids;
+    auto result =
+        tokenizer->Encode(input, {.special = tok::SpecialTokens::kParse, .add_bos_eos = true}, ids);
+    ASSERT_TRUE(result) << result.error().ToString();
+    EXPECT_EQ(ids, expected) << input;
+  };
+  check("What is the capital of China?", {0, 4865, 83, 70, 10323, 111, 9098, 32, 2});
+  check("Beijing is the capital of China.", {0, 134288, 83, 70, 10323, 111, 9098, 5, 2});
+  check("The sun is a star.", {0, 581, 4262, 83, 10, 6057, 5, 2});
+  check("Shanghai is a large city in China.", {0, 128291, 83, 10, 21334, 26349, 23, 9098, 5, 2});
+  check("  Ａ  北京\tcafé\n", {0, 62, 6, 8732, 26216, 2});
+  check("e\u0301 a\U0010ffff\U0010fffe", {0, 393, 10, 3, 2});
+  check("<mask> hello", {0, 250001, 33600, 31, 2});
+  check("Hi\n\nworld", {0, 2673, 8999, 2});
+  check("ﬁ Ｂ ３ ㍿", {0, 809, 335, 138, 6, 93743, 2});
+}
 
 std::string Sha256(std::string_view bytes) {
   llmp::base::Sha256 h;
@@ -380,7 +433,9 @@ TEST(Vocabularies, SpecialTokensCannotSplitDifferently) {
         }
         const auto uniform = [](std::string_view text) {
           const auto first = static_cast<unsigned char>(text.front());
-          const std::size_t width = first < 0x80 ? 1 : first < 0xE0 ? 2 : first < 0xF0 ? 3 : 4;
+          const std::size_t width = 1U + static_cast<unsigned>(first >= 0x80) +
+                                    static_cast<unsigned>(first >= 0xE0) +
+                                    static_cast<unsigned>(first >= 0xF0);
           for (std::size_t i = width; i < text.size(); i += width)
             if (text.substr(i, width) != text.substr(0, width)) return false;
           return true;

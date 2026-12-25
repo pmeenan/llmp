@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 llmpalooza contributors
 // SPDX-License-Identifier: Apache-2.0
 
-// Native byte-level BPE, raw UTF-8 BPE and scored SentencePiece BPE
+// Native byte-level BPE, raw UTF-8 BPE and scored SentencePiece BPE and Unigram
 // tokenization (D-067, D-088). It encodes text
 // to token IDs and decodes them back, from a vocabulary that a loader
 // (gguf.h, hf.h, sentencepiece.h) reads from untrusted model files, validated when the
@@ -104,6 +104,10 @@ struct TokenizerSpec {
   bool raw_bpe_split_newlines = true;    // GGUF raw BPE; HF may merge across newlines
   // Classic SentencePiece uses token scores, rather than a merge list.
   std::vector<float> scores;
+  // Present for Unigram. The precompiled normalization map starts with
+  // a little-endian trie size in bytes, followed by units and a string pool.
+  std::optional<TokenId> unigram_unknown;
+  std::vector<std::uint8_t> charsmap;
   bool add_space_prefix = false;
   bool remove_extra_whitespaces = false;  // SentencePiece identity-map trim/collapse
   std::vector<bool> rstrip;               // optional per-special ASCII whitespace stripping

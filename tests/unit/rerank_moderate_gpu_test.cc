@@ -26,6 +26,96 @@ struct LocalExchange final : api::Exchange {
   bool live = true;
   bool Continue() override { return live; }
 };
+TEST(ClassificationGpu, PairEncoder) {
+  config::NodeConfig config;
+  config::RuntimeRoles roles;
+  roles.installed = test_support::V1Store();
+  auto add = [&](std::string name, std::string id) {
+    config::ModelEntry entry;
+    entry.name = std::move(name);
+    entry.artifact = std::move(id);
+    entry.overrides["context"] = std::int64_t{64};
+    entry.overrides["max_slots"] = std::int64_t{4};
+    config.models.push_back(std::move(entry));
+  };
+  add("pair", "e00db6b5d72c4f32e35de18c283168a27529428db3dab7caad6442ceb8808d3f");
+  for (const auto& m : config.models)
+    if (!std::filesystem::exists(std::filesystem::path(roles.installed) /
+                                 m.artifact.value_or("missing")))
+      GTEST_SKIP() << "missing " << m.name << " in " << roles.installed;
+  std::string root = ::testing::TempDir() + "llmp-classify-XXXXXX";
+  ASSERT_NE(mkdtemp(root.data()), nullptr);
+  struct Cleanup {
+    std::string path;
+    explicit Cleanup(std::string dir) : path(std::move(dir)) {}
+    Cleanup(const Cleanup&) = delete;
+    Cleanup(Cleanup&&) = delete;
+    Cleanup& operator=(const Cleanup&) = delete;
+    Cleanup& operator=(Cleanup&&) = delete;
+    ~Cleanup() {
+      std::error_code ec;
+      std::filesystem::remove_all(path, ec);
+    }
+  } cleanup{root};
+  roles.spill = root + "/spill";
+  roles.state = root + "/state";
+  for (const auto& dir : {roles.spill, roles.state}) {
+    std::filesystem::create_directory(dir);
+    std::filesystem::permissions(dir, std::filesystem::perms::owner_all);
+  }
+  ServingOptions options;
+  options.diagnostic_budget_cap_bytes = 48ULL << 30;
+  Server server(config, roles, options, stderr);
+  auto started = server.Start(false);
+  ASSERT_TRUE(started) << started.error();
+  service_detail::NodeBackend backend(server, config, std::make_shared<RequestMemory>(1ULL << 28),
+                                      stderr);
+  LocalExchange first;
+  LocalExchange second;
+  api::RerankRequest request;
+  request.model = "pair";
+  request.query = "What is the capital of China?";
+  request.documents = {"Beijing is the capital of China.", "The sun is a star.",
+                       "Shanghai is a large city in China."};
+  ASSERT_EQ(backend.RerankBatchCapacity("pair"), 4U);
+  ASSERT_TRUE(backend.Models().front().rerank);
+  auto result = backend.Rerank(request, first);
+  ASSERT_TRUE(result) << result.error().message;
+  ASSERT_EQ(result->scores.size(), 3U);
+  EXPECT_EQ(result->prompt_tokens, 54U);
+  // Independent Transformers FP32 scores in docs/model-support.md.
+  EXPECT_NEAR(result->scores[0], 0.9998223186, 0.001);
+  EXPECT_NEAR(result->scores[1], 0.0000162625, 0.001);
+  EXPECT_NEAR(result->scores[2], 0.4141025841, 0.001);
+  api::RerankRequest extra = request;
+  extra.documents = {request.documents.back()};
+  const std::array<const api::RerankRequest*, 2> requests{&request, &extra};
+  const std::array<api::Exchange*, 2> exchanges{&first, &second};
+  auto joined = backend.RerankBatch(requests, exchanges);
+  ASSERT_TRUE(joined[0]) << joined[0].error().message;
+  ASSERT_TRUE(joined[1]) << joined[1].error().message;
+  EXPECT_NEAR(joined[1]->scores.front(), 0.4141025841, 0.001);
+  first.cancel_prefill = true;
+  auto partial = backend.RerankBatch(requests, exchanges);
+  ASSERT_FALSE(partial[0]);
+  EXPECT_EQ(partial[0].error().status, 499);
+  ASSERT_TRUE(partial[1]) << partial[1].error().message;
+  first.cancel_prefill = false;
+  std::string text;
+  for (int i = 0; i < 100; ++i) text += " tea";
+  extra.documents = {text};
+  ASSERT_FALSE(backend.Rerank(extra, second));
+  for (auto direction : {api::Truncation::kStart, api::Truncation::kEnd}) {
+    extra.truncate = direction;
+    auto clipped = backend.Rerank(extra, second);
+    ASSERT_TRUE(clipped) << clipped.error().message;
+    EXPECT_EQ(clipped->prompt_tokens, 64U);
+    extra.query.swap(text);
+    EXPECT_FALSE(backend.Rerank(extra, second));
+    extra.query.swap(text);
+  }
+}
+
 TEST(ClassificationGpu, Native) {
   config::NodeConfig config;
   config::RuntimeRoles roles;

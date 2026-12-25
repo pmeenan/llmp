@@ -76,8 +76,7 @@ std::vector<api::ModelInfo> NodeBackend::Models() const {
   const std::string_view effective_default = ResolveModelName("");
   for (const config::ModelEntry& entry : config_.models) {
     if (!entry.enabled) continue;
-    const std::string artifact_id =
-        entry.artifact ? *entry.artifact : (entry.composition ? *entry.composition : std::string());
+    const std::string artifact_id = entry.artifact.value_or(entry.composition.value_or(""));
     Served* m = server_.Find(entry.name);
     if (m != nullptr && m->llm()) {
       const auto& l = static_cast<Llm&>(*m);
@@ -168,6 +167,11 @@ std::vector<api::ModelInfo> NodeBackend::Models() const {
         info.speech_sample_rate = speech->sample_rate();
         info.max_slots =
             static_cast<std::uint32_t>(std::max<std::size_t>(speech->batch_capacity(), 1));
+      }
+      if (const auto* pair = dynamic_cast<const PairEncoder*>(m)) {
+        info.rerank = true;
+        info.context = pair->settings().context.value;
+        info.max_slots = pair->settings().max_slots.value;
       }
       const auto* emb = m != nullptr ? dynamic_cast<const EmbeddingModel*>(m) : nullptr;
       if (emb != nullptr) {
@@ -1082,9 +1086,10 @@ std::vector<std::expected<api::SystemOneResult, api::Error>> NodeBackend::Decide
     std::vector<const api::SystemOneRequest*> batch;
     std::vector<const LlmDecisionModel::PreparedRequest*> records;
     for (const auto i : live) {
-      if (!prepared[i]) continue;
+      const auto& record = prepared[i];
+      if (!record) continue;
       batch.push_back(requests[i]);
-      records.push_back(&*prepared[i]);
+      records.push_back(&*record);
     }
     const auto go_on = [&] {
       return std::ranges::any_of(live, [&](std::size_t i) { return exchanges[i]->Continue(); });
@@ -1113,10 +1118,10 @@ std::vector<std::expected<api::SystemOneResult, api::Error>> NodeBackend::Decide
     }
     return out;
   }
-  for (std::size_t i = 0; i < requests.size(); ++i) {
-    if (requests[i]->decision_attention_layout) {
+  for (const auto* request : requests) {
+    if (request->decision_attention_layout) {
       Say(log_, std::format("model '{}': ignoring unsupported decision_attention_layout '{}'",
-                            model, *requests[i]->decision_attention_layout));
+                            model, *request->decision_attention_layout));
     }
   }
   std::uint64_t swap_bytes = 0;
@@ -1405,9 +1410,9 @@ std::vector<std::expected<api::EmbeddingResult, api::Error>> NodeBackend::EmbedB
     vectors = emb->EmbedTokens(all_seqs, all_dims, {}, normalize, active);
   if (!vectors) {
     std::optional<api::Error> hung;
-    if (server_.node().TakeHangCancelled())
+    if (server_.node().TakeHangCancelled()) {
       hung = RecoverFromHang(*m, std::format("{}'s embedding request", m->name()));
-    else if (emb->token_rows() && vectors.error().status == 500) {
+    } else if (emb->token_rows() && vectors.error().status == 500) {
       if (auto recovered = emb->RecoverInPlace(); !recovered)
         hung = Failure(500, std::format("embedding recovery failed: {}", recovered.error()));
     }

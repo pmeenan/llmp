@@ -17,6 +17,7 @@
 #include <filesystem>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <variant>
 
 #include "components/spatial.h"
@@ -124,8 +125,8 @@ TEST(VisionMapping, Glm5SyntheticImageAndTemporalForward) {
         values[j] = static_cast<float>(static_cast<int>(j % 19) - 8) / 32.0F;
       ASSERT_TRUE(exec->BindValues(w.tensor, values));
     }
-    std::vector<float> pixels(112 * 112 * 3 * frames, 0.3F);
-    if (frames == 2) std::fill(pixels.begin() + 112 * 112 * 3, pixels.end(), 0.7F);
+    std::vector<float> pixels(112ULL * 112 * 3 * frames, 0.3F);
+    if (frames == 2) std::fill(pixels.begin() + (112L * 112 * 3), pixels.end(), 0.7F);
     ASSERT_TRUE(exec->BindValues(graph->graph().inputs()[0], pixels));
     auto ran = exec->Run();
     ASSERT_TRUE(ran) << ran.error().detail;
@@ -191,7 +192,7 @@ TEST(VisionMapping, DeepSeek1214Exl3Tower) {
   EXPECT_EQ(shape->width * shape->height, 274U);
   auto partial = llmp::components::InferSpatialStage(plan->spec, {686, 700, 3, 1});
   ASSERT_TRUE(partial) << partial.error();
-  EXPECT_EQ(partial->height, 17U * 18U + 2U);
+  EXPECT_EQ(partial->height, (17U * 18U) + 2U);
 }
 
 TEST(VisionMapping, DeepSeek1214GgufTower) {
@@ -212,7 +213,7 @@ TEST(VisionMapping, DeepSeek1214GgufTower) {
   EXPECT_EQ(shape->width * shape->height, 274U);
   auto partial = llmp::components::InferSpatialStage(plan->spec, {686, 700, 3, 1});
   ASSERT_TRUE(partial) << partial.error();
-  EXPECT_EQ(partial->height, 17U * 18U + 2U);
+  EXPECT_EQ(partial->height, (17U * 18U) + 2U);
 }
 
 TEST(VisionMapping, Gemma3MmprojPlansOneEncoderStage) {
@@ -274,7 +275,8 @@ TEST(VisionMapping, Gemma3MmprojPlansOneEncoderStage) {
           prefix, tables, owners, payment,
           {.links = prefix.stages.front().links, .reference_buffers = false});
       if (!partial) {
-        std::size_t at = n - 1, seen = 0;
+        std::size_t at = n - 1;
+        std::size_t seen = 0;
         std::string kind;
         for (const auto& layer : stage.layers)
           for (const auto& c : layer.components)
@@ -307,7 +309,7 @@ TEST(VisionMapping, Gemma4MmprojPlansADynamicEncoderStage) {
   auto expanded = im::ExpandStageRecipe(*mapping->stage_recipe, {}, 512ULL << 20U, source->metadata,
                                         source->tensors, source->container);
   ASSERT_TRUE(expanded) << expanded.error();
-  EXPECT_EQ(source->tensors.size(), 27U * 13U + 5U);
+  EXPECT_EQ(source->tensors.size(), (27U * 13U) + 5U);
   EXPECT_EQ(expanded->tensors.size(), source->tensors.size());
   auto plan = im::PlanSpatialComponent(*source, *mapping);
   ASSERT_TRUE(plan) << plan.error().reason;
@@ -373,7 +375,9 @@ TEST(VisionMapping, AGemma4TowerWithClampScalarsPlansItsClampsAndNoStandardizati
     auto plan = im::PlanSpatialComponent(*source, *mapping);
     ASSERT_TRUE(plan) << plan.error().reason;
     const auto& stage = plan->spec.stages.front();
-    std::size_t clipped = 0, projections = 0, standardized = 0;
+    std::size_t clipped = 0;
+    std::size_t projections = 0;
+    std::size_t standardized = 0;
     for (const auto& layer : stage.layers)
       for (const auto& c : layer.components) {
         if (c.kind == "standardize.channel") ++standardized;
@@ -418,7 +422,7 @@ TEST(VisionMapping, Qwen3vlMmprojPlansADynamicEncoderStage) {
   auto expanded = im::ExpandStageRecipe(*mapping->stage_recipe, {}, 512ULL << 20U, source->metadata,
                                         source->tensors, source->container);
   ASSERT_TRUE(expanded) << expanded.error();
-  EXPECT_EQ(source->tensors.size(), 27U * 12U + 10U);
+  EXPECT_EQ(source->tensors.size(), (27U * 12U) + 10U);
   EXPECT_EQ(expanded->tensors.size(), source->tensors.size());
   auto plan = im::PlanSpatialComponent(*source, *mapping);
   ASSERT_TRUE(plan) << plan.error().reason;
@@ -482,8 +486,7 @@ TEST(VisionMapping, AQwen3vlTowerWithDeepStackIsRefused) {
   source->tensors.push_back(layer);
   auto plan = im::PlanSpatialComponent(*source, *mapping);
   ASSERT_FALSE(plan) << "a tower with a DeepStack layer was planned";
-  std::printf("refused: %.*s\n", static_cast<int>(plan.error().reason.size()),
-              plan.error().reason.data());
+  EXPECT_FALSE(plan.error().reason.empty());
 }
 
 TEST(VisionMapping, PixtralMmprojPlansADynamicEncoderStage) {
@@ -728,6 +731,38 @@ TEST(VisionMapping, Qwen4GgufMmprojPlansAndBounds) {
   }
 }
 
+TEST(VisionMapping, XlmRobertaClassifier) {
+  namespace comp = llmp::components;
+  const std::filesystem::path dir =
+      "/mnt/llm/checkpoints/hf/BAAI/"
+      "bge-reranker-v2-m3@953dc6f6f85a1b2dbfca4c34a2796e7dde08d41e";
+  if (!std::filesystem::exists(dir / "config.json")) GTEST_SKIP() << "requires archived XLM-R";
+  auto source = im::ReadCheckpoint(dir);
+  ASSERT_TRUE(source) << source.error().reason;
+  const auto* mapping = im::FindImportMapping(source->container, source->architecture, "rerank");
+  ASSERT_NE(mapping, nullptr) << source->architecture;
+  auto plan = im::PlanSpatialComponent(*source, *mapping);
+  ASSERT_TRUE(plan) << plan.error().ToString();
+  auto codes = comp::SpatialStageCodesInput(plan->spec);
+  if (!codes) FAIL() << "missing row bounds";
+  EXPECT_EQ(codes->codebooks, 1U);
+  EXPECT_EQ(codes->entries, 250002U);
+  const auto& stage = plan->spec.stages.front();
+  const std::array<std::span<const comp::BoundTensor>, 1> tables{plan->canonical.tensors};
+  const std::array owners{comp::SpatialOwner{0, {1, 18, 1, 1}},
+                          comp::SpatialOwner{1, {1, 17, 1, 1}}};
+  const comp::SpatialPayment payment{[](std::uint64_t) { return true; }, [](std::uint64_t) {}};
+  auto graph = comp::BuildSpatialStep(plan->spec, tables, owners, payment,
+                                      {.links = stage.links,
+                                       .reference_buffers = false,
+                                       .input_encoding = llmp::format::Encoding::kI32,
+                                       .exports = stage.exports});
+  ASSERT_TRUE(graph) << graph.error();
+  ASSERT_EQ(graph->outputs().size(), 2U);
+  EXPECT_EQ(graph->outputs()[0].shape, (comp::SpatialShape{1, 1, 1, 1}));
+  EXPECT_EQ(graph->outputs()[1].shape, graph->outputs()[0].shape);
+}
+
 TEST(VisionMapping, SiglipText) {
   namespace comp = llmp::components;
   const std::filesystem::path dir =
@@ -965,6 +1000,11 @@ TEST(VisionMapping, Qwen4Exl3VisionShardPlansQwen3VlMergerStage) {
   std::filesystem::remove_all(tmp, ec);
   ASSERT_TRUE(std::filesystem::create_directories(tmp, ec)) << ec.message();
   struct Cleanup {
+    explicit Cleanup(std::filesystem::path p) : path(std::move(p)) {}
+    Cleanup(const Cleanup&) = delete;
+    Cleanup(Cleanup&&) = delete;
+    Cleanup& operator=(const Cleanup&) = delete;
+    Cleanup& operator=(Cleanup&&) = delete;
     std::filesystem::path path;
     ~Cleanup() {
       std::error_code ignored;
@@ -1012,7 +1052,7 @@ TEST(VisionMapping, Qwen4Exl3VisionShardPlansQwen3VlMergerStage) {
 }
 
 TEST(VisionMapping, SyntheticQwen4MoeVisionSafetensorsMlxAndDeepstackRefusal) {
-  auto make_source = [](std::string container, std::string prefix, bool channel_last_patch,
+  auto make_source = [](std::string container, const std::string& prefix, bool channel_last_patch,
                         bool with_deepstack) {
     im::Checkpoint c;
     c.container = std::move(container);
@@ -1147,19 +1187,16 @@ TEST(VisionMapping, SyntheticQwen4MoeVisionSafetensorsMlxAndDeepstackRefusal) {
     auto make_exl3_source = [&]() {
       im::Checkpoint c = make_source("exl3", "model.visual.", false, /*with_deepstack=*/false);
       // Replace linear weights with split q/k/v + .trellis placeholders.
-      c.tensors.erase(std::remove_if(c.tensors.begin(), c.tensors.end(),
-                                     [](const im::Tensor& t) {
-                                       return t.name.ends_with(".attn.qkv.weight") ||
-                                              t.name.ends_with(".attn.qkv.bias") ||
-                                              t.name.ends_with(".attn.proj.weight") ||
-                                              t.name.ends_with(".mlp.linear_fc1.weight") ||
-                                              t.name.ends_with(".mlp.linear_fc2.weight") ||
-                                              t.name.ends_with(".merger.linear_fc1.weight") ||
-                                              t.name.ends_with(".merger.linear_fc2.weight");
-                                     }),
-                      c.tensors.end());
+      std::erase_if(c.tensors, [](const im::Tensor& t) {
+        return t.name.ends_with(".attn.qkv.weight") || t.name.ends_with(".attn.qkv.bias") ||
+               t.name.ends_with(".attn.proj.weight") ||
+               t.name.ends_with(".mlp.linear_fc1.weight") ||
+               t.name.ends_with(".mlp.linear_fc2.weight") ||
+               t.name.ends_with(".merger.linear_fc1.weight") ||
+               t.name.ends_with(".merger.linear_fc2.weight");
+      });
       std::uint64_t off = 1ULL << 20U;
-      auto add_exl3 = [&](std::string stem, std::uint64_t rows, std::uint64_t cols,
+      auto add_exl3 = [&](const std::string& stem, std::uint64_t rows, std::uint64_t cols,
                           bool add_conflicting_mul1) {
         llmp::format::TensorFormat fmt{};
         fmt.encoding = llmp::format::Encoding::kExl3Trellis;
@@ -1241,11 +1278,9 @@ TEST(VisionMapping, SyntheticQwen4MoeVisionSafetensorsMlxAndDeepstackRefusal) {
 
     // Missing .svh must be refused.
     auto missing_svh = valid;
-    missing_svh.tensors.erase(
-        std::remove_if(
-            missing_svh.tensors.begin(), missing_svh.tensors.end(),
-            [](const im::Tensor& t) { return t.name == "model.visual.blocks.0.attn.q_proj.svh"; }),
-        missing_svh.tensors.end());
+    std::erase_if(missing_svh.tensors, [](const im::Tensor& t) {
+      return t.name == "model.visual.blocks.0.attn.q_proj.svh";
+    });
     EXPECT_FALSE(im::PlanSpatialComponent(missing_svh, *exl3_mapping));
   }
 }

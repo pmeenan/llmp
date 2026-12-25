@@ -165,6 +165,7 @@ struct ArtifactFacts {
   std::uint32_t vocabulary = 0;
   std::vector<spec::SourceValue> policy_gates;
   bool composition = false;
+  bool pair_encoder = false;
   // The checkpoint's trained context (GGUF <architecture>.context_length,
   // config.json max_position_embeddings, or a rope-scaled original), and
   // where it came from.
@@ -366,7 +367,7 @@ struct ChatAssets {
   std::optional<std::string> chat_template;  // none: the model has no chat turns
   // Populated when assets were loaded from a Tekken v15 `tekken.json` with
   // `model_settings_builder` (no `chat_template.jinja` shipped).
-  std::optional<tokenizer::TekkenModelSettings> tekken_settings{};
+  std::optional<tokenizer::TekkenModelSettings> tekken_settings;
   std::string from;  // where they came from, for messages
 };
 std::expected<ChatAssets, std::string> ReadChatAssets(const artifact::Artifact& target,
@@ -413,6 +414,7 @@ struct ModelSettings {
   std::string architecture;  // empty for a composition
   std::string container;
   bool composition = false;
+  bool pair_encoder = false;
   // The serving adapter's kind (a composition's: its stored spec's, the
   // image pipeline when it stores none).
   spec::PipelineKind pipeline = spec::PipelineKind::kLlm;

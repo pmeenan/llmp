@@ -25,6 +25,10 @@
 // the shared single-input postprocessor (the Gemma 2/3 HF pipelines).
 // Model membership remains independent of added-token matching metadata.
 //
+// SentencePiece Unigram accepts the XLM-R pipeline with a precompiled
+// character map, right strip, space collapse and Metaspace. Control IDs
+// must restate vocabulary entries. The caller frames a pair explicitly.
+//
 // IDs must run densely from 0.
 
 #ifndef LLMP_TOKENIZER_HF_H_

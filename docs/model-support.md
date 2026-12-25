@@ -135,9 +135,7 @@ of six calls per arm and the observed range in milliseconds.
 
 The three-pair request improved 5.72× from F2 to H2 (90.42 → 15.80 ms).
 On short pairs H2 measured 1.024–1.313× versus Transformers BF16.
-D-142 qualification remains unresolved pending longer documents including
-multi-chunk inputs and comparison with the fastest applicable reference,
-including vLLM where applicable.
+H2b below adds longer passages and the vLLM comparison.
 
 2026-12-25, base `af03fadc4` plus H2, GB10, spark-local, the same BF16
 reference and fixture as F2. The selected head gathers yes and no before
@@ -191,17 +189,129 @@ fourth. The only inference phase is prefill. Times below are medians of
 Guard's whole-request measurement does not separate prefill and decode.
 Its phase qualification remains open.
 
-### BGE reranker reference only
+### M4.1-H2b Qwen3 reranker qualification on spark
+
+On 2026-12-25, exclusive job `h2b-abba` on GB10, base `0fe66fd75`,
+spark-local. The H2 in-process backend used context 1024, four slots and
+a 1024-row prefill chunk. Setup reported zero primitive and available-fast
+fallbacks and zero missing numerical qualifications. The short request was
+the F2 triple. C1 and C4 used H2's first one or four documents with 512
+copies of “ tea” appended to each (595–598 tokens per rendered pair).
+The C4 wave exceeds the chunk size. All arms included rendering,
+tokenization and score readback with resident weights. Each comparison
+used three warmup calls per arm per cell, then four ABBA blocks. Each
+sample was the median of seven calls. Times are medians over eight arm
+samples in ms. Ratios, two-sided 95% intervals and one-sided 95% lower
+bounds use `tools/parity_gate.py --equiv-bound 0.01` on paired blocks.
+
+Both references ran BF16. Transformers used the H2 settings above.
+`llmp-vllm-reference:20261207` ran the pooling runner with the
+`Qwen3ForSequenceClassification` architecture override,
+`classifier_from_token=["no","yes"]`, `is_original_qwen3_reranker=true`,
+max model length 1024 and GPU memory utilization 0.15. Its
+`classify` call on the same card prompts returned 0.99555570, 0.00001131,
+0.05232283 in document order. All three engines ranked 0, 2, 1.
+
+| Reference | Cell | Native | Reference ms | Ratio | 95% CI | Lower |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| vLLM | Short | 16.503 | 9.888 | 0.5714 | 0.4471–0.7302 | 0.4766 |
+| vLLM | Long C1 | 15.579 | 9.706 | 0.6219 | 0.5960–0.6490 | 0.6027 |
+| vLLM | Long C4 | 68.086 | 18.855 | 0.2560 | 0.2179–0.3009 | 0.2272 |
+| Transformers | Short | 15.903 | 17.851 | 1.1209 | 1.0586–1.1869 | 1.0745 |
+| Transformers | Long C1 | 15.289 | 24.084 | 1.5531 | 1.5142–1.5929 | 1.5243 |
+| Transformers | Long C4 | 67.926 | 110.383 | 1.6249 | 1.6135–1.6364 | 1.6165 |
+
+vLLM was fastest in every cell. All three upper bounds against vLLM
+were below 1.000. Serving remains approved and performance is
+`kSlower`. The largest open gap is concurrent long-passage prefill.
+
+<details>
+<summary>Arm medians in milliseconds, native first in ABBA order</summary>
+
+| Reference | Cell | Block 1 | Block 2 | Block 3 | Block 4 |
+| --- | --- | --- | --- | --- | --- |
+| vLLM | Short | 16.53470, 10.88053, 11.12687, 15.98560 | 16.48340, 9.72470, 10.05094, 16.52260 | 16.41780, 7.63554, 7.42482, 15.78680 | 16.77770, 10.35116, 8.60944, 16.81640 |
+| vLLM | Long C1 | 15.54010, 9.54817, 9.67860, 15.57330 | 16.04950, 9.81267, 9.34713, 15.81140 | 15.03620, 9.70907, 9.70950, 15.83440 | 15.17740, 9.98583, 9.70187, 15.58520 |
+| vLLM | Long C4 | 69.10720, 18.85428, 19.40668, 69.19660 | 67.60680, 18.85631, 19.19476, 68.08670 | 68.08450, 19.24996, 14.24325, 67.78250 | 67.75500, 15.27115, 15.64495, 68.27090 |
+| Transformers | Short | 16.17410, 18.48225, 18.55974, 15.91010 | 15.87190, 17.09757, 16.87175, 16.05700 | 15.52620, 17.87438, 17.72066, 15.77590 | 15.89520, 18.37025, 17.82842, 16.12910 |
+| Transformers | Long C1 | 15.07780, 24.09830, 24.10899, 15.83990 | 15.17510, 24.11544, 23.57717, 15.11260 | 15.40250, 24.18256, 24.06504, 15.50710 | 15.10830, 23.92890, 24.06898, 16.54800 |
+| Transformers | Long C4 | 68.55100, 109.99794, 111.06729, 67.99560 | 67.90890, 109.82445, 110.15669, 67.87170 | 67.63760, 110.53389, 111.10030, 67.94290 | 67.85370, 110.23223, 110.80648, 68.10130 |
+
+</details>
+
+### M4.1-H2b BGE cross-encoder on spark
 
 `BAAI/bge-reranker-v2-m3@953dc6f6f85a1b2dbfca4c34a2796e7dde08d41e`
-is [archived](licensing.md#bge-reranker-v2-m3). On spark, the same
-Transformers image loaded AutoModelForSequenceClassification in FP32
-and applied sigmoid to the three F2 query/document pairs tokenized
-with AutoTokenizer and batch padding. Scores were 0.9998223186,
-0.0000162625 and 0.4141025841. Native support and timing remain open.
-The tokenizer needs Unigram with precompiled normalization and Metaspace.
-The sequence classifier needs absolute positions and post-residual
-LayerNorm in the XLM-RoBERTa encoder and a first-token dense/tanh head.
+is [archived](licensing.md#bge-reranker-v2-m3). The FP32 safetensors
+checkpoint imports as a standalone `rerank` encoder with the tokenizer
+inside the artifact. The published ID on spark is
+`e00db6b5d72c4f32e35de18c283168a27529428db3dab7caad6442ceb8808d3f`.
+Configure this ID as an artifact for `/v1/rerank`, TEI `/rerank` and
+Cohere `/v2/rerank`. The context limit is 8192 tokens per pair.
+
+The tokenizer encodes the query and document independently. The input is
+`<s> query </s> </s> document </s>`. Truncation only removes document
+tokens. Each unpadded pair is a separate owner in a shared typed batch.
+The encoder adds token, position (starting after the padding ID) and
+token-type embeddings, applies LayerNorm after each residual, then scores
+the first row with a dense projection, tanh, scalar projection and sigmoid.
+
+On spark, the F2 FP32 Transformers reference used
+AutoModelForSequenceClassification and padded AutoTokenizer pairs.
+The native in-process backend returned 54 tokens for the three pairs
+and matched all three ranks (0, 2, 1). Maximum absolute score error was
+0.00042838. Applying the vision encoder TF32 attention policy gave
+0.41298676 on Shanghai and exceeded the predeclared 0.001 limit.
+Pair classifiers keep the baseline arithmetic. Setup reported zero
+primitive fallbacks, available fast fallbacks and missing numerical
+qualifications. The GPU test also checks a four-pair batch spanning two
+requests, cancellation, both truncation directions and oversized queries.
+
+| Document | Native | Transformers FP32 | vLLM BF16 |
+| --- | ---: | ---: | ---: |
+| Beijing | 0.99982250 | 0.99982232 | 0.99981791 |
+| Sun | 0.00001626 | 0.00001626 | 0.00001626 |
+| Shanghai | 0.41367421 | 0.41410258 | 0.41411841 |
+
+vLLM registered XLMRobertaForSequenceClassification and ran `LLM.score`
+on the original pairs. The table uses job `h2b-v`. A fresh engine in the
+timing job returned 0.40331614 on Shanghai, preserving rank. The quality
+comparison uses the independent FP32 scores throughout.
+
+Exclusive job `h2b-babba`, same hardware, date, cells, reference images
+and ABBA protocol as Qwen H2b. Transformers used padded FP32 inference.
+vLLM used BF16 pooling with the same model length and memory fraction.
+The long documents append the same 512 copies of “ tea” as for Qwen.
+Times are milliseconds, ratios are reference latency divided by native.
+vLLM had the lowest median in all three cells. Both references beat native
+in every cell. The encoder is approved for serving with performance
+`kSlower`. Long C4 latency is nearly four times C1 even in a joined graph.
+Open optimizations include concurrent prefill and encoder execution,
+bucketing pairs by shape, and evaluating BGE TF32/F16 attention against
+the reference spread under D-151.
+
+| Reference | Cell | Native | Reference ms | Ratio | 95% CI | Lower |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| vLLM | Short | 39.023 | 9.561 | 0.2381 | 0.2057–0.2755 | 0.2137 |
+| vLLM | Long C1 | 39.535 | 13.491 | 0.3353 | 0.3305–0.3401 | 0.3318 |
+| vLLM | Long C4 | 154.375 | 54.197 | 0.3511 | 0.3503–0.3519 | 0.3505 |
+| Transformers | Short | 38.949 | 9.613 | 0.2464 | 0.2401–0.2528 | 0.2417 |
+| Transformers | Long C1 | 39.258 | 17.019 | 0.4366 | 0.4263–0.4471 | 0.4290 |
+| Transformers | Long C4 | 154.713 | 68.207 | 0.4406 | 0.4383–0.4428 | 0.4389 |
+
+<details>
+<summary>Arm medians in milliseconds, native first in ABBA order</summary>
+
+| Reference | Cell | Block 1 | Block 2 | Block 3 | Block 4 |
+| --- | --- | --- | --- | --- | --- |
+| vLLM | Short | 39.45010, 10.95594, 9.18150, 39.39100 | 38.52450, 7.40997, 8.91359, 38.94380 | 38.65370, 8.38912, 10.01436, 39.10260 | 38.73550, 9.94020, 9.96503, 39.27610 |
+| vLLM | Long C1 | 39.21400, 13.76998, 12.74067, 39.61550 | 39.46440, 13.58514, 13.32236, 40.21090 | 40.63790, 13.56356, 13.41772, 39.53920 | 39.53080, 12.41657, 13.61588, 39.05840 |
+| vLLM | Long C4 | 154.57500, 54.15875, 54.27860, 154.16600 | 154.12200, 54.19988, 54.04024, 154.37500 | 154.31500, 54.19327, 54.39487, 154.37400 | 154.47300, 54.08288, 54.25848, 154.57900 |
+| Transformers | Short | 38.94370, 9.83252, 9.38228, 39.40100 | 38.93710, 9.68882, 9.21841, 38.95470 | 38.74560, 9.40399, 9.75812, 39.22570 | 38.94260, 9.53630, 10.13598, 39.05210 |
+| Transformers | Long C1 | 39.72470, 17.56532, 16.96875, 39.13560 | 39.13670, 17.72058, 16.97895, 38.85060 | 38.80340, 17.01171, 16.97220, 39.38800 | 39.98850, 17.02617, 17.03731, 39.37880 |
+| Transformers | Long C4 | 154.38200, 68.13979, 68.44393, 154.68200 | 154.74300, 68.47719, 67.81555, 154.52600 | 154.55800, 69.14447, 67.60709, 155.42000 | 155.47900, 68.11104, 68.27468, 155.46600 |
+
+</details>
 
 ## Status and level
 

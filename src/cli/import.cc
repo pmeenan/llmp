@@ -76,7 +76,8 @@ std::expected<planner::Topology, std::string> ImportTopology(std::string_view pa
   namespace schema = artifact::schema;
   if (auto ok = schema::Object(root, {"devices", "links"}, {}, "topology"); !ok)
     return std::unexpected(ok.error().ToString());
-  auto devices = schema::Get(root, "devices"), links = schema::Get(root, "links");
+  auto devices = schema::Get(root, "devices");
+  auto links = schema::Get(root, "links");
   if (!schema::List(devices, 2, "devices") || devices.size() > planner::kMaxDevices ||
       !schema::List(links, 1, "links"))
     return std::unexpected(
@@ -86,8 +87,8 @@ std::expected<planner::Topology, std::string> ImportTopology(std::string_view pa
     auto d = devices.at(i);
     if (auto ok = schema::Object(d, {"id", "memory"}, {}, "device"); !ok)
       return std::unexpected(ok.error().ToString());
-    auto id = schema::Int(schema::Get(d, "id"), 0, UINT32_MAX, "id"),
-         memory = schema::Int(schema::Get(d, "memory"), 1, schema::kMaxInt, "memory");
+    auto id = schema::Int(schema::Get(d, "id"), 0, UINT32_MAX, "id");
+    auto memory = schema::Int(schema::Get(d, "memory"), 1, schema::kMaxInt, "memory");
     if (!id) return std::unexpected(std::format("device[{}] {}", i, id.error().ToString()));
     if (!memory) return std::unexpected(std::format("device[{}] {}", i, memory.error().ToString()));
     topology.devices.push_back({static_cast<std::uint32_t>(*id), *memory});
@@ -96,10 +97,10 @@ std::expected<planner::Topology, std::string> ImportTopology(std::string_view pa
     auto l = links.at(i);
     if (auto ok = schema::Object(l, {"a", "b", "bytes_per_s", "latency_ns"}, {}, "link"); !ok)
       return std::unexpected(ok.error().ToString());
-    auto a = schema::Int(schema::Get(l, "a"), 0, UINT32_MAX, "a"),
-         b = schema::Int(schema::Get(l, "b"), 0, UINT32_MAX, "b"),
-         bw = schema::Int(schema::Get(l, "bytes_per_s"), 1, schema::kMaxInt, "bytes_per_s"),
-         lat = schema::Int(schema::Get(l, "latency_ns"), 0, schema::kMaxInt, "latency_ns");
+    auto a = schema::Int(schema::Get(l, "a"), 0, UINT32_MAX, "a");
+    auto b = schema::Int(schema::Get(l, "b"), 0, UINT32_MAX, "b");
+    auto bw = schema::Int(schema::Get(l, "bytes_per_s"), 1, schema::kMaxInt, "bytes_per_s");
+    auto lat = schema::Int(schema::Get(l, "latency_ns"), 0, schema::kMaxInt, "latency_ns");
     if (!a) return std::unexpected(std::format("link[{}] {}", i, a.error().ToString()));
     if (!b) return std::unexpected(std::format("link[{}] {}", i, b.error().ToString()));
     if (!bw) return std::unexpected(std::format("link[{}] {}", i, bw.error().ToString()));
@@ -747,11 +748,11 @@ int ImportImpl(std::span<const std::string_view> args, std::FILE* out, std::FILE
       auto value = args[i + 1];
       std::uint32_t n = 0;
       auto parsed = std::from_chars(value.data(), value.data() + value.size(), n);
-      if (args[i] == "--rank" && value == "all")
+      if (args[i] == "--rank" && value == "all") {
         rank_seen = true;
-      else if (parsed.ec != std::errc{} || parsed.ptr != value.data() + value.size())
+      } else if (parsed.ec != std::errc{} || parsed.ptr != value.data() + value.size()) {
         return usage();
-      else if (args[i] == "--rank") {
+      } else if (args[i] == "--rank") {
         rank_seen = true;
         rank = n;
       } else {
@@ -930,6 +931,9 @@ int ImportImpl(std::span<const std::string_view> args, std::FILE* out, std::FILE
                                                     "inkling2_loop")
                    : import::ReadCheckpoint(source, read_options);
   if (!input) return Failure(err, input.error());
+  if (component.empty() && !import::FindImportMapping(input->container, input->architecture) &&
+      import::FindImportMapping(input->container, input->architecture, "rerank"))
+    component = "rerank";
   std::vector<std::optional<base::Sha256Digest>> expected;
   if (*archive) {
     auto identities = inkling_dspark_sidecar

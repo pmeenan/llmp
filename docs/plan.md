@@ -827,8 +827,10 @@ explicit low-detail media input.
         native `ColQwen2.5-v0.2` text query embeddings (`spark-b` quality parity,
         H3 query speed `0.952×` vs Transformers including tokenization).
         Native `ColQwen2.5` image encoder, standalone `SigLIP` text encoder,
-        `bge-reranker-v2-m3`, and reranker D-142 speed qualification are
-        carried forward ([record](m41-record.md)).
+        and reranker D-142 speed qualification were carried forward
+        ([record](m41-record.md)). H2b added native `bge-reranker-v2-m3`.
+        Both rerankers remain [slower than vLLM](model-support.md#m41-h2b-qwen3-reranker-qualification-on-spark)
+        on short and long pairs. Optimize concurrent prefill and remeasure.
 - [x] **Files API (`/v1/files`) & `file_id` references:** implemented
       `POST/GET/DELETE /v1/files` with bounded unlinked storage and `file_id`
       reuse across Chat, Responses, Messages, and Batches.

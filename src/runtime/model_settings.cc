@@ -29,6 +29,7 @@
 #include "base/json.h"
 #include "base/report.h"
 #include "chat/chat.h"
+#include "components/spatial.h"
 #include "components/state_encoding.h"
 #include "components/step.h"
 #include "engine/request_cohort.h"
@@ -654,6 +655,41 @@ std::expected<ArtifactFacts, std::string> ArtifactFactsOf(
   if (auto served = RequireServedVersion(target); !served) return Error(served.error());
   if (drafter != nullptr)
     if (auto served = RequireServedVersion(*drafter); !served) return Error(served.error());
+  if (facts.pipeline == spec::PipelineKind::kImage ||
+      !spec::FindMapping(facts.architecture, facts.container)) {
+    auto stored = spec::StoredSpec(target);
+    if (stored && stored->pipeline == spec::PipelineKind::kImage && stored->stages.size() == 1 &&
+        stored->stages.front().role == spec::StageRole::kEncoder &&
+        stored->stages.front().name == "rerank") {
+      if (drafter) return Error("a pair encoder takes no drafter");
+      auto approval = ReadEncoderAdmission(target);
+      if (!approval) return Error(approval.error());
+      facts.approval = *approval;
+      const auto codes = components::SpatialStageCodesInput(*stored);
+      if (!codes || codes->codebooks != 1 || codes->entries > UINT32_MAX)
+        return Error("pair encoder requires one token table");
+      facts.vocabulary = static_cast<std::uint32_t>(codes->entries);
+      facts.pipeline = spec::PipelineKind::kImage;
+      facts.pair_encoder = true;
+      for (const auto& layer : stored->stages.front().layers) {
+        for (const auto& c : layer.components) {
+          if (c.kind != "embedding.position" || !c.Find("positions")) continue;
+          const auto* slice = c.Find("slice");
+          const auto* enabled = slice ? std::get_if<bool>(&slice->value) : nullptr;
+          if (!enabled || !*enabled) continue;
+          const auto* count = std::get_if<std::int64_t>(&c.Find("positions")->value);
+          constexpr std::int64_t zero = 0;
+          const auto* param = c.Find("offset");
+          const auto* offset = param ? std::get_if<std::int64_t>(&param->value) : &zero;
+          if (count && offset && *offset >= 0 && *count > *offset &&
+              std::in_range<std::uint32_t>(*count))
+            facts.trained_context = static_cast<std::uint32_t>(*count - *offset);
+        }
+      }
+      if (!facts.trained_context) return Error("pair encoder missing positional capacity");
+      return facts;
+    }
+  }
   auto admitted = ReadComponentAdmission(target);
   if (!admitted) return Error(admitted.error());
   facts.source_architecture = admitted->source.architecture;
@@ -1042,6 +1078,7 @@ std::expected<ModelSettings, std::string> ResolveSettings(const config::ModelEnt
   s.container = facts.container;
   s.composition = facts.composition;
   s.pipeline = facts.pipeline;
+  s.pair_encoder = facts.pair_encoder;
   s.drafter = entry.drafter.has_value();
   s.drafter_mtp = facts.drafter_mtp;
   if (facts.composition && entry.Text("kv_cache_encoding"))
@@ -1113,6 +1150,20 @@ std::expected<ModelSettings, std::string> ResolveSettings(const config::ModelEnt
                                                "the default: hints may give either class"};
   }
 
+  if (s.pair_encoder) {
+    const auto limit = static_cast<std::int64_t>(facts.trained_context.value_or(0));
+    const auto context = entry.Integer("context").value_or(limit);
+    const auto slots = entry.Integer("max_slots").value_or(components::kMaxSpatialOwners);
+    if (context < 4 || context > limit || slots < 1 ||
+        std::cmp_greater(slots, components::kMaxSpatialOwners))
+      return Error("invalid pair encoder context or batch width");
+    s.context =
+        Pick<std::uint32_t>(U32(entry.Integer("context")), basis("context"), {}, {},
+                            static_cast<std::uint32_t>(limit), "pair encoder positions", 0, {});
+    s.max_slots = Pick<std::uint32_t>(U32(entry.Integer("max_slots")), basis("max_slots"), {}, {},
+                                      components::kMaxSpatialOwners, "typed batch width", 0, {});
+    return s;
+  }
   if (s.composition) {
     s.image_size = Pick<std::uint32_t>(U32(entry.Integer("image_size")), basis("image_size"), {},
                                        {}, {}, {}, kImageSize, "the image runner's default");
@@ -1667,14 +1718,15 @@ std::expected<ModelSettings, std::string> ResolveSettings(const config::ModelEnt
   const bool hybrid_default = has_drafter && s.speculation.value;
   const bool by_default =
       hybrid_default || (!has_drafter && qualified_class && qualified_container);
-  const std::uint32_t default_history_rows =
-      by_default ? (!s.exact_verify.value ? kDefaultDenseHistoryRows : kDefaultHistoryRows) : 0U;
+  const auto history_default =
+      s.exact_verify.value ? kDefaultHistoryRows : kDefaultDenseHistoryRows;
+  const std::uint32_t default_history_rows = by_default ? history_default : 0U;
+  const auto* reason = by_default ? "a qualified verify without a drafter; waves by measured cost"
+                                  : "off by default";
   s.history_rows = Pick<std::uint32_t>(
       U32(entry.Integer("history_rows")), basis("history_rows"), {}, {}, {}, {},
       default_history_rows,
-      hybrid_default ? "hybrid history-copy speculation alongside drafter"
-                     : (by_default ? "a qualified verify without a drafter; waves by measured cost"
-                                   : "off by default"));
+      hybrid_default ? "hybrid history-copy speculation alongside drafter" : reason);
   // A derived false only means there is no neural drafter. An explicit
   // opt-out (including --plain) also rules out history-copy verification.
   if (!s.speculation.value && s.speculation.source == SettingSource::kOverride) {

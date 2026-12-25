@@ -325,6 +325,17 @@ constexpr auto kCatalog = std::to_array<CatalogEntry>({
      .modality = "image",
      .status = "qualified",
      .summary = "Fast distilled image generation on /v1/images/generations"},
+    {.short_name = "bge-reranker-v2-m3",
+     .display_name = "BGE Reranker v2 M3",
+     .repo = "BAAI/bge-reranker-v2-m3",
+     .revision = "953dc6f6f85a1b2dbfca4c34a2796e7dde08d41e",
+     .format = "F32",
+     .quant_filter = "",
+     .approx_vram_gib = 3,
+     .drafter = "",
+     .modality = "rerank",
+     .status = "structural",
+     .summary = "Multilingual cross-encoder document reranking"},
     {.short_name = "qwen3-reranker-0.6b",
      .display_name = "Qwen3-Reranker-0.6B",
      .repo = "Qwen/Qwen3-Reranker-0.6B",
@@ -414,7 +425,7 @@ std::optional<std::uint32_t> ParseU32(std::string_view s) {
   std::uint64_t val = 0;
   for (char c : s) {
     if (c < '0' || c > '9') return std::nullopt;
-    val = val * 10 + static_cast<std::uint64_t>(c - '0');
+    val = (val * 10) + static_cast<std::uint64_t>(c - '0');
     if (val > 1048576) return std::nullopt;
   }
   return static_cast<std::uint32_t>(val);
@@ -447,14 +458,15 @@ bool Recommended(const CatalogEntry& e, std::uint32_t budget_gib) {
   if (budget_gib == 0) return e.status == "qualified";
   // Prefer entries that leave comfortable room for context/KV cache (~20% or >= 2 GiB).
   const std::uint32_t with_drafter = e.approx_vram_gib + DrafterVramGib(e.drafter);
-  const std::uint32_t usable = budget_gib > 4 ? budget_gib - std::max<std::uint32_t>(2, budget_gib / 10) : budget_gib;
+  const std::uint32_t usable =
+      budget_gib > 4 ? budget_gib - std::max<std::uint32_t>(2, budget_gib / 10) : budget_gib;
   return e.status == "qualified" && e.approx_vram_gib <= usable &&
          (e.drafter.empty() || with_drafter <= usable);
 }
 
-std::string SerializeCatalogJson(const std::vector<CatalogEntry>& entries,
-                                 std::uint32_t budget_gib, bool show_all) {
-  std::string out = std::format("{{\"budget_gib\":{},\"show_all\":{},\"models\":[", budget_gib,
+std::string SerializeCatalogJson(const std::vector<CatalogEntry>& entries, std::uint32_t budget_gib,
+                                 bool show_all) {
+  std::string out = std::format(R"({{"budget_gib":{},"show_all":{},"models":[)", budget_gib,
                                 show_all ? "true" : "false");
   for (std::size_t i = 0; i < entries.size(); ++i) {
     if (i > 0) out.push_back(',');
@@ -494,7 +506,7 @@ std::string SerializeCatalogJson(const std::vector<CatalogEntry>& entries,
     }
     out.append("],\"status\":");
     base::json::AppendQuoted(e.status, out);
-    out.append(std::format(",\"default\":false,\"fits\":{},\"recommended\":{}",
+    out.append(std::format(R"(,"default":false,"fits":{},"recommended":{})",
                            fits ? "true" : "false", rec ? "true" : "false"));
     out.append(",\"summary\":");
     base::json::AppendQuoted(e.summary, out);
@@ -504,8 +516,8 @@ std::string SerializeCatalogJson(const std::vector<CatalogEntry>& entries,
   return out;
 }
 
-std::string FormatCatalogTable(const std::vector<CatalogEntry>& entries,
-                               std::uint32_t budget_gib, bool show_all) {
+std::string FormatCatalogTable(const std::vector<CatalogEntry>& entries, std::uint32_t budget_gib,
+                               bool show_all) {
   std::string out;
   if (budget_gib > 0) {
     out += std::format("Curated model catalog (detected/selected budget: {} GiB{})\n", budget_gib,
@@ -518,10 +530,13 @@ std::string FormatCatalogTable(const std::vector<CatalogEntry>& entries,
   out += std::string(100, '-') + "\n";
   for (const CatalogEntry& e : entries) {
     const std::string vram = std::format("{}G", e.approx_vram_gib);
-    const std::string rec = Recommended(e, budget_gib) ? "*" : (FitsBudget(e, budget_gib) ? "" : "!");
-    const std::string tail = e.drafter.empty()
-                                 ? std::format("{}@{}", e.repo, e.revision.substr(0, std::min<std::size_t>(8, e.revision.size())))
-                                 : std::format("+{} ({})", e.drafter, e.repo);
+    const auto* mark = FitsBudget(e, budget_gib) ? "" : "!";
+    const std::string rec = Recommended(e, budget_gib) ? "*" : mark;
+    const std::string tail =
+        e.drafter.empty()
+            ? std::format("{}@{}", e.repo,
+                          e.revision.substr(0, std::min<std::size_t>(8, e.revision.size())))
+            : std::format("+{} ({})", e.drafter, e.repo);
     out += std::format("{:<28} {:<7} {:>6} {:<10} {:<10} {:<4} {}\n", e.short_name, e.format, vram,
                        e.modality, e.status, rec, tail);
   }
@@ -580,15 +595,15 @@ std::vector<std::string_view> CatalogModalities(std::string_view modality) {
 std::vector<std::string_view> CatalogSupportedParameters(std::string_view modality) {
   const std::string m = LowerAscii(modality);
   if (m == "vlm") {
-    return {"temperature", "top_p", "top_k", "max_tokens", "stop", "stream",
+    return {"temperature",     "top_p",       "top_k", "max_tokens",  "stop", "stream",
             "response_format", "json_schema", "tools", "tool_choice", "input"};
   }
   if (m == "decision") {
     return {"state", "questions", "decision_attention_layout", "temperature", "max_tokens"};
   }
   if (m == "image") {
-    return {"prompt", "negative_prompt", "size", "n", "num_inference_steps",
-            "guidance_scale", "seed", "response_format"};
+    return {"prompt", "negative_prompt", "size", "n", "num_inference_steps", "guidance_scale",
+            "seed",   "response_format"};
   }
   if (m == "speech") {
     return {"input", "voice", "speed", "response_format", "reference_audio", "reference_text"};
@@ -602,14 +617,14 @@ std::vector<std::string_view> CatalogSupportedParameters(std::string_view modali
     return {"input", "dimensions", "encoding_format"};
   }
   if (m == "video") {
-    return {"prompt", "size", "seconds", "fps", "num_inference_steps",
+    return {"prompt",         "size", "seconds", "fps", "num_inference_steps",
             "guidance_scale", "seed", "image"};
   }
   if (m == "drafter") {
     return {};
   }
-  return {"temperature", "top_p", "top_k", "max_tokens", "stop", "stream",
-          "response_format", "json_schema", "tools", "tool_choice"};
+  return {"temperature", "top_p",           "top_k",       "max_tokens", "stop",
+          "stream",      "response_format", "json_schema", "tools",      "tool_choice"};
 }
 
 std::uint32_t DetectBudgetGib() {
@@ -659,7 +674,7 @@ int Catalog(std::span<const std::string_view> args, std::FILE* out, std::FILE* e
         WriteText(err, "llmp catalog: --budget-gib must be a positive integer\n");
         return kExitUsage;
       }
-      budget_override = *parsed;
+      budget_override = parsed;
     } else if (arg == "--modality") {
       if (i + 1 >= args.size() || args[i + 1].empty()) {
         WriteText(err, "llmp catalog: --modality requires a value\n");

@@ -475,6 +475,85 @@ std::expected<void, Error> ReadPostProcessor(json::Value root, TokenizerSpec& sp
   return {};
 }
 
+// XLM-R Unigram applies PrecompiledCharsmap with SentencePiece longest matches.
+// Hugging Face tokenizers can differ on decomposed combining-mark sequences.
+std::expected<TokenizerSpec, Error> ReadUnigram(json::Value root, json::Value model) {
+  TokenizerSpec spec;
+  spec.pre_tokenizer = PreTokenizer::kSentencePiece;
+  spec.add_space_prefix = true;
+  spec.remove_extra_whitespaces = true;
+  auto meta = [](std::optional<json::Value> stage) {
+    if (!stage || StringMember(*stage, "type") != "Metaspace" ||
+        StringMember(*stage, "replacement") != "▁" ||
+        StringMember(*stage, "prepend_scheme") != "always")
+      return false;
+    for (const auto* key : {"add_prefix_space", "split"}) {
+      auto flag = stage->find(key);
+      if (flag && (!flag->is_bool() || !flag->boolean())) return false;
+    }
+    return true;
+  };
+  if (!meta(root.find("pre_tokenizer")) || !meta(root.find("decoder")) ||
+      !Off(model, "byte_fallback"))
+    return Fail(Rule::kUnsupported, "Unigram requires Metaspace without byte fallback");
+  const auto norm = root.find("normalizer");
+  const auto stages = norm ? norm->find("normalizers") : std::nullopt;
+  if (!norm || StringMember(*norm, "type") != "Sequence" || !stages || !stages->is_array() ||
+      stages->size() != 3)
+    return Fail(Rule::kUnsupported, "Unigram normalization sequence");
+  const auto map = stages->at(0);
+  const auto strip = stages->at(1);
+  const auto replace = stages->at(2);
+  const auto encoded = StringMember(map, "precompiled_charsmap");
+  const auto pattern = replace.find("pattern");
+  const auto right = strip.find("strip_right");
+  if (StringMember(map, "type") != "Precompiled" || !encoded ||
+      StringMember(strip, "type") != "Strip" || !FalseFlag(strip, "strip_left") || !right ||
+      !right->is_bool() || !right->boolean() || StringMember(replace, "type") != "Replace" ||
+      !pattern || StringMember(*pattern, "Regex") != " {2,}" ||
+      StringMember(replace, "content") != "▁")
+    return Fail(Rule::kUnsupported, "Unigram normalizer");
+  auto bytes = base::Base64Decode(*encoded, encoded->size());
+  if (!bytes) return Fail(Rule::kFormat, "invalid precompiled characters map");
+  spec.charsmap = std::move(*bytes);
+  const auto vocab = model.find("vocab");
+  const auto unk = model.find("unk_id");
+  const auto unknown = unk ? unk->int64() : std::nullopt;
+  const auto added = root.find("added_tokens");
+  if (!vocab || !vocab->is_array() || vocab->size() > kMaxVocabulary || !unknown || *unknown < 0 ||
+      std::cmp_greater_equal(*unknown, vocab->size()) || !added || !added->is_array())
+    return Fail(Rule::kFormat, "invalid Unigram vocabulary");
+  spec.unigram_unknown = static_cast<TokenId>(*unknown);
+  spec.kinds.resize(vocab->size(), TokenKind::kNormal);
+  for (std::size_t i = 0; i < vocab->size(); ++i) {
+    if (!base::Pulse()) return Fail(Rule::kCancelled, "Unigram parsing cancelled");
+    const auto piece = vocab->at(i);
+    if (!piece.is_array() || piece.size() != 2 || !piece.at(0).is_string())
+      return Fail(Rule::kFormat, "invalid Unigram piece", i);
+    const auto score = piece.at(1).float64();
+    if (!score) return Fail(Rule::kFormat, "invalid Unigram score", i);
+    spec.tokens.emplace_back(piece.at(0).string());
+    spec.scores.push_back(static_cast<float>(*score));
+  }
+  for (std::size_t i = 0; i < added->size(); ++i) {
+    const auto token = added->at(i);
+    const auto value = token.find("id");
+    const auto id = value ? value->int64() : std::nullopt;
+    const auto special = token.find("special");
+    if (!id || *id < 0 || std::cmp_greater_equal(*id, vocab->size()) || !special ||
+        !special->is_bool() || !special->boolean() || !FalseFlag(token, "normalized") ||
+        !FalseFlag(token, "single_word") || !FalseFlag(token, "rstrip"))
+      return Fail(Rule::kUnsupported, "Unigram added token", i);
+    const auto index = static_cast<std::size_t>(*id);
+    if (StringMember(token, "content") != spec.tokens[index] ||
+        spec.kinds[index] != TokenKind::kNormal)
+      return Fail(Rule::kVocabulary, "Unigram special token mismatch", i);
+    spec.kinds[index] = TokenKind::kControl;
+  }
+  if (auto post = ReadPostProcessor(root, spec); !post) return std::unexpected(post.error());
+  return spec;
+}
+
 }  // namespace
 
 std::expected<TokenizerSpec, Error> ReadHfTokenizer(std::string_view text) {
@@ -487,6 +566,9 @@ std::expected<TokenizerSpec, Error> ReadHfTokenizer(std::string_view text) {
   if (!root.is_object()) {
     return Fail(Rule::kFormat, "tokenizer.json is not an object");
   }
+  if (const auto unigram = root.find("model");
+      unigram && StringMember(*unigram, "type") == "Unigram")
+    return ReadUnigram(root, *unigram);
   // "truncation" and "padding" are encode-call settings a checkpoint may
   // ship enabled (RedHatAI's Llama 3.3 W4A16: truncation to 8,196 tokens).
   // transformers and vLLM override them per call and never apply them to a
@@ -693,8 +775,11 @@ std::expected<void, Error> ApplyHfTokenizerConfig(std::string_view text, Tokeniz
                     id);
       const auto rstrip_val = token.find("rstrip");
       const bool rstrip = rstrip_val && rstrip_val->is_bool() && rstrip_val->boolean();
-      if (!Off(token, "lstrip") || (rstrip_val && !rstrip_val->is_bool()) ||
-          !Off(token, "single_word"))
+      // This Unigram pipeline right-strips every fragment before a special,
+      // which already consumes any leading whitespace of the added token.
+      const auto left = token.find("lstrip");
+      if ((!Off(token, "lstrip") && !(spec.unigram_unknown && left && left->is_bool())) ||
+          (rstrip_val && !rstrip_val->is_bool()) || !Off(token, "single_word"))
         return Fail(Rule::kUnsupported, "added token stripping or single-word matching", id);
       const auto normalized = token.find("normalized");
       if (normalized && !normalized->is_bool())

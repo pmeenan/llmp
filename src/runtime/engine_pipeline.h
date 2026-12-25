@@ -569,6 +569,7 @@ class EnginePipeline : public Served {
 
  protected:
   engine::PagedNode& node() { return node_; }
+  std::uint64_t TypedRefusedBytes() const;
   // Runs one typed segment (owners[].segment) over a batch of 1..kMaxSpatialOwners
   // owners, installing/reusing its geometry and returning each owner's output.
   std::expected<std::vector<PipelineOutput>, std::string> RunSegment(
@@ -717,6 +718,24 @@ class EngineDecision final : public EnginePipeline {
 
  private:
   std::vector<components::DecisionGeometry> geometry_;
+};
+class PairEncoder final : public EnginePipeline {
+ public:
+  PairEncoder(engine::PagedNode& node, const config::ModelEntry& entry,
+              const ModelSettings& settings, int index, EnginePipelineBuild build,
+              std::shared_ptr<engine::ExecutionMetadataAllowance> charge,
+              tokenizer::Tokenizer tokenizer)
+      : EnginePipeline(node, entry, settings, index, std::move(build)),
+        charge_(std::move(charge)),
+        tokenizer_(std::move(tokenizer)) {}
+  const tokenizer::Tokenizer& tokenizer() const { return tokenizer_; }
+  using EnginePipeline::RunSegment;
+  std::uint64_t refused_bytes() const { return TypedRefusedBytes(); }
+  bool capacity_refused() const { return refused_bytes() != 0; }
+
+ private:
+  std::shared_ptr<engine::ExecutionMetadataAllowance> charge_;
+  tokenizer::Tokenizer tokenizer_;
 };
 class EngineEmbedding final : public EnginePipeline {
  public:

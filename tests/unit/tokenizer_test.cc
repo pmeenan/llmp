@@ -1847,6 +1847,16 @@ TEST(SplitPlan, EmptyPlanKeepsWholeNonemptyFragment) {
   EXPECT_EQ(lengths, (std::vector<std::uint32_t>{3}));
 }
 
+TEST(Unigram, StripsTrailingUnicodeWhitespace) {
+  auto spec = SpmSpec(true);
+  spec.unigram_unknown = SpmAdd(spec, "<unk>", -20);
+  spec.charsmap = {4, 0, 0, 0, 0, 0, 0, 0, 0};  // Empty trie and replacement pool.
+  auto t = tok::Tokenizer::Create(std::move(spec));
+  ASSERT_TRUE(t);
+  EXPECT_EQ(Encode(*t, "a\u0085 \u0085"), Encode(*t, "a"));
+  EXPECT_TRUE(Encode(*t, "\u0085").empty());
+}
+
 TEST(SentencePiece, GreatestScoreWinsAndEqualScoresChooseLeftmost) {
   for (const float score : {1.0F, 2.0F}) {
     auto spec = SpmSpec();

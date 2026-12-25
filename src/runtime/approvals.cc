@@ -3027,7 +3027,7 @@ constexpr std::array kQwen3GuardSources{
 
 constexpr std::array kApprovals{
     // M4.1-H2 short pairs improved 5.72× (90.42 → 15.80 ms), 1.024–1.313× vs Transformers BF16.
-    // D-142 still needs the fastest applicable reference and long, multi-chunk documents.
+    // H2b: all three upper bounds against vLLM were below parity (short, long C1 and C4).
     Approval{.name = "qwen3-reranker-0.6b",
              .label = "Qwen3Rank",
              .architecture = "qwen3",
@@ -3039,7 +3039,7 @@ constexpr std::array kApprovals{
              .tied_output = true,
              .max_context = 8192,
              .max_slots = 4,
-             .performance = PerformanceStatus::kUnresolved},
+             .performance = PerformanceStatus::kSlower},
     Approval{.name = "qwen3guard-gen-0.6b",
              .label = "Qwen3Guard",
              .architecture = "qwen3",
@@ -5748,9 +5748,33 @@ constexpr std::array kMistral4VisionSources{SourceReceipt{
 constexpr std::array kLlama4ScoutVisionSources{SourceReceipt{
     "mmproj-BF16.gguf", "6590e9ef3baa7e476d57faaad44481bbc487165a5f314fedf9e449f086c162b1",
     1746780928ULL}};
-// Gemma 3 4B QAT's SigLIP tower (the clip mapping's gemma3 projector),
-// gated against llama.cpp mtmd (docs/experiments/m35-p3a-vision).
+// XLM-R pair classifier, M4.1-H2b (docs/model-support.md).
+constexpr std::array kBgePairSources{
+    SourceReceipt{"config.json", "13dcd6c31d9fec9d1d8e158702072f62d7fa7d312a64b9fe057bec9a08cfe41a",
+                  795},
+    SourceReceipt{"model.safetensors",
+                  "d9e3e081faff1eefb84019509b2f5558fd74c1a05a2c7db22f74174fcedb5286", 2271071852},
+    SourceReceipt{"special_tokens_map.json",
+                  "8c785abebea9ae3257b61681b4e6fd8365ceafde980c21970d001e834cf10835", 964},
+    SourceReceipt{"tokenizer.json",
+                  "69564b696052886ed0ac63fa393e928384e0f8caada38c1f4864a9bfbf379c15", 17098273},
+    SourceReceipt{"tokenizer_config.json",
+                  "7e4c1cc848840aeccdd763458c18dd525eb0f795c992e00ebe9c28554e7db2d4", 1173},
+};
 constexpr std::array kEncoderApprovals{
+    Approval{.name = "bge-reranker-v2-m3",
+             .label = "BGE",
+             .architecture = "xlm-roberta",
+             .container = "safetensors",
+             .sources = kBgePairSources,
+             .tensors = 393,
+             .inventory = "e324a74cc6b8ee7a44ff8c89794bbbd4e82810720e0021a46b438b1aeab6582b",
+             .spec = "f4bb3f3dea824cb9aeaec313ab94ec4706f4976dba856f389c391f30696bae13",
+             .max_context = 8192,
+             .policy = ApprovedPolicy::kNone,
+             .performance = PerformanceStatus::kSlower},
+    // Gemma 3 4B QAT's SigLIP tower (the clip mapping's gemma3 projector),
+    // gated against llama.cpp mtmd (docs/experiments/m35-p3a-vision).
     Approval{.name = "gemma-3-4b-it-qat-vision-f16",
              .label = "Gemma3Vision",
              .architecture = "clip",
