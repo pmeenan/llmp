@@ -394,6 +394,56 @@ std::expected<std::optional<GemvPlan>, KernelFailure> LaunchContext::UpstreamGem
                           UpstreamCodebook(weights.codebook), *narrow, *wide, weights.half_bit);
 }
 
+std::expected<bool, KernelFailure> LaunchContext::TryBatchedGemv(const LinearOperands& first,
+                                                                 const GemmPlan& plan,
+                                                                 std::span<const Weights> heads,
+                                                                 std::uint64_t x_stride,
+                                                                 std::uint64_t y_stride) {
+  llmp_exl3::Gemv128PdlArgs args{};
+  const auto& w = first.weights;
+  if (heads.size() < 2 || heads.size() > std::size(args.y) ||
+      !PdlGemv128Eligible(first.m, w.bits, w.half_bit, plan.shape))
+    return false;
+  auto resident = GemmCoresident(w.codebook, w.bits, plan.shape, first.output, w.half_bit);
+  if (!resident) return std::unexpected(resident.error());
+  args.x = Pointer(first.x);
+  args.x_stride = x_stride;
+  args.x_is_f32 = first.x_is_f32;
+  args.a_had = Pointer(first.a_had);
+  args.locks = Pointer(locks_);
+  args.size_m = first.m;
+  args.size_k = w.k;
+  args.count = static_cast<int>(heads.size());
+  for (std::size_t i = 0; i < heads.size(); ++i) {
+    const auto& h = heads[i];
+    if (h.bits != w.bits || h.half_bit != w.half_bit || h.codebook != w.codebook || h.k != w.k ||
+        h.n != w.n)
+      return false;
+    auto slice = first;
+    slice.weights = h;
+    slice.x += i * x_stride;
+    slice.y += i * y_stride;
+    slice.a_had += i * static_cast<unsigned>(w.k) * static_cast<unsigned>(first.m) * 2U;
+    if (auto valid = CheckGemm(slice, plan, *resident, locks_); !valid)
+      return std::unexpected(valid.error());
+    args.trellis[i] = Pointer(h.trellis);
+    args.suh[i] = Pointer(h.suh);
+    args.svh[i] = Pointer(h.svh);
+    args.y[i] = Pointer(slice.y);
+    args.size_n[i] = h.n;
+  }
+  auto stream = Begin();
+  if (!stream) return std::unexpected(stream.error());
+  const int status = llmp_exl3::Gemv128PdlLaunch(
+      args, w.bits, UpstreamCodebook(w.codebook), first.output == Output::kF32, sm_count_,
+      kLockBytes, (features_ & execution::kPdl) != 0U, *stream);
+  if (status == 1) return false;
+  auto done = End(status == 0 ? std::expected<void, KernelFailure>{}
+                              : Fault("batched PDL GEMV launch failed"));
+  if (!done) return std::unexpected(done.error());
+  return true;
+}
+
 std::expected<void, KernelFailure> LaunchContext::Gemm(const LinearOperands& o,
                                                        const GemmPlan& plan) {
   auto coresident =

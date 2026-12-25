@@ -4462,7 +4462,20 @@ bool AcceptsSinkhornCorridor(const ex::CapabilityQuery& q) {
       return false;
     }
   } else {
-    if (q.operands.size() != (p->dual_normed ? 9ULL : 8ULL) ||
+    const bool shifted = Has(q, 5);
+    // The shifted kernel loses to the vector path through 32 rows.
+    // Its next wave at 289 rows breaks the continuous winning range
+    // (docs/experiments/w7d2-kernels.md).
+    if (shifted && (tokens <= 32 || tokens > 288)) return false;
+    if (shifted &&
+        (p->dual_normed || f16_normed || weights->encoding != Encoding::kF32 ||
+         !ShapedOperand(q, 5, {layout->streams, tokens, 1, 1}) ||
+         !ShapedOperand(q, kOut + 3, {layout->streams, tokens, 1, 1}) ||
+         !SinkhornCorridorShape(width, p->streams, tokens, false, false, false, false, 0, true)))
+      return false;
+    if (q.operands.size() != (shifted          ? 10ULL
+                              : p->dual_normed ? 9ULL
+                                               : 8ULL) ||
         !ShapedOperand(q, 0, {width, layout->streams, tokens, 1}) ||
         !ShapedOperand(q, 1, {width * layout->streams, layout->mixes, 1, 1}) ||
         !ShapedOperand(q, 2, {3, 1, 1, 1}) || !ShapedOperand(q, 3, {layout->mixes, 1, 1, 1}) ||

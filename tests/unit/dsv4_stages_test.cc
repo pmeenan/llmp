@@ -447,7 +447,8 @@ TEST_F(Dsv4StagesTest, GenericHcPostNormMatchesReferenceAcrossWidthsAndStreams) 
     std::int64_t streams;
     std::int64_t rows;
   };
-  for (const auto [width, streams, rows] : std::array<Case, 5>{
+  for (const auto [width, streams, rows] : std::array<Case, 10>{
+           Case{5120, 4, 3}, Case{8192, 4, 2}, Case{8193, 4, 1}, Case{4097, 3, 2}, Case{3072, 4, 2},
            Case{64, 3, 16}, Case{384, 5, 8}, Case{128, 1, 4}, Case{64, 8, 4}, Case{16, 2, 65537}}) {
     const std::int64_t flat_dim = width * streams;
     const std::string what = std::format("width {}, streams {}, rows {}", width, streams, rows);

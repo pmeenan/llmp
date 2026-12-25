@@ -10503,7 +10503,7 @@ std::expected<void, KernelFailure> CheckMxfp8Siblings(const ggml_tensor* node) {
 
 ggml_tensor* SinkhornCorridorInit(ggml_context* context, ggml_tensor* x, ggml_tensor* fn,
                                   ggml_tensor* scale, ggml_tensor* base, ggml_tensor* norm,
-                                  const SinkhornCorridorParams& params) {
+                                  const SinkhornCorridorParams& params, ggml_tensor* previous) {
   constexpr auto kStreams = static_cast<std::int64_t>(kSinkhornCorridorStreams);
   constexpr auto kMixes = static_cast<std::int64_t>(kSinkhornCorridorMixes);
   if (!context || !x || !fn || !scale || !base || !norm || x->ne[0] <= 0 || x->ne[1] != kStreams ||
@@ -10512,12 +10512,17 @@ ggml_tensor* SinkhornCorridorInit(ggml_context* context, ggml_tensor* x, ggml_te
       params.iterations == 0 || params.streams != kSinkhornCorridorStreams ||
       params.f16_normed > 2U || !std::isfinite(params.rms_eps) || params.rms_eps <= 0.0F ||
       !std::isfinite(params.hc_eps) || params.hc_eps < 0.0F ||
-      !SinkhornCorridorWeightType(fn->type)) {
+      !SinkhornCorridorWeightType(fn->type) ||
+      (previous &&
+       (previous->type != GGML_TYPE_F32 || fn->type != GGML_TYPE_F32 ||
+        previous->ne[0] != kStreams || previous->ne[1] != x->ne[2] || previous->ne[2] != 1 ||
+        previous->ne[3] != 1 || !ggml_is_contiguous(previous)))) {
     return nullptr;
   }
-  const auto layout = SinkhornCorridorShape(
-      static_cast<std::uint64_t>(x->ne[0]), params.streams, static_cast<std::uint64_t>(x->ne[2]),
-      /*has_post=*/false, params.f16_normed == 1U, params.f16_normed == 2U);
+  const auto layout = SinkhornCorridorShape(static_cast<std::uint64_t>(x->ne[0]), params.streams,
+                                            static_cast<std::uint64_t>(x->ne[2]),
+                                            /*has_post=*/false, params.f16_normed == 1U,
+                                            params.f16_normed == 2U, false, 0, previous != nullptr);
   if (!layout) return nullptr;
   constexpr auto offset = GGML_MAX_OP_PARAMS - sizeof(SinkhornCorridorParams);
   static_assert(sizeof(LlmpCustomParams) <= offset);
@@ -10526,6 +10531,7 @@ ggml_tensor* SinkhornCorridorInit(ggml_context* context, ggml_tensor* x, ggml_te
   ggml_tensor* node =
       Custom(context, GGML_TYPE_F32, {static_cast<std::int64_t>(layout->output_bytes / 4), 1, 1, 1},
              {x, fn, scale, base, norm}, kTagSinkhornCorridor.data());
+  node->src[5] = previous;
   std::memcpy(reinterpret_cast<char*>(node->op_params) + offset, &stored, sizeof(stored));
   return node;
 }

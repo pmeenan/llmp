@@ -198,8 +198,8 @@ __global__ __launch_bounds__(kBlock) void GenericHcNormF16Kernel(const float* __
   }
 }
 
-template <int kBlock, typename T>
-__global__ __launch_bounds__(kBlock) void GenericHcPostNormF16Kernel(
+template <int kBlock, int kCols, typename T>
+__global__ __launch_bounds__(kBlock) void HcPostNormRowsKernel(
     const float* __restrict__ x, const float* __restrict__ residual, const float* __restrict__ post,
     const float* __restrict__ comb, float* __restrict__ expanded, T* __restrict__ normalized,
     std::size_t width, std::size_t streams, std::size_t rows, float epsilon, RmsNormOrder order) {
@@ -226,36 +226,55 @@ __global__ __launch_bounds__(kBlock) void GenericHcPostNormF16Kernel(
       er[col] = v;
       return v;
     };
+    // Preserve GGML's virtual thread order. Each thread normalizes its
+    // own columns, so only oversized rows have to reload the expanded output.
     float sum = 0.0f;
-    if (order.vec) {
-      const std::size_t n4 = flat / 4;
-      for (int k = 0; k < order.vpt; ++k) {
-        const std::size_t i = tid + (static_cast<std::size_t>(k) * order.block);
-        if (tid < static_cast<std::size_t>(order.block) && i < n4) {
-          const float a = post_value((4 * i) + 0);
-          const float b = post_value((4 * i) + 1);
-          const float c = post_value((4 * i) + 2);
-          const float d = post_value((4 * i) + 3);
-          sum = RmsNormAdd4(sum, make_float4(a, b, c, d));
+    float values[kCols == 0 ? 1 : kCols];
+    if constexpr (kCols != 0) {
+      if (order.vec) {
+#pragma unroll
+        for (int j = 0; j < kCols; j += 4) {
+          const auto col = 4 * tid + j * kBlock;
+          if (col < flat) {
+#pragma unroll
+            for (int i = 0; i < 4; ++i) values[j + i] = post_value(col + i);
+            sum = RmsNormAdd4(sum,
+                              make_float4(values[j], values[j + 1], values[j + 2], values[j + 3]));
+          }
+        }
+      } else {
+#pragma unroll
+        for (int j = 0; j < kCols; ++j) {
+          const auto col = tid + j * kBlock;
+          if (col < flat) {
+            values[j] = post_value(col);
+            sum += values[j] * values[j];
+          }
         }
       }
     } else {
-      for (std::size_t col = tid; col < flat; col += static_cast<std::size_t>(order.block)) {
+      for (std::size_t col = tid; col < flat; col += kBlock) {
         const float v = post_value(col);
         sum += v * v;
       }
     }
-    // block_reduce's barrier makes every thread's expanded values visible
-    // to the block before the normalization reads them back.
     sum = block_reduce<block_reduce_method::SUM, kBlock>(sum, sums);
     const float scale = RmsNormScale(sum, static_cast<std::int64_t>(flat), epsilon, order);
-    for (std::size_t col = tid; col < flat; col += kBlock) {
-      const float y = scale * er[col];
+    const auto store = [&](std::size_t col, float v) {
       if constexpr (std::is_same_v<T, half>) {
-        nr[col] = __float2half_rn(y);
+        nr[col] = __float2half_rn(scale * v);
       } else {
-        nr[col] = y;
+        nr[col] = scale * v;
       }
+    };
+    if constexpr (kCols != 0) {
+#pragma unroll
+      for (int j = 0; j < kCols; ++j) {
+        const auto col = order.vec ? 4 * tid + (j / 4) * 4 * kBlock + j % 4 : tid + j * kBlock;
+        if (col < flat) store(col, values[j]);
+      }
+    } else {
+      for (std::size_t col = tid; col < flat; col += kBlock) store(col, er[col]);
     }
     if (row + gridDim.x < rows) {
       __syncthreads();
@@ -340,12 +359,25 @@ std::expected<void, KernelFailure> RunDsv4HcPostNormF16(LaunchContext& launch, g
       RmsNormOrderOf(static_cast<std::int64_t>(flat), detail::AlignedEverywhere(post, 16));
   return launch.Run(base::Bytes(0), [=](auto& context) {
     WithRows(norm, [&](auto* normalized) {
-      if (flat < 1024) {
-        GenericHcPostNormF16Kernel<256><<<grid, 256, 32 * sizeof(float), context.stream()>>>(
+      const auto run = [&]<int block, int cols>() {
+        HcPostNormRowsKernel<block, cols><<<grid, block, 32 * sizeof(float), context.stream()>>>(
             x, residual, weights, comb, expanded, normalized, width, streams, rows, epsilon, order);
+      };
+      // Dispatch on the number of live values per thread, rounded up
+      // to a compiled register capacity. Wider rows use the reload path.
+      const auto columns = (flat + kThreads - 1) / kThreads;
+      if (flat < kThreads) {
+        run.template operator()<256, 4>();
+      } else if (columns <= 4) {
+        run.template operator()<1024, 4>();
+      } else if (columns <= 16) {
+        run.template operator()<1024, 16>();
+      } else if (columns <= 20) {
+        run.template operator()<1024, 20>();
+      } else if (columns <= 32) {
+        run.template operator()<1024, 32>();
       } else {
-        GenericHcPostNormF16Kernel<1024><<<grid, 1024, 32 * sizeof(float), context.stream()>>>(
-            x, residual, weights, comb, expanded, normalized, width, streams, rows, epsilon, order);
+        run.template operator()<1024, 0>();
       }
     });
     CUDA_CHECK(cudaGetLastError());

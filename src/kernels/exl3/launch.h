@@ -178,6 +178,12 @@ class LaunchContext {
   std::expected<void, KernelFailure> ConvertInputF32(std::uint64_t source,
                                                      std::uint64_t destination,
                                                      std::uint64_t elements);
+  // Independent packed inputs and outputs, one rotation scratch row set per
+  // head. An unsupported launch leaves the stream untouched for fallback.
+  std::expected<bool, KernelFailure> TryBatchedGemv(const LinearOperands& first,
+                                                    const GemmPlan& plan,
+                                                    std::span<const Weights> heads,
+                                                    std::uint64_t x_stride, std::uint64_t y_stride);
   // Whether Gemm() will dispatch to the PDL 128-column GEMV path (which
   // supports inline F32->FP16 input rounding via LinearOperands::x_is_f32).
   [[nodiscard]] bool PdlGemv128Eligible(int m, int bits, bool half_bit, int shape) const noexcept;

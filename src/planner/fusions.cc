@@ -207,6 +207,19 @@ class Building {
     }
     return true;
   }
+  // HC parameter conversions can follow the fusion point. Pull only
+  // parameter chains and emit dependencies before their consumers.
+  bool PullParameters(NodeId place, std::span<const TensorId> sources) {
+    for (const TensorId t : sources) {
+      if (!t.valid()) continue;
+      const NodeId id = Made(c_, t);
+      if (id < place || Has(id)) continue;
+      if (!Parameter(c_, t) || !Add(id)) return false;
+      if (!PullParameters(place, c_.node(id).sources())) return false;
+      pulled_.push_back(id);
+    }
+    return true;
+  }
   std::vector<NodeId> TakePulled() { return std::move(pulled_); }
   // Whether every reader of every output of the match's nodes but `outs`
   // is a node of the match, and none is the step's (or the root of what the
@@ -518,7 +531,7 @@ std::optional<Mix> MixAt(const MatchContext& c, NodeId anchor) {
       continue;
     }
     if (reader_node.key != Prim(Op::kMatMul) || reader_node.src[1] != xn ||
-        !Weight(c, reader_node.src[0])) {
+        !Parameter(c, reader_node.src[0])) {
       return std::nullopt;
     }
     const auto s = OnlyOf(c, reader_node.out[0], Op::kScale);
@@ -548,7 +561,7 @@ std::optional<Mix> MixAt(const MatchContext& c, NodeId anchor) {
   }
   m.w_down = c.node(m.d).src[0];
   const auto p = OnlyOf(c, c.node(m.u1).out[0], Op::kMatMul);
-  if (!p || c.node(*p).src[1] != c.node(m.u1).out[0] || !Weight(c, c.node(*p).src[0])) {
+  if (!p || c.node(*p).src[1] != c.node(m.u1).out[0] || !Parameter(c, c.node(*p).src[0])) {
     return std::nullopt;
   }
   m.p = *p;
@@ -749,7 +762,7 @@ std::optional<Match> HcPrepMatch(const MatchContext& c, NodeId anchor) {
     return std::nullopt;
   }
   const std::array<TensorId, 4> leaves = {m.w_norm, m.w_down, m.w_up, m.w_inject};
-  if (!b.Pull(m.m1, leaves)) {
+  if (!b.PullParameters(m.m1, leaves)) {
     return std::nullopt;
   }
   const TensorId mixed = c.node(m.s2).out[0];
@@ -3877,8 +3890,8 @@ bool PrimitiveDefinition(const MatchContext& c, Building& match, const ir::Graph
   // A shared weight's direct view stays joined even inside an owner's
   // fragment. It contains no owner data; all computed values still have
   // to belong to the anchor's owner.
-  const bool weight_view = got.key == Prim(Op::kView) && got.nsrc == 1 && Weight(c, got.src[0]) &&
-                           std::ranges::contains(sources, got.src[0]);
+  const bool weight_view = got.key == Prim(Op::kView) && got.nsrc == 1 &&
+                           Parameter(c, got.src[0]) && std::ranges::contains(sources, got.src[0]);
   if (want.key != got.key || want.params != got.params || want.nsrc != got.nsrc || want.nout != 1 ||
       got.nout != 1 || wd.shape().ne != gd.shape().ne || wd.format.encoding != gd.format.encoding ||
       wd.format.layout != gd.format.layout || wd.is_view() != gd.is_view() ||
@@ -3980,7 +3993,7 @@ std::optional<Match> SinkhornHcPreMatch(const MatchContext& c, NodeId anchor) {
   // address these whole weights, never an offset within a containing root.
   if (!ir::IsContiguous(xd)) return std::nullopt;
   for (std::size_t i = 1; i < sources.size(); ++i)
-    if (!Weight(c, sources[i]) || !ir::IsContiguous(c.tensor(sources[i]))) return std::nullopt;
+    if (!Parameter(c, sources[i]) || !ir::IsContiguous(c.tensor(sources[i]))) return std::nullopt;
   const TensorId mixes = c.node(product).out[0];
   for (const NodeId comb_id : c.readers(mixes)) {
     if (!Is(c, comb_id, Op::kHcMix)) continue;
@@ -4427,8 +4440,8 @@ std::optional<Match> FinishSinkhornCorridor(const MatchContext& c, const ir::Nod
         }
         if (!added) continue;
         if (pull_weights &&
-            !match.Pull(place, std::span<const TensorId>(eff_sources_buf.data(), kSources)
-                                   .subspan(weight_start))) {
+            !match.PullParameters(place, std::span<const TensorId>(eff_sources_buf.data(), kSources)
+                                             .subspan(weight_start))) {
           continue;
         }
 
@@ -4606,7 +4619,7 @@ std::optional<Match> MatchSinkhornCorridorImpl(const MatchContext& c, NodeId anc
       return std::nullopt;
     }
     for (std::size_t i = 4; i < sources.size(); ++i) {
-      if (!Weight(c, sources[i]) || !ir::IsContiguous(c.tensor(sources[i]))) return std::nullopt;
+      if (!Parameter(c, sources[i]) || !ir::IsContiguous(c.tensor(sources[i]))) return std::nullopt;
     }
     if (c.tensor(sources[2]).format.layout != format::Layout::kDense ||
         c.tensor(sources[2]).nb[0] != sizeof(float) ||
@@ -4644,7 +4657,7 @@ std::optional<Match> MatchSinkhornCorridorImpl(const MatchContext& c, NodeId anc
     const std::array<TensorId, 5> sources{end_node.src[0], end_node.src[1], end_node.src[2],
                                           end_node.src[3], end_node.src[4]};
     for (std::size_t i = 1; i < sources.size(); ++i) {
-      if (!Weight(c, sources[i]) || !ir::IsContiguous(c.tensor(sources[i]))) return std::nullopt;
+      if (!Parameter(c, sources[i]) || !ir::IsContiguous(c.tensor(sources[i]))) return std::nullopt;
     }
     const std::array<TensorId, 3> outputs{end_node.out[0], end_node.out[1], end_node.out[2]};
     const std::array<NodeId, 1> body_nodes{anchor};
@@ -4677,7 +4690,7 @@ std::optional<Match> MatchSinkhornCorridorImpl(const MatchContext& c, NodeId anc
   } else {
     return std::nullopt;
   }
-  if (!Weight(c, norm) || !ir::IsContiguous(c.tensor(norm))) return std::nullopt;
+  if (!Parameter(c, norm) || !ir::IsContiguous(c.tensor(norm))) return std::nullopt;
 
   const NodeId fold_id = Made(c, folded);
   if (!Is(c, fold_id, Op::kHcPre) || c.taken(fold_id)) return std::nullopt;
@@ -4718,7 +4731,7 @@ std::optional<Match> MatchSinkhornCorridorImpl(const MatchContext& c, NodeId anc
   const TensorId mixes = c.node(pre_run_v).src[0];
   const TensorId scale = c.node(pre_scale_v).src[0];
   const TensorId base = c.node(pre_base_v).src[0];
-  if (!Weight(c, scale) || !Weight(c, base) || !ir::IsContiguous(c.tensor(scale)) ||
+  if (!Parameter(c, scale) || !Parameter(c, base) || !ir::IsContiguous(c.tensor(scale)) ||
       !ir::IsContiguous(c.tensor(base))) {
     return std::nullopt;
   }
@@ -4743,7 +4756,7 @@ std::optional<Match> MatchSinkhornCorridorImpl(const MatchContext& c, NodeId anc
   }
   const TensorId fn = c.node(mix_prod_id).src[0];
   const TensorId flat_norm = c.node(mix_prod_id).src[1];
-  if (!Weight(c, fn) || !ir::IsContiguous(c.tensor(fn))) return std::nullopt;
+  if (!Parameter(c, fn) || !ir::IsContiguous(c.tensor(fn))) return std::nullopt;
 
   // Locate comb (Op::kHcMix kSinkhorn) and post tail reading `mixes`.
   NodeId comb_id{};
@@ -7698,6 +7711,40 @@ std::optional<Match> TrellisProductsMatch(const MatchContext& c, NodeId anchor) 
   }
   const TensorId x = p.src[1];
   const ir::TensorDesc& xd = c.tensor(x);
+  // A batched trellis product already rounds its F32 input to F16.
+  // Convert directly from the row-contiguous permuted view at the copy's
+  // original position, leaving the product and its output layout unchanged.
+  if (xd.ne(2) > 1 && xd.ne(3) == 1 && xd.format.encoding == Encoding::kF32) {
+    const auto copy = Made(c, x);
+    const auto weight = p.src[0];
+    const auto& wd = c.tensor(weight);
+    if (!Is(c, copy, Op::kCont) || Only(c, x) != anchor || c.kept(x) || c.external(x) ||
+        !Weight(c, weight) || wd.format.encoding != Encoding::kExl3Trellis ||
+        wd.format.layout != format::Layout::kExl3Tiles || wd.ne(2) != xd.ne(2) ||
+        p.Params<ir::ProductParams>().arithmetic != ir::ProductArithmetic::kImplementation)
+      return std::nullopt;
+    const auto view = c.node(copy).src[0];
+    const auto& vd = c.tensor(view);
+    const auto packed = DenseDesc(Encoding::kF16, {xd.ne(0), xd.ne(1), xd.ne(2)});
+    if (vd.shape().ne != xd.shape().ne || vd.nb[0] != sizeof(float) ||
+        vd.format.encoding != Encoding::kF32 || !Is(c, Made(c, view), Op::kPermute) ||
+        !Has(c, Prim(Op::kConvert), std::array{&vd}, std::array{&packed}, {}) ||
+        !Has(c, p.key, std::array{&wd, &packed}, std::array{&c.tensor(p.out[0])}, p.params))
+      return std::nullopt;
+    Building match(c);
+    if (!match.Add({copy, anchor}) || !match.Closed(p.outputs())) return std::nullopt;
+    auto emit = [=](RewriteContext& r, int id) {
+      ContextOf(r, r.original().node(id == 0 ? copy : anchor));
+      if (id == 0) {
+        r.local().push_back(r.builder().Convert(r.Map(view), Encoding::kF16));
+      } else {
+        const std::array src{r.Map(weight), r.local()[0]};
+        const std::array req{r.original().tensor(p.out[0])};
+        r.Set(p.out[0], r.builder().Emit(p.key, p.params, src, req)[0]);
+      }
+    };
+    return match.Finish({{copy, 0}, {anchor, 1}}, std::move(emit), {view, weight});
+  }
   const bool x_already_f16 = xd.format.encoding == Encoding::kF16;
   if ((xd.format.encoding != Encoding::kF32 && !x_already_f16) || xd.ne(2) != 1 || xd.ne(3) != 1 ||
       !ir::IsContiguous(xd)) {

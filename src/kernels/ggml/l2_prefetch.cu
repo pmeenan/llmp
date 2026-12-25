@@ -68,29 +68,37 @@ std::unexpected<KernelFailure> CudaFailure(const char* what, cudaError_t error) 
 
 }  // namespace
 
-std::uint64_t QueryL2PrefetchCacheBytes(int device) {
+namespace {
+struct PrefetchFacts {
+  std::uint64_t bytes = 0;
+  bool unified = false;
+};
+
+PrefetchFacts CachedPrefetchFacts(int device) {
   static std::array<std::once_flag, kMaxDevices> once;
-  static std::array<std::uint64_t, kMaxDevices> cached{};
+  static std::array<PrefetchFacts, kMaxDevices> cached{};
   if (device < 0 || device >= kMaxDevices) {
-    return 0;
+    return {};
   }
   std::call_once(once[static_cast<std::size_t>(device)], [device] {
     const auto facts = providers::QueryDeviceFacts(device);
-    cached[static_cast<std::size_t>(device)] = facts ? facts->l2_cache_bytes : 0U;
+    if (facts) cached[static_cast<std::size_t>(device)] = {facts->l2_cache_bytes, facts->unified};
   });
   return cached[static_cast<std::size_t>(device)];
 }
 
+}  // namespace
+
+std::uint64_t QueryL2PrefetchCacheBytes(int device) { return CachedPrefetchFacts(device).bytes; }
+
 bool L2PrefetchDeviceEligible(int device) {
-  return QueryL2PrefetchCacheBytes(device) >= kL2PrefetchMinL2Bytes;
+  const auto facts = CachedPrefetchFacts(device);
+  return L2PrefetchBudget(facts.bytes, facts.unified) != 0;
 }
 
 std::uint64_t L2PrefetchMaxWeightBytes(int device) {
-  const std::uint64_t l2_bytes = QueryL2PrefetchCacheBytes(device);
-  if (l2_bytes < kL2PrefetchMinL2Bytes) {
-    return 0;
-  }
-  return std::min<std::uint64_t>(l2_bytes / 2, kL2PrefetchMaxWeightCapBytes);
+  const auto facts = CachedPrefetchFacts(device);
+  return L2PrefetchBudget(facts.bytes, facts.unified);
 }
 
 void EnsureL2PrefetchSideStream(const LaunchContext* owner, int device) {

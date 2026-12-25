@@ -1263,11 +1263,16 @@ std::expected<FragmentOut, std::string> Emitter::Emit() {
                                o_desc.ne(2) == d_.groups && o_desc.ne(3) == 1)
                                   ? o_w
                                   : b_.Reshape(o_w, Shape({per, d_.o_rank, d_.groups}));
-  if (o_desc.format.encoding == format::Encoding::kExl3Trellis) {
-    out = b_.Cont(out);
+  // Permuting a singleton axis leaves the addressed sequence packed.
+  // Canonicalize those strides with a view on both sides of the product.
+  const bool trellis = o_desc.format.encoding == format::Encoding::kExl3Trellis;
+  if (trellis) {
+    const auto input = Desc(b_, out);
+    out = ir::IsContiguous(input) ? b_.Reshape(out, input.shape()) : b_.Cont(out);
   }
   ir::TensorId low = b_.Permute(b_.MatMul(groups, out), {0, 2, 1, 3});
-  low = b_.Cont(low, Shape({d_.o_rank * d_.groups, rows}));
+  const auto packed = Shape({d_.o_rank * d_.groups, rows});
+  low = trellis && ir::IsContiguous(Desc(b_, low)) ? b_.Reshape(low, packed) : b_.Cont(low, packed);
   ir::TensorId projected = b_.MatMul(f_.Weight(kOutB), low);
   if (d_.placement == "sandwich") {
     projected = b_.Mul(b_.RmsNorm(projected, d_.eps), parameters_.Norm(kPostNorm));

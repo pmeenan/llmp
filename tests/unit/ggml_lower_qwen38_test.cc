@@ -6243,12 +6243,12 @@ TEST(GgmlLowerQwen38Test, KdaPipelineFusionsConvSiblingsDirectStateAndNormGate) 
       weights.push_back({.role = "q_conv", .tensor = "l0.q_conv"});
       weights.push_back({.role = "k_conv", .tensor = "l0.k_conv"});
       weights.push_back({.role = "v_conv", .tensor = "l0.v_conv"});
-      tensors.push_back(make_t("l0.q", llmp::format::Encoding::kQ4_K, {kWidth, kHd}));
-      tensors.push_back(make_t("l0.k", llmp::format::Encoding::kQ4_K, {kWidth, kHd}));
-      tensors.push_back(make_t("l0.v", llmp::format::Encoding::kQ4_K, {kWidth, kHd}));
-      tensors.push_back(make_t("l0.q_conv", llmp::format::Encoding::kF32, {kConv, kHd}));
-      tensors.push_back(make_t("l0.k_conv", llmp::format::Encoding::kF32, {kConv, kHd}));
-      tensors.push_back(make_t("l0.v_conv", llmp::format::Encoding::kF32, {kConv, kHd}));
+      tensors.push_back(make_t("l0.q", llmp::format::Encoding::kBF16, {kWidth, kHd}));
+      tensors.push_back(make_t("l0.k", llmp::format::Encoding::kBF16, {kWidth, kHd}));
+      tensors.push_back(make_t("l0.v", llmp::format::Encoding::kBF16, {kWidth, kHd}));
+      tensors.push_back(make_t("l0.q_conv", llmp::format::Encoding::kBF16, {kConv, kHd}));
+      tensors.push_back(make_t("l0.k_conv", llmp::format::Encoding::kBF16, {kConv, kHd}));
+      tensors.push_back(make_t("l0.v_conv", llmp::format::Encoding::kBF16, {kConv, kHd}));
     }
     stage.layers
         .push_back(
@@ -6381,38 +6381,30 @@ TEST(GgmlLowerQwen38Test, KdaPipelineFusionsConvSiblingsDirectStateAndNormGate) 
       return c;
     };
 
-    // 1. Decode (T=1): fused_qkv uses owners_conv (in-place conv state, 0 set_rows) +
-    //    kda.owners_step_fused; unfused QKV uses direct fused_step + 1 set_rows. Both keep
-    //    [f_a | beta | g_a] siblings and norm_gate.
-    {
-      const pl::StepShape decode_shape{
-          .stage = 0,
-          .phase = pl::Phase::kDecode,
-          .segments = {{.slot = 0, .rows = 1, .past = 40, .outputs = 1, .want_head = true}}};
-      auto step = co::BuildStep(spec, 0, decode_shape, bindings);
+    // Joined and separate QKV projections share one convolution and
+    // one in-place recurrence for the whole decode cohort.
+    // Split BF16 Q/K/V add a second projection group alongside f_a, beta and g_a.
+    const auto sibling_groups = fused_qkv ? 1U : 2U;
+    for (const unsigned owners : {1U, 4U}) {
+      pl::StepShape wave{.stage = 0, .phase = pl::Phase::kDecode, .segments = {}};
+      for (unsigned o = 0; o < owners; ++o)
+        wave.segments.push_back({.slot = static_cast<std::uint8_t>(o),
+                                 .rows = 1,
+                                 .past = 40 + o,
+                                 .outputs = 1,
+                                 .want_head = true});
+      auto step = co::BuildStep(spec, 0, wave, bindings);
       ASSERT_TRUE(step.has_value()) << step.error();
-      const Counts c = lower_and_count(*step, decode_shape);
+      const Counts c = lower_and_count(*step, wave);
+      EXPECT_EQ(c.gdn_owners_conv, 1U);
+      EXPECT_EQ(c.kda_owners_step_fused, 1U);
+      EXPECT_EQ(c.gdn_conv + c.ssm_conv + c.kda_step + c.set_rows, 0U);
       EXPECT_EQ(c.gdn_norm_gate, 1U);
-      EXPECT_EQ(c.bf16_siblings, 1U);
-      EXPECT_EQ(c.bf16_sibling_outputs, 3U);
-      EXPECT_EQ(c.recurrent_state_set_rows, 0U);
-      if (fused_qkv) {
-        EXPECT_EQ(c.kda_owners_step_fused, 1U);
-        EXPECT_EQ(c.kda_step, 0U);
-        EXPECT_EQ(c.gdn_owners_conv, 1U);
-        EXPECT_EQ(c.gdn_conv, 0U);
-        EXPECT_EQ(c.set_rows, 0U);
-        EXPECT_EQ(c.ssm_conv, 0U);
-      } else {
-        EXPECT_EQ(c.kda_step, 1U);
-        EXPECT_EQ(c.kda_write_flag, 0);
-        EXPECT_EQ(c.kda_state_only_flag, 0);
-        EXPECT_EQ(c.set_rows, 1U);
-      }
+      EXPECT_EQ(c.bf16_siblings, sibling_groups);
+      EXPECT_EQ(c.bf16_sibling_outputs, 3U * sibling_groups);
     }
 
-    // 2. Prefill (T=64): fused_qkv lowers gdn.conv + kda.decay_gate + chunk + norm_gate into
-    //    llmp.kda.conv_decay_chunk_norm_gate; unfused QKV uses llmp.kda.decay_chunk_norm_gate.
+    // Prefill uses the same joined convolution for either weight layout.
     {
       const pl::StepShape prefill_shape{
           .stage = 0,
@@ -6426,17 +6418,11 @@ TEST(GgmlLowerQwen38Test, KdaPipelineFusionsConvSiblingsDirectStateAndNormGate) 
       EXPECT_EQ(c.gdn_norm_gate, 0U);
       EXPECT_EQ(c.recurrent_state_set_rows, 0U);
       EXPECT_EQ(c.set_rows, 1U);
-      if (fused_qkv) {
-        EXPECT_EQ(c.kda_conv_decay_chunk_norm_gate, 1U);
-        EXPECT_EQ(c.kda_decay_chunk_norm_gate, 0U);
-        EXPECT_EQ(c.kda_chunk_norm_gate, 0U);
-        EXPECT_EQ(c.gdn_conv, 0U);
-        EXPECT_EQ(c.ssm_conv, 0U);
-      } else {
-        EXPECT_EQ(c.kda_decay_chunk_norm_gate, 1U);
-        EXPECT_EQ(c.kda_conv_decay_chunk_norm_gate, 0U);
-        EXPECT_EQ(c.kda_chunk_norm_gate, 0U);
-      }
+      EXPECT_EQ(c.kda_conv_decay_chunk_norm_gate, 1U);
+      EXPECT_EQ(c.kda_decay_chunk_norm_gate, 0U);
+      EXPECT_EQ(c.kda_chunk_norm_gate, 0U);
+      EXPECT_EQ(c.gdn_conv, 0U);
+      EXPECT_EQ(c.ssm_conv, 0U);
     }
 
     // 3. Speculative Verify (T=4): read-only fused_step (write_flag=1), no gdn.history.
@@ -6452,12 +6438,12 @@ TEST(GgmlLowerQwen38Test, KdaPipelineFusionsConvSiblingsDirectStateAndNormGate) 
       EXPECT_EQ(c.kda_write_flag, 1);
       EXPECT_EQ(c.kda_state_only_flag, 0);
       EXPECT_EQ(c.gdn_norm_gate, 1U);
-      EXPECT_EQ(c.bf16_siblings, 1U);
-      EXPECT_EQ(c.bf16_sibling_outputs, 3U);
+      EXPECT_EQ(c.bf16_siblings, sibling_groups);
+      EXPECT_EQ(c.bf16_sibling_outputs, 3U * sibling_groups);
       EXPECT_EQ(c.gdn_history, 0U);
       EXPECT_EQ(c.recurrent_state_set_rows, 0U);
       EXPECT_EQ(c.set_rows, 4U);
-      if (fused_qkv) {
+      {
         EXPECT_EQ(c.gdn_conv, 1U);
         EXPECT_EQ(c.ssm_conv, 0U);
       }
@@ -6478,7 +6464,7 @@ TEST(GgmlLowerQwen38Test, KdaPipelineFusionsConvSiblingsDirectStateAndNormGate) 
       EXPECT_EQ(c.kda_state_only_flag, 1);
       EXPECT_EQ(c.recurrent_state_set_rows, 0U);
       EXPECT_EQ(c.set_rows, 1U);
-      if (fused_qkv) {
+      {
         EXPECT_EQ(c.gdn_history, 1U);
         EXPECT_EQ(c.ssm_conv, 0U);
       }

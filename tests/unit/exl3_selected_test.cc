@@ -1880,7 +1880,7 @@ void UploadWeight(DeviceBuffers& buffers, Product& product, std::size_t operand,
   }
 }
 
-TEST(Exl3SelectedTest, BatchedReconstructionMatchesIndependentGroupProducts) {
+void CheckBatchedGroupProducts(unsigned rows, int bits, std::string_view implementation) {
   const auto packed = Checked(ex::QueryPackedCapacity(0));
   const auto gemv = Checked(ex::QueryGemvCapacity(0));
   const auto source = Checked(ex::SelectedSource(ex::FrozenCache::k40G, gemv, packed, true));
@@ -1892,25 +1892,25 @@ TEST(Exl3SelectedTest, BatchedReconstructionMatchesIndependentGroupProducts) {
   const auto persistent = source->persistent_bytes();
   auto launch = Checked(source->Launch(0, *execution, stream,
                                        {.base = buffers.Take(persistent), .bytes = persistent}));
-  constexpr unsigned k = 256, n = 128, rows = 1024, groups = 8;
-  auto arena = Checked(kg::TensorArena::Create(256));
+  constexpr unsigned k = 256, n = 128, groups = 8;
+  auto arena = Checked(kg::TensorArena::Create(512));
   auto* ctx = arena.context();
-  auto full = Make(ctx, rows, k, n, Encoding::kF32);
+  auto full = Make(ctx, static_cast<int>(rows), k, n, Encoding::kF32, bits);
   for (auto& part : full.inputs[0].parts)
     part.tensor = kg::Ref(
         ggml_new_tensor_2d(ctx, GGML_TYPE_I8, ggml_nelements(kg::TensorOf(part.tensor)), groups));
   UploadWeight(buffers, full, 0, 39);
   const auto x = buffers.Upload(SmallValues(groups * rows * k, true, 13));
   const auto impl =
-      std::ranges::find(declarations, "exl3.device.linear.reconstruct_fused.f32_input",
-                        &llmp::execution::Implementation::name);
+      std::ranges::find(declarations, implementation, &llmp::execution::Implementation::name);
   ASSERT_NE(impl, declarations.end());
   std::vector<float> reference(groups * rows * n);
-  // Independent 2D calls, two four-group rank slices, and one eight-group call
+  // Independent calls, full batches and partial four-head groups
   // share a handle to catch descriptor cache collisions between batch counts.
-  for (unsigned batch : {1U, 4U, 8U}) {
-    for (unsigned first = 0; first < groups; first += batch) {
-      auto product = Make(ctx, rows, k, n, Encoding::kF32);
+  for (unsigned batch : {1U, 3U, 4U, 5U, 6U, 8U}) {
+    if (rows > 4 && groups % batch != 0) continue;
+    for (unsigned first = 0; first + batch <= groups; first += batch) {
+      auto product = Make(ctx, static_cast<int>(rows), k, n, Encoding::kF32, bits);
       auto& weight = product.inputs[0];
       if (batch > 1) weight.desc.format.shape = ir::ShapeOf({k, n, batch});
       for (std::size_t j = 0; j < weight.parts.size(); ++j) {
@@ -1939,6 +1939,20 @@ TEST(Exl3SelectedTest, BatchedReconstructionMatchesIndependentGroupProducts) {
       auto ran = (*bound)->Run(native);
       ASSERT_TRUE(ran) << ran.error().detail;
       ASSERT_EQ(cudaStreamSynchronize(static_cast<cudaStream_t>(native.handle)), cudaSuccess);
+      if (rows <= 4 && batch > 1) {
+        // One GEMV per group of four heads, with a shared rotation
+        // launch for multirow products. No separate input conversion.
+        auto* cuda_stream = static_cast<cudaStream_t>(native.handle);
+        ASSERT_EQ(cudaStreamBeginCapture(cuda_stream, cudaStreamCaptureModeRelaxed), cudaSuccess);
+        const auto captured = (*bound)->Run(native);
+        cudaGraph_t graph = nullptr;
+        ASSERT_EQ(cudaStreamEndCapture(cuda_stream, &graph), cudaSuccess);
+        ASSERT_TRUE(captured) << captured.error().detail;
+        std::size_t nodes = 0;
+        ASSERT_EQ(cudaGraphGetNodes(graph, nullptr, &nodes), cudaSuccess);
+        EXPECT_EQ(nodes, ((batch + 3) / 4) * (rows == 1 ? 1U : 2U));
+        ASSERT_EQ(cudaGraphDestroy(graph), cudaSuccess);
+      }
       std::vector<float> values(batch * rows * n);
       ASSERT_EQ(
           cudaMemcpy(values.data(), reinterpret_cast<void*>(y), bytes, cudaMemcpyDeviceToHost),
@@ -1960,6 +1974,16 @@ TEST(Exl3SelectedTest, BatchedReconstructionMatchesIndependentGroupProducts) {
   EXPECT_TRUE(execution->Release(fence));
   launch.reset();
   EXPECT_TRUE(execution->DestroyStream(stream));
+}
+
+TEST(Exl3SelectedTest, BatchedReconstructionMatchesIndependentGroupProducts) {
+  CheckBatchedGroupProducts(1024, 4, "exl3.device.linear.reconstruct_fused.f32_input");
+}
+
+TEST(Exl3SelectedTest, BatchedDecodeMatchesIndependentGroupProducts) {
+  for (unsigned rows : {1U, 2U, 4U})
+    for (int bits : {5, 6, 8})
+      CheckBatchedGroupProducts(rows, bits, "exl3.device.linear.gemm.f32_input");
 }
 
 struct ReplayCase {

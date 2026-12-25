@@ -74,6 +74,7 @@ struct SinkhornCorridorLayout {
   std::uint64_t normed_mxfp8_scales_off = 0;  // MXFP8 RowsLayout swizzled E8M0 scales
   std::uint64_t post_off = 0;                 // [4, T] F32
   std::uint64_t comb_off = 0;                 // [4, 4, T] F32
+  std::uint64_t next_pre_off = 0;             // [4,T] F32 for shifted inputs
   std::uint64_t output_bytes = 0;
 };
 
@@ -93,7 +94,7 @@ enum class SinkhornCorridorSchedule : std::uint8_t {
 std::optional<SinkhornCorridorLayout> SinkhornCorridorShape(
     std::uint64_t width, std::uint64_t streams, std::uint64_t rows, bool has_post,
     bool f16_normed = false, bool dual_normed = false, bool bf16_h_out = false,
-    std::uint32_t mxfp8_normed = 0);
+    std::uint32_t mxfp8_normed = 0, bool shifted = false);
 
 bool SinkhornCorridorWeightType(ggml_type type);
 
@@ -101,7 +102,8 @@ bool SinkhornCorridorWeightType(ggml_type type);
 // LlmpOp::kSinkhornCorridor tag registration).
 ggml_tensor* SinkhornCorridorInit(ggml_context* context, ggml_tensor* x, ggml_tensor* fn,
                                   ggml_tensor* scale, ggml_tensor* base, ggml_tensor* norm,
-                                  const SinkhornCorridorParams& params);
+                                  const SinkhornCorridorParams& params,
+                                  ggml_tensor* previous = nullptr);
 
 ggml_tensor* SinkhornCorridorPost(ggml_context* context, ggml_tensor* y, ggml_tensor* residual,
                                   ggml_tensor* post_in, ggml_tensor* comb_in, ggml_tensor* fn,

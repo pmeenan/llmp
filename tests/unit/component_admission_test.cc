@@ -527,6 +527,26 @@ TEST(NumericalEvidenceScopeTest, AJoinNeedsTheComponentAndRoleInTheRecordsScope)
   EXPECT_FALSE(joins("attention.dense", "q"));
 }
 
+TEST(NumericalEvidenceScopeTest, SinkhornCarryCoversOnlyFloatingProjectionStorage) {
+  const auto records = rt::ComponentNumericalEvidenceTable();
+  const auto record = std::ranges::find(records, "hc.sinkhorn_bf16_residual_carry",
+                                        &rt::ComponentNumericalEvidence::semantic);
+  ASSERT_NE(record, records.end());
+  const llmp::components::NumericalSite site{.semantic = record->semantic,
+                                             .change = pl::NumericalChange::kBf16ResidualCarry,
+                                             .anchors = {},
+                                             .roles = {},
+                                             .encodings = {}};
+  const auto joins = [&](std::string_view role, fm::Encoding encoding) {
+    return rt::EvidenceJoinsSite(*record, rt::NumericalPipeline::kLlm, site, "hc.mix", role,
+                                 encoding, NumericalDevice());
+  };
+  for (const auto encoding : {fm::Encoding::kF32, fm::Encoding::kF16, fm::Encoding::kBF16})
+    EXPECT_TRUE(joins("fn", encoding));
+  EXPECT_FALSE(joins("fn", fm::Encoding::kNvfp4));
+  EXPECT_FALSE(joins("base", fm::Encoding::kBF16));
+}
+
 // Every record has a scope, and each scope entry names a catalogued component
 // that declares a site of the record's semantic and change with exactly those
 // roles available: no dangling entry and no role the component does not declare.

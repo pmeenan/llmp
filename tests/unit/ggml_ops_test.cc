@@ -82,6 +82,7 @@
 #include "providers/cuda/cuda_device_memory.h"
 #include "providers/device_execution.h"
 #include "providers/device_memory.h"
+#include "providers/device_runtime.h"
 
 using llmp::test_support::Checked;
 
@@ -3896,7 +3897,14 @@ TEST_F(GgmlOpsTest, L2PrefetchSideStreamCudaGraphBenchmark) {
   ASSERT_TRUE(launch);
   const std::uint64_t l2_bytes = llmp::kernels::ggml::QueryL2PrefetchCacheBytes(launch->device());
   const bool eligible = llmp::kernels::ggml::L2PrefetchDeviceEligible(launch->device());
-  EXPECT_EQ(eligible, l2_bytes >= llmp::kernels::ggml::kL2PrefetchMinL2Bytes);
+  const auto facts = llmp::providers::QueryDeviceFacts(launch->device());
+  ASSERT_TRUE(facts.has_value());
+  EXPECT_EQ(eligible, !facts->unified && l2_bytes >= llmp::kernels::ggml::kL2PrefetchMinL2Bytes);
+  using llmp::kernels::ggml::L2PrefetchBudget;
+  EXPECT_EQ(L2PrefetchBudget(64ULL << 20, true), 0U);
+  EXPECT_EQ(L2PrefetchBudget(8ULL << 20, false), 0U);
+  EXPECT_EQ(L2PrefetchBudget(16ULL << 20, false), 8ULL << 20);
+  EXPECT_EQ(L2PrefetchBudget(64ULL << 20, false), 16ULL << 20);
 
   // Part A: End-to-end BoundGraph executor test (low-BW RouteKernel window
   // followed by 2.45 MB F16 Float16Vec256 GEMV, rows == 1).

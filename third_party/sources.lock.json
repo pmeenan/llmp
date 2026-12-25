@@ -585,9 +585,13 @@
         {
           "path": "patches/exllamav3/0040-llmp-gemm-slot-reduction-order.patch",
           "sha256": "6b8e206aa55173dd65981498445ea1fd338a5fdf5c1ea2c6bb6a59c6a888e0f3"
+        },
+        {
+          "path": "patches/exllamav3/0041-llmp-exl3-independent-inputs.patch",
+          "sha256": "7f675e14af009523253de2a410d3bd1b80fc777b1d55cfe9c5b209788b90fe1f"
         }
       ],
-      "tree_sha256": "d8fb922ced60d0b2fa8e868a56f141a0d64cfd55194fe4980c50393bc41747d5",
+      "tree_sha256": "1cc92c20d4d6e8791d20b34176d6a757770235d6472ebb073cd2bd4069f5c7e4",
       "depends": [],
       "cmake": {
         "subdirectory": "llmp",

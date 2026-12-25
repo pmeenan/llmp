@@ -8354,6 +8354,65 @@ TEST_F(DecodeGpuTest, Nvfp4GroupedPipeWideAndRelu2) {
         ASSERT_EQ(got_r2_bf16[i], expected_bf16) << "grouped kRelu2 BF16 bit-mismatch at " << i;
       }
 
+      // Reverse the up table to catch mixing gate and up rows or tensor scales.
+      auto up_ops = host_ops;
+      std::ranges::reverse(up_ops);
+      const Buffer dev_up(up_ops);
+      std::vector<std::uint16_t> packed(pairs * kK);
+      for (std::size_t row = 0; row < pairs; ++row)
+        for (std::size_t col = 0; col < kK; ++col)
+          packed[row * kK + col] = ref::F32ToBf16(x.row(row)[col]);
+      const Buffer bf16_x(packed);
+      const Buffer up_y(pairs * kOut * sizeof(float));
+      const Buffer glu_y(pairs * kOut * sizeof(std::uint16_t));
+      decode::GroupedProduct glu{.format = one,
+                                 .experts = dev_up.as<decode::Operand>(),
+                                 .experts_count = kExperts,
+                                 .first = kFirstRow,
+                                 .outputs = kOut,
+                                 .offsets = dev_offsets.as<std::int32_t>(),
+                                 .pair_rows = dev_pair_rows.as<std::int32_t>(),
+                                 .pair_out = dev_pair_out.as<std::int32_t>(),
+                                 .pairs = pairs,
+                                 .x_bf16 = bf16_x.as<void>(),
+                                 .x_rows = pairs,
+                                 .x_stride = kK,
+                                 .y = up_y.as<float>(),
+                                 .y_rows = pairs,
+                                 .y_stride = kOut,
+                                 .rows_hint = 64};
+      ASSERT_TRUE(decode::RunGrouped(glu, nullptr).has_value());
+      glu.up_experts = glu.experts;
+      glu.experts = dev_ops.as<decode::Operand>();
+      glu.up_format = one;
+      glu.glu = static_cast<std::uint8_t>(ir::GluKind::kSwiGluClamp);
+      glu.limit = 7.0F;
+      glu.y = nullptr;
+      glu.y_bf16 = glu_y.as<void>();
+      ASSERT_TRUE(decode::RunGroupedGlu(glu, nullptr).has_value());
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+      const auto up_values = up_y.Get<float>();
+      const auto actual = glu_y.Get<std::uint16_t>();
+      for (std::size_t i = 0; i < ref.size(); ++i) {
+        const float gate = std::min(ref[i], glu.limit);
+        const float up = std::clamp(up_values[i], -glu.limit, glu.limit);
+        const float expected = (gate / (1.0F + std::exp(-gate))) * up;
+        ASSERT_NEAR(ref::Bf16ToF32(actual[i]), expected, std::abs(expected) * 0.004F + 1e-7F)
+            << "clamped SwiGLU at " << i;
+      }
+
+      // Only expert zero's up table disagrees with its declared format.
+      // Reverse scatter puts its untouched rows at the end.
+      --up_ops[0].rows;
+      const Buffer malformed(up_ops);
+      glu.up_experts = malformed.as<decode::Operand>();
+      ASSERT_EQ(cudaMemset(glu.y_bf16, 0xff, actual.size() * sizeof(std::uint16_t)), cudaSuccess);
+      ASSERT_TRUE(decode::RunGroupedGlu(glu, nullptr).has_value());
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+      const auto skipped = glu_y.Get<std::uint16_t>();
+      for (std::size_t i = 0; i < actual.size(); ++i)
+        ASSERT_EQ(skipped[i], i < (pairs - pairs_per_expert) * kOut ? actual[i] : 0xffffU);
+
       // Track 2AD: Fused kRelu2 with per-expert up_scale (both F32 and BF16 out)
       // must be bit-exact against (TileKernel * up_scale[e]) -> relu2 -> f32/bf16.
       const std::vector<float> host_up_scale = {0.75F, -1.25F, 2.5F, 0.375F};

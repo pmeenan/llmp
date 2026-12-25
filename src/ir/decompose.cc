@@ -3247,7 +3247,8 @@ Outputs DecomposeHcNormPost(D& d, const ParamBytes& params) {
 }
 
 Outputs DecomposeSinkhornHcPreBody(D& d, TensorId x, TensorId fn, TensorId scale, TensorId base,
-                                   TensorId norm, const SinkhornPreParams& p) {
+                                   TensorId norm, const SinkhornPreParams& p,
+                                   TensorId previous = {}) {
   Builder& b = d.b();
   const TensorDesc xd = d.t(x);
   const std::uint64_t width = xd.ne(0);
@@ -3269,8 +3270,10 @@ Outputs DecomposeSinkhornHcPreBody(D& d, TensorId x, TensorId fn, TensorId scale
                                  .eps = p.hc_eps});
   TensorId pre = b.Mul(run(0), Element(d, scale, 0));
   pre = b.Scale(b.Unary(b.Add(pre, Range(d, base, 0, hc)), UnaryFn::kSigmoid), 1.0F, p.hc_eps);
-  const TensorId folded = b.HcPre(x, pre, {.fold = HcFold::kWeights, .streams = p.streams});
-  return Many({b.Mul(b.RmsNorm(folded, p.eps), norm), post, comb});
+  const TensorId folded = b.HcPre(x, previous.valid() ? previous : pre,
+                                  {.fold = HcFold::kWeights, .streams = p.streams});
+  const TensorId result = b.Mul(b.RmsNorm(folded, p.eps), norm);
+  return previous.valid() ? Many({result, post, comb, pre}) : Many({result, post, comb});
 }
 
 bool ValidSinkhornPreParams(D& d, const SinkhornPreParams& p, std::uint64_t width,
@@ -3289,7 +3292,7 @@ bool HasF32Shape(D& d, TensorId id, const Shape& wanted) {
 }
 
 Outputs DecomposeSinkhornHcPre(D& d, const ParamBytes& params) {
-  if (!d.need(5, 5)) return {};
+  if (!d.need(5, 6)) return {};
   const auto p = Get<SinkhornPreParams>(params);
   const TensorId x = d.s(0);
   const TensorDesc xd = d.t(x);
@@ -3302,6 +3305,12 @@ Outputs DecomposeSinkhornHcPre(D& d, const ParamBytes& params) {
                    d.t(d.s(1)).shape().ne == S(width * hc, (2 + hc) * hc).ne,
                GraphError::kShape, "Sinkhorn streams, mixing weights, scales, bases and norm"))
     return {};
+  if (d.count() == 6) {
+    if (!d.check(!p.dual_normed && d.s(5).valid() && HasF32Shape(d, d.s(5), S(hc, tokens)),
+                 GraphError::kShape, "shifted Sinkhorn needs previous pre weights"))
+      return {};
+    return DecomposeSinkhornHcPreBody(d, x, d.s(1), d.s(2), d.s(3), d.s(4), p, d.s(5));
+  }
   const Outputs body = DecomposeSinkhornHcPreBody(d, x, d.s(1), d.s(2), d.s(3), d.s(4), p);
   if (!d.b().ok() || body.n != 3 || !p.dual_normed) return body;
   const TensorId normed_f16 = d.b().Convert(body.ids[0], format::Encoding::kF16);

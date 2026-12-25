@@ -16,6 +16,7 @@
 #include "common.cuh"
 #include "kernels/device/mxfp8_cutlass.h"
 #include "kernels/device/mxfp8_quant.cuh"
+#include "kernels/ggml/hc_sinkhorn.h"
 #include "kernels/ggml/launch.h"
 #include "kernels/ggml/llmp_ops.h"
 #include "kernels/ggml/sinkhorn_corridor.h"
@@ -2320,9 +2321,28 @@ std::expected<void, KernelFailure> RunSinkhornCorridorWithSchedule(
   const ggml_tensor* x = has_post ? node->src[1] : node->src[0];
   const bool bf16_h_in = has_post && x->type == GGML_TYPE_BF16;
   const ggml_tensor* fn = has_post ? node->src[4] : node->src[1];
-  const auto layout = *SinkhornCorridorShape(static_cast<std::uint64_t>(x->ne[0]), params.streams,
-                                             static_cast<std::uint64_t>(x->ne[2]), has_post,
-                                             f16_normed, dual_normed, bf16_h_out, mxfp8_normed);
+  const bool shifted = !has_post && node->src[5] != nullptr;
+  const auto layout = *SinkhornCorridorShape(
+      static_cast<std::uint64_t>(x->ne[0]), params.streams, static_cast<std::uint64_t>(x->ne[2]),
+      has_post, f16_normed, dual_normed, bf16_h_out, mxfp8_normed, shifted);
+  if (shifted) {
+    const HcShiftSinkhornParams shift{.width = static_cast<std::uint32_t>(layout.width),
+                                      .streams = params.streams,
+                                      .iterations = params.iterations,
+                                      .norm_eps = params.rms_eps,
+                                      .hc_eps = params.hc_eps,
+                                      .shifted = true};
+    const auto input = [&](int i) { return static_cast<const float*>(node->src[i]->data); };
+    const auto output = [&](std::uint64_t off) {
+      return static_cast<float*>(node->data) + off / sizeof(float);
+    };
+    return launch.Run(base::Bytes(0), [&](ggml_backend_cuda_context& context) {
+      CUDA_CHECK(static_cast<cudaError_t>(LaunchHcShiftSinkhorn(
+          input(0), input(1), input(2), input(3), input(5), input(4), output(layout.normed_off),
+          output(layout.next_pre_off), output(layout.post_off), output(layout.comb_off),
+          static_cast<std::uint32_t>(layout.rows), shift, context.stream())));
+    });
+  }
   const int width = static_cast<int>(layout.width);
   const int tokens = static_cast<int>(layout.rows);
   const int device = launch.device();

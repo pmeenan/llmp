@@ -8193,8 +8193,8 @@ TEST(ComponentsTest, KdaRuntimeKeepCommitEmitsOwnersOps) {
                                        .folds = {"ssm.a_neg_exp"}}}};
   };
 
-  {
-    const auto spec = make_spec(/*head_dim=*/128, /*fused_qkv=*/true);
+  for (const bool fused : {false, true}) {
+    const auto spec = make_spec(/*head_dim=*/128, fused);
     const auto layout = StageLayout(spec, 0, 64, 8);
     ASSERT_TRUE(layout.has_value()) << layout.error();
     const planner::StepShape kept{
@@ -8250,7 +8250,7 @@ TEST(ComponentsTest, KdaRuntimeKeepCommitEmitsOwnersOps) {
     EXPECT_TRUE(saw_step);
   }
 
-  for (const auto [hd, fqkv] : {std::pair{128, false}, std::pair{64, true}}) {
+  for (const auto [hd, fqkv] : {std::pair{64, false}, std::pair{64, true}}) {
     const auto spec = make_spec(hd, fqkv);
     const auto layout = StageLayout(spec, 0, 64, 8);
     ASSERT_TRUE(layout.has_value()) << layout.error();

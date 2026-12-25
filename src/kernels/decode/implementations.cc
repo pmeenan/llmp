@@ -1457,13 +1457,11 @@ bool AcceptsGroupedImpl(const execution::CapabilityQuery& q, bool allow_fp8_bf16
          out->ne == std::array{w->ne[1], ids->ne[0], ids->ne[1], std::uint64_t{1}};
 }
 bool AcceptsGrouped(const execution::CapabilityQuery& q) { return AcceptsGroupedImpl(q, false); }
-// Where the fused grouped GLU was screened faster than the grouped products
-// and their GLU (decode_templates --case grouped_glu): affine split's BF16 form
-// (Qwen3.6-35B-A3B's MLX experts; the pipe's own screen, launch.h PipeTaken) on
-// the GB10. Other decoders and devices keep the separate products.
-bool GroupedGluScreened(const execution::OperandFormat& w, std::uint32_t arch) {
+// Screen the weight layout and activation capabilities here. The caller
+// also checks the GLU kind and grouped row crossover.
+bool GroupedGluScreened(const execution::OperandFormat& w, std::uint32_t features) {
   if (w.encoding == Encoding::kFitqTrellis && w.layout == Layout::kFitqTiles) return true;
-  if (arch < 80 || w.params.f16_activations) return false;
+  if ((features & execution::kBf16Mma) == 0U || w.params.f16_activations) return false;
   if (w.encoding == DecoderEncoding(DecoderId::kAffineSplit) &&
       w.layout == DecoderLayout(DecoderId::kAffineSplit))
     return true;
@@ -1478,8 +1476,8 @@ bool GroupedGluScreened(const execution::OperandFormat& w, std::uint32_t arch) {
 // fused.mul_mat_id_glu (gate [W, F, E], up [W, F, E], x [W, T], ids [U, T])
 // -> [F, U, T] (Q35FUSE): one format for both weights, an unswapped GLU
 // (affine SwiGLU, MXFP8 SwiGLU/SwiGluSoftcap, FITQ SwiGLU/GeGLU/Clamp/Softcap,
-// or NVFP4/BF16 ungated Relu2), the grouped product's geometry, and only where
-// screened (GroupedGluScreened).
+// NVFP4 SwiGLU/Clamp/Softcap, or NVFP4/BF16 ungated Relu2), the grouped product's geometry, and
+// only where screened (GroupedGluScreened).
 bool AcceptsGroupedGluImpl(const execution::CapabilityQuery& q, bool fp8_w8a8) {
   if (!Accepts(q)) return false;
   if (Operand(q, 5) != nullptr) return false;
@@ -1494,7 +1492,10 @@ bool AcceptsGroupedGluImpl(const execution::CapabilityQuery& q, bool fp8_w8a8) {
   const auto* ids = Operand(q, 3);
   const auto* out = Operand(q, execution::kOutputOperand);
   if (!gate || !up || !x || !ids) return false;
-  if (!GroupedGluScreened(*gate, q.arch)) return false;
+  if (!fp8_w8a8 && !GroupedGluScreened(*gate, q.features)) return false;
+  if (fp8_w8a8 && (gate->encoding != Encoding::kFp8Scaled || gate->layout != Layout::kSplit ||
+                   gate->params.f16_activations || (q.features & execution::kHwFp8) == 0U))
+    return false;
   const bool is_nvfp4 = gate->encoding == Encoding::kNvfp4;
   const bool is_mxfp8 = gate->encoding == Encoding::kMxfp8;
   const bool is_fp8 = gate->encoding == Encoding::kFp8Scaled;
@@ -1508,6 +1509,14 @@ bool AcceptsGroupedGluImpl(const execution::CapabilityQuery& q, bool fp8_w8a8) {
               p.glu.limit > 0.0F) ||
              (p.glu.kind == ir::GluKind::kSwiGluSoftcap && std::isfinite(p.glu.limit) &&
               p.glu.limit > 0.0F && std::isfinite(p.glu.up_limit) && p.glu.up_limit > 0.0F);
+    }
+    if (is_nvfp4 && p.glu.kind != ir::GluKind::kRelu2) {
+      if (up_scale != nullptr) return false;
+      if (p.glu.kind == ir::GluKind::kSwiGlu) return true;
+      return std::isfinite(p.glu.limit) && p.glu.limit > 0.0F &&
+             (p.glu.kind == ir::GluKind::kSwiGluClamp ||
+              (p.glu.kind == ir::GluKind::kSwiGluSoftcap && std::isfinite(p.glu.up_limit) &&
+               p.glu.up_limit > 0.0F));
     }
     if (is_nvfp4 || is_bf16) return p.glu.kind == ir::GluKind::kRelu2;
     if (is_fp8) {

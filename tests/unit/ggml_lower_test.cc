@@ -7029,6 +7029,107 @@ TEST(GgmlLowerTest, SinkhornDualNormedCorridorLowersAndFeedsRouterAndF16Consumer
   EXPECT_EQ(converts, 0);
 }
 
+TEST(GgmlLowerTest, ShiftedSinkhornCarriesPreviousAndNextPre) {
+  using llmp::format::Encoding;
+  using llmp::format::PartRole;
+  const auto registry = PlanningRegistry();
+  constexpr std::uint64_t kW = 64;
+  constexpr std::uint64_t kHc = 4;
+
+  constexpr std::uint64_t kM = (2 + kHc) * kHc;
+  constexpr ir::SinkhornPreParams kParams{
+      .streams = 4, .eps = 1e-5F, .hc_eps = 1e-6F, .iterations = 10};
+
+  for (const unsigned kRows : {1U, 32U, 33U, 128U, 288U, 289U, 1024U}) {
+    ir::Builder b;
+    const auto x0 = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({kW, kHc, kRows})));
+    const auto post0 = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({kHc, kRows})));
+    const auto fn = b.Weight(ir::Dense(Encoding::kF32, ir::ShapeOf({kW * kHc, kM})),
+                             {.component = 1, .role = 0});
+    const auto scale =
+        b.Weight(ir::Dense(Encoding::kF32, ir::ShapeOf({3})), {.component = 1, .role = 1});
+    const auto base =
+        b.Weight(ir::Dense(Encoding::kF32, ir::ShapeOf({kM})), {.component = 1, .role = 2});
+    const auto norm =
+        b.Weight(ir::Dense(Encoding::kF32, ir::ShapeOf({kW})), {.component = 1, .role = 3});
+
+    const auto init = b.Fused(ir::FusedKind::kSinkhornHcInit,
+                              std::array{x0, fn, scale, base, norm, post0}, kParams);
+    ASSERT_EQ(init.n, 4U);
+    for (unsigned i = 0; i < 4; ++i) b.Output(init[i]);
+    auto graph = std::move(b).Finish();
+    ASSERT_TRUE(graph) << graph.error().detail;
+
+    const co::StepGraph step{
+        .graph = std::move(*graph),
+        .inputs =
+            {
+                {.tensor = x0, .kind = co::InputKind::kFeatures},
+                {.tensor = post0, .kind = co::InputKind::kFeatures},
+            },
+        .weights =
+            {
+                {.tensor = fn,
+                 .ref = {.component = 1, .role = 0},
+                 .parts = {{"fn", PartRole::kData}}},
+                {.tensor = scale,
+                 .ref = {.component = 1, .role = 1},
+                 .parts = {{"sc", PartRole::kData}}},
+                {.tensor = base,
+                 .ref = {.component = 1, .role = 2},
+                 .parts = {{"bs", PartRole::kData}}},
+                {.tensor = norm,
+                 .ref = {.component = 1, .role = 3},
+                 .parts = {{"nm", PartRole::kData}}},
+            },
+        .state = {},
+    };
+    const pl::StepShape shape{
+        .phase = kRows == 1 ? pl::Phase::kDecode : pl::Phase::kPrefill,
+        .segments = {{.rows = kRows, .outputs = kRows}},
+    };
+    const pl::PlanOptions opts{
+        .staged = std::vector<ir::TensorId>{x0, post0},
+        .written = &kg::WrittenBytes,
+        .within = &kg::WithinRoot,
+        .shape = &shape,
+        .root_alignment = [](const ir::Graph& g, ir::TensorId r) -> std::uint64_t {
+          return g.node(g.producer(r)).key.op == ir::Op::kWeight ? 256ULL : 0ULL;
+        },
+        .activation_alignment = 256,
+    };
+    pl::Policy policy;
+    pl::Canonicalize(policy);
+    const auto plan = pl::Plan(step.graph.Clone(), registry, Gb10(), policy, opts);
+    ASSERT_TRUE(plan) << plan.error().detail;
+
+    kn::Addresses addr{};
+    addr.activations = 0x10000000ULL;
+    addr.activation_bytes = 1ULL << 28U;
+    addr.activation_alignment = 256;
+    addr.weight = [](const ir::WeightRef& ref, PartRole) -> std::uint64_t {
+      return 0x60000000ULL + (static_cast<std::uint64_t>(ref.role) * 0x1000000ULL);
+    };
+    auto lowered = kg::LowerStep({*plan, step, shape, addr}, registry, Device());
+    ASSERT_TRUE(lowered) << lowered.error().detail;
+
+    const auto layout =
+        kg::SinkhornCorridorShape(kW, kHc, kRows, false, false, false, false, 0, true);
+    ASSERT_TRUE(layout);
+    const auto it = std::ranges::find_if(lowered->plan.steps, [](const auto& s) {
+      return s.implementation == kg::kSinkhornPreCorridorName;
+    });
+    if (kRows <= 32 || kRows > 288) {
+      EXPECT_EQ(it, lowered->plan.steps.end()) << kRows;
+      continue;
+    }
+    ASSERT_NE(it, lowered->plan.steps.end());
+    ASSERT_EQ(it->nodes.size(), 1U);
+    EXPECT_NE(it->nodes[0]->src[5], nullptr);
+    EXPECT_EQ(ggml_nbytes(it->nodes[0]), layout->output_bytes);
+  }
+}
+
 TEST(GgmlLowerTest, SinkhornBf16ResidualCarryCompactsInternalAndLeavesFinalF32) {
   using llmp::format::Encoding;
   using llmp::format::PartRole;

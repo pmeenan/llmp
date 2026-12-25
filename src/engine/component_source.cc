@@ -454,8 +454,7 @@ StageExecutionFacts ComponentStepSource::StageFacts(std::uint16_t stage) const {
                                  in.params.Int("v_head_dim") == in.params.Int("head_dim")) &&
                                 in.params.Int("num_householder") == 1;
             const bool kda_ok = has_kda_step && in.def->kind == "attention.kda" &&
-                                in.params.Flag("fused_qkv") && in.params.Int("head_dim") == 128 &&
-                                in.params.Int("conv") == 4;
+                                in.params.Int("head_dim") == 128 && in.params.Int("conv") == 4;
             const std::int64_t ple_hist =
                 in.def->kind == "residual.ple"
                     ? (in.params.Int("conv") - 1) * in.params.Int("dilation")

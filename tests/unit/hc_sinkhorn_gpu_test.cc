@@ -32,6 +32,7 @@
 #include "kernels/device/mxfp8_cutlass.h"
 #include "kernels/ggml/cublas.h"
 #include "kernels/ggml/hc_norm.h"
+#include "kernels/ggml/hc_sinkhorn.h"
 #include "kernels/ggml/launch.h"
 #include "kernels/ggml/llmp_ops.h"
 #include "kernels/ggml/ops.h"
@@ -463,6 +464,58 @@ class HcSinkhornGpuTest : public ::testing::Test {
   std::unique_ptr<TensorArena> arena_;
 };
 
+TEST_F(HcSinkhornGpuTest, ShiftedCorridorFoldsPreviousAndExportsNewPre) {
+  constexpr int width = 5120;
+  for (const int rows : {1, 32}) {
+    const auto count = static_cast<std::size_t>(rows);
+    const auto x = NormalF32(41, width * 4 * count, 0.7F);
+    const auto fn = NormalF32(42, width * 4 * 24, 0.02F);
+    const auto base = NormalF32(43, 24, 0.35F);
+    const auto norm = NormalF32(44, width, 0.4F);
+    const auto previous = NormalF32(45, 4 * count, 0.5F);
+    const std::vector<float> scale{0.73F, 1.27F, 0.91F};
+    const SinkhornCorridorParams p{.rms_eps = 1e-5F, .hc_eps = 1e-6F, .iterations = 20};
+    auto* node = Place(kg::SinkhornCorridorInit(
+        c(), Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, width, 4, rows), x),
+        Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, width * 4, 24), fn),
+        Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, 3), scale),
+        Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, 24), base),
+        Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, width), norm), p,
+        Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, 4, rows), previous)));
+    ASSERT_NE(node, nullptr);
+    const auto init = [&](ggml_tensor* projection, ggml_tensor* carry) {
+      return kg::SinkhornCorridorInit(c(), node->src[0], projection, node->src[2], node->src[3],
+                                      node->src[4], p, carry);
+    };
+    EXPECT_EQ(init(node->src[1], ggml_new_tensor_2d(c(), GGML_TYPE_F32, 4, rows + 1)), nullptr);
+    EXPECT_EQ(init(node->src[1], ggml_new_tensor_2d(c(), GGML_TYPE_F16, 4, rows)), nullptr);
+    EXPECT_EQ(init(ggml_new_tensor_2d(c(), GGML_TYPE_F16, width * 4, 24), node->src[5]), nullptr);
+    auto ran = kg::RunSinkhornCorridor(launch(), node);
+    ASSERT_TRUE(ran) << ran.error().detail;
+    const auto blob = Download(node);
+    const auto layout =
+        kg::SinkhornCorridorShape(width, 4, count, false, false, false, false, 0, true).value();
+    std::vector<float> out(width * count), next(4 * count), post(4 * count), comb(16 * count);
+    kg::HcShiftSinkhornNormCpu(
+        x, fn, scale, base, previous, norm,
+        {.width = width, .iterations = p.iterations, .norm_eps = p.rms_eps, .hc_eps = p.hc_eps},
+        out, next, post, comb);
+    const auto check = [&](std::uint64_t offset, const std::vector<float>& expected) {
+      double err = 0, sq = 0;
+      for (std::size_t i = 0; i < expected.size(); ++i) {
+        const double delta = blob.at(offset / sizeof(float) + i) - expected[i];
+        err += delta * delta;
+        sq += static_cast<double>(expected[i]) * expected[i];
+      }
+      EXPECT_LE(err / sq, 1e-8) << offset;
+    };
+    check(layout.normed_off, out);
+    check(layout.next_pre_off, next);
+    check(layout.post_off, post);
+    check(layout.comb_off, comb);
+  }
+}
+
 TEST_F(HcSinkhornGpuTest, MatchesFp64AcrossSizesModesAndWeights) {
   for (const std::int64_t width : {2048, 4096}) {
     for (const std::int64_t tokens : {1, 4, 8, 32, 256}) {
@@ -489,6 +542,10 @@ TEST_F(HcSinkhornGpuTest, MatchesFp64AcrossSizesModesAndWeights) {
   VerifyCorridorCase(130, 13, true, GGML_TYPE_F32, 1e-5F, 1e-6F, 20,
                      SinkhornCorridorSchedule::kPrefillStrip8);
   VerifyCorridorCase(4096, 32, true, GGML_TYPE_F16, 1e-6F, 1e-6F, 20,
+                     SinkhornCorridorSchedule::kAuto);
+  VerifyCorridorCase(5120, 1, true, GGML_TYPE_BF16, 1e-6F, 1e-6F, 20,
+                     SinkhornCorridorSchedule::kAuto);
+  VerifyCorridorCase(5120, 32, true, GGML_TYPE_BF16, 1e-6F, 1e-6F, 20,
                      SinkhornCorridorSchedule::kAuto);
   VerifyCorridorCase(4096, 32, true, GGML_TYPE_BF16, 1e-6F, 1e-6F, 20,
                      SinkhornCorridorSchedule::kAuto);
@@ -1697,6 +1754,77 @@ TEST_F(HcSinkhornGpuTest, BenchmarkDecodeColdAndPrefill8K) {
   }
   ASSERT_EQ(cudaEventDestroy(ev_start), cudaSuccess);
   ASSERT_EQ(cudaEventDestroy(ev_stop), cudaSuccess);
+}
+
+// Storage equivalence, independent of the model-level residual-carry gate.
+// Keep projection values identical when changing only their source encoding.
+TEST_F(HcSinkhornGpuTest, NarrowProjectionPreservesQualifiedF32CarryArithmetic) {
+  for (bool narrow_h : {false, true}) {
+    SCOPED_TRACE(narrow_h);
+    for (const int rows : {1, 4, 32, 1024, 8192, 32768}) {
+      const int width = rows > 1024 ? 128 : 4096;
+      const auto flat = width * 4;
+      const auto count = static_cast<std::size_t>(rows);
+      std::vector<void*> temps;
+      const auto tensor = [&](int cols, int n, int batches, unsigned seed) {
+        return Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, cols, n, batches),
+                     NormalF32(seed,
+                               static_cast<std::size_t>(cols) * static_cast<unsigned>(n) *
+                                   static_cast<unsigned>(batches),
+                               0.4F),
+                     &temps);
+      };
+      auto* y = tensor(width, rows, 1, 11);
+      ggml_tensor* h;
+      if (narrow_h) {
+        const auto values = NormalF32(12, static_cast<unsigned>(flat) * count, 0.4F);
+        std::vector<ggml_bf16_t> packed(values.size());
+        for (std::size_t i = 0; i < values.size(); ++i) packed[i] = ggml_fp32_to_bf16(values[i]);
+        h = Place(ggml_new_tensor_3d(c(), GGML_TYPE_BF16, width, 4, rows), packed, &temps);
+      } else
+        h = tensor(width, 4, rows, 12);
+      auto* post = tensor(4, rows, 1, 13);
+      auto* comb = tensor(4, 4, rows, 14);
+      auto* scale = tensor(3, 1, 1, 15);
+      auto* base = tensor(24, 1, 1, 16);
+      auto* norm = tensor(width, 1, 1, 17);
+      const auto weights = NormalF32(18, static_cast<std::size_t>(flat) * 24, 0.02F);
+      const SinkhornCorridorParams cp{
+          .rms_eps = 1e-5F, .hc_eps = 1e-6F, .iterations = 20, .has_post = 1, .bf16_h_out = 1};
+      const auto run = [&](ggml_tensor* fn) {
+        auto* corr =
+            Place(kg::SinkhornCorridorPostCompact(c(), y, h, post, comb, fn, scale, base, norm, cp),
+                  {}, &temps);
+        EXPECT_EQ(cudaMemset(corr->data, 0, ggml_nbytes(corr)), cudaSuccess);
+        AwaitLegacySetup();
+        EXPECT_TRUE(kg::RunSinkhornCorridor(launch(), corr).has_value());
+        return Download<std::byte>(corr);
+      };
+      for (auto type : {GGML_TYPE_BF16, GGML_TYPE_F16}) {
+        SCOPED_TRACE(std::format("rows {} type {}", count, static_cast<int>(type)));
+        std::vector<float> exact(weights.size());
+        auto* fn = ggml_new_tensor_2d(c(), type, flat, 24);
+        if (type == GGML_TYPE_BF16) {
+          std::vector<ggml_bf16_t> packed(weights.size());
+          for (std::size_t j = 0; j < packed.size(); ++j) {
+            packed[j] = ggml_fp32_to_bf16(weights[j]);
+            exact[j] = ggml_bf16_to_fp32(packed[j]);
+          }
+          Place(fn, packed, &temps);
+        } else {
+          std::vector<ggml_fp16_t> packed(weights.size());
+          for (std::size_t j = 0; j < packed.size(); ++j) {
+            packed[j] = ggml_fp32_to_fp16(weights[j]);
+            exact[j] = ggml_fp16_to_fp32(packed[j]);
+          }
+          Place(fn, packed, &temps);
+        }
+        auto* wide = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, flat, 24), exact, &temps);
+        EXPECT_TRUE(run(fn) == run(wide));
+      }
+      FreeTemporary(temps);
+    }
+  }
 }
 
 TEST_F(HcSinkhornGpuTest, Bf16ResidualCarryParityAndBench) {

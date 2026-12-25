@@ -3252,10 +3252,7 @@ TEST(PartitionTest, M35AttentionComponentsExposeValidHeadSplitsForMultiDeviceAss
     }
 
     Tiny tiny{.spec = std::move(s), .tensors = std::move(tensors)};
-    TinySteps(tiny, *a, 5e-3,
-              comp.kind == "attention.kda" &&
-                  model->instances.layers.front().front().params.Flag("fused_qkv"),
-              false, prefill);
+    TinySteps(tiny, *a, 5e-3, comp.kind == "attention.kda", false, prefill);
   };
   const auto verify_tp2 = [&](std::string_view label, const spec::ComponentRef& comp,
                               std::vector<BoundTensor> layer_tensors,

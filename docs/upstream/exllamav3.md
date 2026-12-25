@@ -261,6 +261,9 @@
   code), and upstream marks them unvalidated elsewhere. Worth suggesting
   upstream key them on a property (half-rate FP32-accumulate HMMA) rather
   than one architecture.
+  Patch `0041-llmp-exl3-independent-inputs.patch` adds a byte stride for
+  independent head inputs to both PDL rotation paths. A zero stride keeps
+  the shared input used by sibling projections.
   Patch `0040-llmp-gemm-slot-reduction-order.patch` keeps the D-092
   reduction order for both halves of a 16-row GEMM tile. Patch 0026 used
   the upper half as scratch for up to eight rows and switched to forward

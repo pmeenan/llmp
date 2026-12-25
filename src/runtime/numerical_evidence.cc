@@ -19,6 +19,7 @@ constexpr std::array kFurtherI16Rows{std::uint64_t{9},  std::uint64_t{10}, std::
                                      std::uint64_t{12}, std::uint64_t{13}, std::uint64_t{14},
                                      std::uint64_t{15}, std::uint64_t{16}};
 constexpr std::array kF32{Encoding::kF32};
+constexpr std::array kNarrowFloats{Encoding::kF16, Encoding::kBF16};
 constexpr std::array kF16{Encoding::kF16};
 constexpr std::array kBf16{Encoding::kBF16};
 constexpr std::array kMxfp8{Encoding::kMxfp8};
@@ -124,6 +125,10 @@ constexpr std::string_view kW75TrellisFp8PrefillReport =
     "docs/experiments/glm53-w75-exl3-fp8-prefill-qgate.md";
 constexpr std::string_view kW75TrellisFp8PrefillDigest =
     "4c7ed7b8a33ca2064937d50722dc59e8eadb31f3a7ac7a370487dff7023fba0f";
+// Exact widening of the same fn values preserves the W10 carry arithmetic.
+constexpr std::string_view kSinkhornStorageReport = "docs/experiments/w7d2-sinkhorn-storage.md";
+constexpr std::string_view kSinkhornStorageDigest =
+    "45ed290c6dc23c51030cebd29760db842ecb768adf86884d678ad2705a47032d";
 // Wave 10: Sinkhorn HC BF16 residual carry (hc.sinkhorn_bf16_residual_carry) and
 // F16 MoE router TF32 prefill (product.tf32, [4096, 288]) on sm_121
 // (docs/experiments/glm53-w10-bf16-corridor-tf32-router-qgate.md).
@@ -572,6 +577,20 @@ constexpr std::array kEvidence{
                                .arch = 121,
                                .multiprocessors = 48,
                                .encodings = kF32,
+                               .scope = kHcFnScope,
+                               .rows_per_owner = 8192,
+                               .owners = 4,
+                               .stream_rows = true,
+                               .pipeline = NumericalPipeline::kLlm},
+    ComponentNumericalEvidence{.change = NumericalChange::kBf16ResidualCarry,
+                               .semantic = "hc.sinkhorn_bf16_residual_carry",
+                               .report = kSinkhornStorageReport,
+                               .digest = kSinkhornStorageDigest,
+                               .device_class = "sm_121",
+                               .device_model = "NVIDIA GB10",
+                               .arch = 121,
+                               .multiprocessors = 48,
+                               .encodings = kNarrowFloats,
                                .scope = kHcFnScope,
                                .rows_per_owner = 8192,
                                .owners = 4,

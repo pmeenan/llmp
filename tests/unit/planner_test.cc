@@ -2021,20 +2021,24 @@ TEST(PlannerPatternTest, SinkhornHcCorridorFusesF16IoAndAbsorbsConverts) {
 
   const auto run_post_pre = [&](bool y_via_convert, bool normed_via_convert,
                                 bool extra_sibling_convert, bool extra_f32_reader,
-                                bool observe_y_conv) {
+                                bool observe_y_conv, bool bf16 = false) {
     ir::Builder b;
     const auto y_raw = b.Input(ir::Dense(Encoding::kF16, ir::ShapeOf({kW, 4})));
     const auto residual = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({kW, kHc, 4})));
     const auto post_in = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({kHc, 4})));
     const auto comb_in = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({kHc, kHc, 4})));
-    const auto fn = b.Weight(ir::Dense(Encoding::kF32, ir::ShapeOf({kW * kHc, kM})), W(0));
-    const auto scale = b.Weight(ir::Dense(Encoding::kF32, ir::ShapeOf({3})), W(1));
-    const auto base = b.Weight(ir::Dense(Encoding::kF32, ir::ShapeOf({kM})), W(2));
-    const auto norm = b.Weight(ir::Dense(Encoding::kF32, ir::ShapeOf({kW})), W(3));
     const TensorId y = y_via_convert ? b.Convert(y_raw, Encoding::kF32) : y_raw;
     if (observe_y_conv && y_via_convert) b.Output(y);
     const TensorId post =
         b.HcPost(y, residual, post_in, comb_in, {.streams = static_cast<std::uint32_t>(kHc)});
+    const auto fn = b.Weight(
+        ir::Dense(bf16 ? Encoding::kBF16 : Encoding::kF32, ir::ShapeOf({kW * kHc, kM})), W(0));
+    const auto scale = b.Weight(ir::Dense(Encoding::kF32, ir::ShapeOf({3})), W(1));
+    const auto base = bf16
+                          ? b.Convert(b.Weight(ir::Dense(Encoding::kBF16, ir::ShapeOf({kM})), W(2)),
+                                      Encoding::kF32)
+                          : b.Weight(ir::Dense(Encoding::kF32, ir::ShapeOf({kM})), W(2));
+    const auto norm = b.Weight(ir::Dense(Encoding::kF32, ir::ShapeOf({kW})), W(3));
     const auto outs = ir::Decompose(b, ir::Fused(FusedKind::kSinkhornHcPre), ir::ToBytes(kParams),
                                     std::array{post, fn, scale, base, norm}, {});
     b.Output(post);
@@ -2055,6 +2059,13 @@ TEST(PlannerPatternTest, SinkhornHcCorridorFusesF16IoAndAbsorbsConverts) {
     const SelectionView view(registry, kDevice, policy, false, false);
     return ApplyPatterns(g, view);
   };
+
+  {
+    const auto rewritten = run_post_pre(false, true, false, false, false, true);
+    ASSERT_TRUE(rewritten) << rewritten.error().detail;
+    EXPECT_TRUE(
+        std::ranges::contains(rewritten->applied, "sinkhorn_hc_corridor", &Applied::pattern));
+  }
 
   // Direct F16 y + single Convert(normed, F16).
   {
@@ -2982,31 +2993,37 @@ TEST(PlannerPatternTest, HyperConnectionPrepRejectsLowRankScaleBias) {
   const auto registry = Registry(std::move(implementations));
   const Policy policy{};
   const SelectionView selection(registry, kDevice, policy, false, false);
-  for (bool bias : {false, true}) {
-    SCOPED_TRACE(bias);
-    ir::Builder b;
-    // The prepared fold emits MXFP8 rows, so use a whole encoding block.
-    constexpr std::uint64_t width = 256;
-    const TensorId x = b.Input(F32({width, 2, 3}));
-    const TensorId norm = b.Weight(F32({2 * width}), W(0));
-    const TensorId down = b.Weight(F32({2 * width, 2}), W(1));
-    const TensorId up = b.Weight(F32({2, 2 * width}), W(2));
-    const TensorId rms = b.RmsNorm(x, 1e-6F);
-    const TensorId xn = b.Mul(b.Reshape(rms, ir::ShapeOf({2 * width, 3})), norm);
-    const TensorId low =
-        b.Unary(b.Scale(b.MatMul(down, xn), 0.5F, bias ? 1.0F : 0.0F), ir::UnaryFn::kSilu);
-    const TensorId gated = b.Reshape(b.Mul(xn, b.Unary(b.MatMul(up, low), ir::UnaryFn::kSigmoid)),
-                                     ir::ShapeOf({width, 2, 3}));
-    const TensorId first =
-        b.Cont(b.View(gated, ir::ShapeOf({width, 3}), {4, 8 * width, 24 * width, 24 * width}, 0));
-    const TensorId second =
-        b.View(gated, ir::ShapeOf({width, 3}), {4, 8 * width, 24 * width, 24 * width}, 4 * width);
-    b.Output(b.Scale(b.Add(first, second), 0.5F));
-    const auto g = Finish(b);
-    const MatchContext c(g, selection, nullptr);
-    EXPECT_EQ(fusions::HcPrepMatch(c, g.producer(rms)).has_value(), !bias);
-    CheckRegisteredRewrite("hc_prep", g, registry, !bias);
-    if (!bias) CheckMatcherRewrites("hc_prep", g, registry);
+  for (bool widened : {false, true}) {
+    for (bool bias : {false, true}) {
+      SCOPED_TRACE(bias);
+      ir::Builder b;
+      // The prepared fold emits MXFP8 rows, so use a whole encoding block.
+      constexpr std::uint64_t width = 256;
+      const TensorId x = b.Input(F32({width, 2, 3}));
+      const TensorId norm = b.Weight(F32({2 * width}), W(0));
+      const TensorId down = b.Weight(F32({2 * width, 2}), W(1));
+      const TensorId rms = b.RmsNorm(x, 1e-6F);
+      const TensorId xn = b.Mul(b.Reshape(rms, ir::ShapeOf({2 * width, 3})), norm);
+      const TensorId low =
+          b.Unary(b.Scale(b.MatMul(down, xn), 0.5F, bias ? 1.0F : 0.0F), ir::UnaryFn::kSilu);
+      const TensorId up =
+          widened
+              ? b.Convert(b.Weight(ir::Dense(Encoding::kBF16, ir::ShapeOf({2, 2 * width})), W(2)),
+                          Encoding::kF32)
+              : b.Weight(F32({2, 2 * width}), W(2));
+      const TensorId gated = b.Reshape(b.Mul(xn, b.Unary(b.MatMul(up, low), ir::UnaryFn::kSigmoid)),
+                                       ir::ShapeOf({width, 2, 3}));
+      const TensorId first =
+          b.Cont(b.View(gated, ir::ShapeOf({width, 3}), {4, 8 * width, 24 * width, 24 * width}, 0));
+      const TensorId second =
+          b.View(gated, ir::ShapeOf({width, 3}), {4, 8 * width, 24 * width, 24 * width}, 4 * width);
+      b.Output(b.Scale(b.Add(first, second), 0.5F));
+      const auto g = Finish(b);
+      const MatchContext c(g, selection, nullptr);
+      EXPECT_EQ(fusions::HcPrepMatch(c, g.producer(rms)).has_value(), !bias);
+      CheckRegisteredRewrite("hc_prep", g, registry, !bias);
+      if (!bias) CheckMatcherRewrites("hc_prep", g, registry);
+    }
   }
 }
 
@@ -7299,6 +7316,27 @@ TEST(PlannerPatternCoverageTest, TrellisProductsRequireContiguousInputAndAvailab
   }
 }
 
+TEST(PlannerPatternCoverageTest, BatchedTrellisConvertsPermutedInputWithoutF32Copy) {
+  auto implementations = Everything();
+  implementations.push_back(Fake("test.product", Any(ir::Primitive(Op::kMatMul))));
+  implementations.push_back(Fake("test.convert", Any(ir::Primitive(Op::kConvert))));
+  const auto registry = Registry(std::move(implementations));
+  for (const bool observed : {false, true}) {
+    ir::Builder b;
+    const auto x = b.Cont(b.Permute(b.Input(F32({256, 4, 128})), {0, 2, 1, 3}));
+    format::TensorFormat encoded{.encoding = Encoding::kExl3Trellis,
+                                 .layout = Layout::kExl3Tiles,
+                                 .shape = ir::ShapeOf({256, 128, 4})};
+    encoded.params.k_bits = 8;
+    encoded.params.codebook = format::Codebook::kMcg;
+    b.Output(b.MatMul(b.Weight(encoded, W(0)), x));
+    if (observed) b.Output(x);
+    auto graph = Finish(b);
+    CheckRegisteredRewrite("trellis_products", graph, registry, !observed);
+    if (!observed) CheckMatcherRewrites("trellis_products", graph, registry);
+  }
+}
+
 TEST(PlannerPatternCoverageTest, TrellisProductsGdnRowsF16HandlesConvHistoryOwnersAndRefusals) {
   auto f16_src0_cap = [](ir::OpKey op) {
     ex::Capability cap = Any(op);
@@ -7825,7 +7863,7 @@ TEST(PlannerPatternCoverageTest, GdnOwnersJoinOnlyClosedDecodeChainsOfDistinctOw
   implementations.push_back(Fake("t.owners_step", Any(ir::Fused(FusedKind::kGdnOwnersStep))));
   const auto registry = Registry(std::move(implementations));
   constexpr std::uint64_t d = 2, hk = 1, hv = 2, ch = ((2 * hk) + hv) * d;
-  for (const std::uint64_t owners : {1U, 3U, 9U}) {
+  for (const std::uint64_t owners : {1U, 3U, 4U, 9U}) {
     for (const std::uint64_t n : {1U, 2U}) {
       for (const bool grouped : {false, true}) {
         for (int mutation = 0; mutation != 6; ++mutation) {
@@ -7835,7 +7873,12 @@ TEST(PlannerPatternCoverageTest, GdnOwnersJoinOnlyClosedDecodeChainsOfDistinctOw
           ir::Builder b;
           const std::uint64_t rows = owners * n;
           const TensorId x = b.Reshape(b.Input(F32({ch, rows})), ir::ShapeOf({ch, rows, 1}));
-          const TensorId w = b.Weight(F32({4, ch}), W(0));
+          // Source-encoded convolution weights are widened once by F32Parameters.
+          const TensorId w =
+              owners == 4
+                  ? b.Convert(b.Weight(ir::Dense(Encoding::kBF16, ir::ShapeOf({4, ch})), W(0)),
+                              Encoding::kF32)
+                  : b.Weight(F32({4, ch}), W(0));
           const TensorId idx = b.Input(ir::Dense(Encoding::kI64, ir::ShapeOf({1})));
           const TensorId gate = b.Input(F32({1, hv, rows, 1}));
           const TensorId beta = b.Input(F32({1, hv, rows, 1}));

@@ -675,9 +675,11 @@ ComponentPlacement PlacementOf(const Info& info, std::uint8_t choice, const Net&
     const auto& option = info.in->def->splits[choice];
     if (option.kind == SplitKind::kHeads && WeightOf(info, 0))
       p.side_cut = WeightOf(info, 0)->side_cut;
+    // State follows the declared channel bands even when the checkpoint
+    // supplies one projection per band instead of a single stacked weight.
     if (!option.state.empty())
       for (auto rs : option.weights)
-        if (rs.stacked > 1 && WeightOf(info, rs.role)) p.state_bands = rs.stacked;
+        if (rs.stacked > 1) p.state_bands = rs.stacked;
   }
   for (const std::size_t s : group) p.devices.push_back(net.Id(s));
   return p;
@@ -2499,12 +2501,12 @@ std::optional<Rule> Partitioner::RuleOf(const ir::Node& node,
     case PartitionRule::kConcat: {
       const std::uint8_t c = node.Params<ir::ConcatParams>().dim;
       const Lay& s = cur[0].kind == LayKind::kSplit ? cur[0] : cur[1];
-      // Consecutive equal-width bands of a head-sharded save concatenate
-      // locally. The output retains the band count for any later gather.
-      if (local_kda_saves_ && LocalKdaSaves(*place.p) && c == 0 && split(cur[0], 0) &&
-          split(cur[1], 0) && cur[0].bands + cur[1].bands <= 3 &&
-          shape(0).ne[0] * cur[1].bands == shape(1).ne[0] * cur[0].bands) {
-        r.out = SplitAt(0, static_cast<std::uint8_t>(cur[0].bands + cur[1].bands));
+      // Join equal-width projection, convolution or save bands locally.
+      // Retain their order for slicing and any later gather.
+      if (place.p && place.p->state_bands > 1 && split(cur[0], c) && split(cur[1], c) &&
+          cur[0].bands + cur[1].bands <= place.p->state_bands &&
+          shape(0).ne.at(c) * cur[1].bands == shape(1).ne.at(c) * cur[0].bands) {
+        r.out = SplitAt(c, static_cast<std::uint8_t>(cur[0].bands + cur[1].bands));
         return r;
       }
       if (s.kind != LayKind::kSplit || s.dim == c) return std::nullopt;

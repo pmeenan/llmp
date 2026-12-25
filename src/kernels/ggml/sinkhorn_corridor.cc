@@ -59,7 +59,8 @@ bool StridedF32MatrixOr3D(const ggml_tensor* t, std::int64_t ne0, std::int64_t n
 
 std::optional<SinkhornCorridorLayout> SinkhornCorridorShape(
     std::uint64_t width, std::uint64_t streams, std::uint64_t rows, bool has_post, bool f16_normed,
-    bool dual_normed, bool bf16_h_out, std::uint32_t mxfp8_normed) {
+    bool dual_normed, bool bf16_h_out, std::uint32_t mxfp8_normed, bool shifted) {
+  if (shifted && (has_post || f16_normed || dual_normed || mxfp8_normed != 0)) return std::nullopt;
   constexpr std::uint64_t kMaxF32Elems =
       static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) / sizeof(float);
   const std::uint32_t max_mxfp8 = dual_normed ? 4U : 2U;
@@ -131,6 +132,7 @@ std::optional<SinkhornCorridorLayout> SinkhornCorridorShape(
   post_off = cursor;
   if (__builtin_add_overflow(post_off, *post_aligned, &comb_off) ||
       __builtin_add_overflow(comb_off, *comb_aligned, &total) ||
+      (shifted && __builtin_add_overflow(total, *post_aligned, &total)) ||
       total > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) ||
       total / sizeof(float) > static_cast<std::uint64_t>(detail::kInt32Max)) {
     return std::nullopt;
@@ -152,6 +154,7 @@ std::optional<SinkhornCorridorLayout> SinkhornCorridorShape(
                                 .normed_mxfp8_scales_off = normed_mxfp8_scales_off,
                                 .post_off = post_off,
                                 .comb_off = comb_off,
+                                .next_pre_off = shifted ? total - *post_aligned : 0,
                                 .output_bytes = total};
 }
 
@@ -238,7 +241,8 @@ std::expected<void, KernelFailure> CheckSinkhornCorridor(const ggml_tensor* node
   const bool dual_normed = params.f16_normed == 2U;
   const bool bf16_h_out = params.bf16_h_out == 1U;
   const bool has_y_add = has_post && node->src[8] != nullptr;
-  int expected_src = 5;
+  const bool shifted = !has_post && node->src[5] != nullptr;
+  int expected_src = shifted ? 6 : 5;
   if (has_y_add) {
     expected_src = 9;
   } else if (has_post) {
@@ -267,7 +271,7 @@ std::expected<void, KernelFailure> CheckSinkhornCorridor(const ggml_tensor* node
   const auto width = static_cast<std::uint64_t>(x->ne[0]);
   const auto rows = static_cast<std::uint64_t>(x->ne[2]);
   const auto layout = SinkhornCorridorShape(width, params.streams, rows, has_post, f16_normed,
-                                            dual_normed, bf16_h_out, params.mxfp8_normed);
+                                            dual_normed, bf16_h_out, params.mxfp8_normed, shifted);
   if (!layout) {
     return detail::Rejected("Sinkhorn corridor extents exceed addressable bounds");
   }
@@ -289,6 +293,8 @@ std::expected<void, KernelFailure> CheckSinkhornCorridor(const ggml_tensor* node
   const auto flat_i64 = static_cast<std::int64_t>(width * params.streams);
   const auto mix_i64 = static_cast<std::int64_t>(layout->mixes);
 
+  if (shifted && (!check_packed_f32(node->src[5], 4, r_i64, 1) || fn->type != GGML_TYPE_F32))
+    return detail::Rejected("shifted Sinkhorn requires packed previous mix and F32 projection");
   const bool x_ok = (detail::IsF32(x) || (has_post && x->type == GGML_TYPE_BF16)) &&
                     x->ne[0] == w_i64 && x->ne[1] == 4 && x->ne[2] == r_i64 && x->ne[3] == 1 &&
                     detail::Packed(x) && detail::Aligned(x, ggml_type_size(x->type)) && Backed(x);

@@ -4850,8 +4850,11 @@ rank and output row. Only rank zero applies the first-column NaN rule
 locally. The final comparison visits candidates in rank order.
 `SliceFormat` checks each band's alignment against its encoding and layout.
 Single-KV attention can replicate KV while splitting query heads. DSA with
-`fp8_ds` KV stays replicated. Fused KDA slices each Q/K/V band and its
-convolution history in the same order. Verify saves gather each band
+`fp8_ds` KV stays replicated. KDA joins separate projection and convolution
+weights' results on each rank in Q, K, V order. Both checkpoint layouts use
+the same three contiguous bands of convolution history, each channel's taps
+adjacent. Rebuild any earlier split-projection continuation from tokens
+because its history interleaved the three bands. Verify saves gather each band
 separately before concatenating them. Column-sharded experts add the down
 bias on rank zero before reducing experts and summing across ranks.
 An Engram reader can consume the local hash heads directly. Its table rows

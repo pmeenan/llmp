@@ -9,12 +9,13 @@
 // kernel (prefetch.global.L2 at 128-byte cache-line stride, zero global writes,
 // zero PDL wait).
 //
-// Strictly gated on queried `DeviceFacts::l2_cache_bytes` — never on GPU
+// Gated on queried L2 capacity and unified memory — never on GPU
 // architecture or SKU.
 
 #ifndef LLMP_KERNELS_GGML_L2_PREFETCH_H_
 #define LLMP_KERNELS_GGML_L2_PREFETCH_H_
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -48,7 +49,14 @@ struct L2PrefetchSpan {
 // unavailable.
 std::uint64_t QueryL2PrefetchCacheBytes(int device);
 
-// True when `device` reports at least `kL2PrefetchMinL2Bytes` of L2 cache.
+// A side stream competes with the main stream for shared DRAM bandwidth.
+// On unified memory W7C measured 252.6 ms in speculative reads alone.
+constexpr std::uint64_t L2PrefetchBudget(std::uint64_t bytes, bool unified) {
+  return unified || bytes < kL2PrefetchMinL2Bytes
+             ? 0
+             : std::min(bytes / 2, kL2PrefetchMaxWeightCapBytes);
+}
+
 bool L2PrefetchDeviceEligible(int device);
 
 // Capability-scaled maximum weight bytes to prefetch into L2 on `device`:

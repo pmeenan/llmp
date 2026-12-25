@@ -1,0 +1,28 @@
+diff --git a/llmp/llmp_exl3_kernels.h b/llmp/llmp_exl3_kernels.h
+--- a/llmp/llmp_exl3_kernels.h
++++ b/llmp/llmp_exl3_kernels.h
+@@ -72,2 +72,3 @@
+ struct Gemv128PdlArgs {
++  std::uint64_t x_stride = 0;  // bytes between independent inputs; zero for shared siblings
+   const void* x = nullptr;
+diff --git a/exllamav3/exllamav3_ext/quant/exl3_gemv_128_pdl.cuh b/exllamav3/exllamav3_ext/quant/exl3_gemv_128_pdl.cuh
+--- a/exllamav3/exllamav3_ext/quant/exl3_gemv_128_pdl.cuh
++++ b/exllamav3/exllamav3_ext/quant/exl3_gemv_128_pdl.cuh
+@@ -193,6 +193,7 @@
+         float v0, v1, v2, v3;
++        const auto* input = static_cast<const char*>(p.x) + sib * p.x_stride;
+         if (p.x_is_f32)
+-            load_f4_as_h4(reinterpret_cast<const float*>(p.x) + x_off, v0, v1, v2, v3);
++            load_f4_as_h4(reinterpret_cast<const float*>(input) + x_off, v0, v1, v2, v3);
+         else
+-            load_h4(reinterpret_cast<const half*>(p.x) + x_off, v0, v1, v2, v3);
++            load_h4(reinterpret_cast<const half*>(input) + x_off, v0, v1, v2, v3);
+         scale_h4(suh_ptr, v0, v1, v2, v3);
+@@ -336,4 +337,5 @@
+     {
+-        const half* x_ptr = reinterpret_cast<const half*>(p.x);
+-        const float* xf_ptr = reinterpret_cast<const float*>(p.x);
++        const auto* input = static_cast<const char*>(p.x) + sib * p.x_stride;
++        const half* x_ptr = reinterpret_cast<const half*>(input);
++        const float* xf_ptr = reinterpret_cast<const float*>(input);
+         const half* suh_ptr = reinterpret_cast<const half*>(sib_suh);

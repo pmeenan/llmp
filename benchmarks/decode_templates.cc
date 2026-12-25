@@ -59,7 +59,7 @@
 //   llmp_decode_templates [--case
 //   all|mxfp8|glu|grouped|rows|dense|onebit|onebit_rect|affine|affine_decode|nvfp4_dense|
 //   fp8_gemm|fp8_fused|fp8_shared|fp4_fused|fp4_shared|nvfp4_w4a8|fp8_tiles|nvfp4_ggml|grouped_vector|
-//   grouped_prefill|grouped_glu|nvfp4_ggml_prefill]
+//   grouped_prefill|grouped_glu|nvfp4_grouped_glu|nvfp4_ggml_prefill]
 //   [--rows 1|16|512] [--only PREFIX (affine_decode: a shape prefix or a format)]
 //   [--splits (affine_decode: each forced split-K against the device's)]
 //   [--inputs (affine_decode: only each block's own input against the
@@ -1267,7 +1267,8 @@ void GroupedVector(Bench& b) {
 // Q35FUSE (glu): the fused grouped GLU (RunGroupedGlu, one pipe over gate and
 // up with the SwiGLU in its epilogue) against the gate and up pipes alone
 // (form 2; the separate GLU's own pass not counted), at the gate/up shapes.
-void GroupedPrefill(Bench& b, bool glu = false) {
+void GroupedPrefill(Bench& b, bool glu = false, bool nvfp4 = false,
+                    Layout layout = Layout::kSplit) {
   struct Shape {
     std::int64_t k, n;
     std::int32_t experts, used;
@@ -1282,12 +1283,18 @@ void GroupedPrefill(Bench& b, bool glu = false) {
   for (const Shape sh : shapes) {
     format::TensorFormat f = Format(Encoding::kAffine, Layout::kSplit, sh.k, sh.n);
     f.params = format::EncodingParams{.bits = 4, .group = 64, .scale = format::AffineScale::kBF16};
+    if (nvfp4) f = Format(Encoding::kNvfp4, layout, sh.k, sh.n);
     std::vector<decode::Operand> operands;
     for (std::int32_t e = 0; e < sh.experts; ++e) {
       std::vector<decode::DevicePart> parts;
       for (const auto& part : format::PartsOf(f).value().parts()) {
         std::vector<std::uint8_t> bytes(part.bytes);
-        if (part.role == PartRole::kBlockScales || part.role == PartRole::kBiases) {
+        if (nvfp4 && part.role == PartRole::kTensorScale) {
+          const float scale = 1.0F / 64.0F;
+          std::memcpy(bytes.data(), &scale, sizeof(scale));
+        } else if (nvfp4 && part.role == PartRole::kBlockScales) {
+          for (auto& v : bytes) v = static_cast<std::uint8_t>(32U + rng() % 24U);
+        } else if (part.role == PartRole::kBlockScales || part.role == PartRole::kBiases) {
           for (std::size_t j = 0; j + 1 < bytes.size(); j += 2) {
             const auto h = static_cast<std::uint16_t>(0x3A00U + (rng() % 0x0100U));
             std::memcpy(bytes.data() + j, &h, 2);
@@ -1390,17 +1397,49 @@ void GroupedPrefill(Bench& b, bool glu = false) {
             u.y = yu;
             return decode::RunGrouped(u, s);
           });
-          const auto fused = b.Ours([&, base, up_table](void* s, std::size_t) {
-            auto g = base;
-            g.y = y1;
-            g.up_experts = up_table;
-            g.up_format = f;
-            return decode::RunGroupedGlu(g, s);
-          });
-          b.Report("grouped_glu",
-                   std::format("affine4 g64 K{} N{}, {} of {} experts{}", sh.k, sh.n, sh.used,
-                               sh.experts, skew ? ", skewed" : ""),
-                   tokens, {"gate+up pipes", "fused glu"}, {separate, fused}, y0, y1, 0, 0.0);
+          for (const bool clamp : {false, true}) {
+            if (clamp && !nvfp4) continue;
+            const auto fused = b.Ours([&, base, up_table, clamp](void* s, std::size_t) {
+              auto g = base;
+              g.y = y1;
+              g.up_experts = up_table;
+              g.up_format = f;
+              if (clamp) {
+                g.glu = static_cast<std::uint8_t>(ir::GluKind::kSwiGluClamp);
+                g.limit = 7.0F;
+              }
+              return decode::RunGroupedGlu(g, s);
+            });
+            if (nvfp4) {
+              const auto elements = y_rows * static_cast<std::uint64_t>(sh.n);
+              auto* reference = Pointer<float>(b.Allocate(elements * sizeof(float)));
+              // Match the routed product's [hidden, used, tokens] layout.
+              // Flattening selects a different 2D-only SiLU implementation.
+              const auto input = [&](float* data) {
+                return b.Leaf(ggml_new_tensor_3d(b.c(), GGML_TYPE_F32, sh.n, sh.used, tokens),
+                              data);
+              };
+              auto* node = clamp ? ggml_swiglu_clamp(b.c(), input(y0), input(yu), 7.0F)
+                                 : ggml_swiglu_split(b.c(), input(y0), input(yu));
+              b.Leaf(node, reference);
+              const auto swiglu = b.Nodes({{node, clamp ? "ggml.swiglu_clamp" : "ggml.swiglu"}});
+              const Bench::Replay unfused = [separate, swiglu] {
+                separate();
+                swiglu();
+              };
+              b.Report(clamp ? "nvfp4_grouped_glu_clamp" : "nvfp4_grouped_glu",
+                       std::format("NVFP4 {} K{} N{}, {} of {} experts{}",
+                                   layout == Layout::kSplit ? "split" : "atoms", sh.k, sh.n,
+                                   sh.used, sh.experts, skew ? ", skewed" : ""),
+                       tokens, {"gate+up+swiglu", "fused glu", "gate+up pipes"},
+                       {unfused, fused, separate}, reference, y1, elements, 0.0);
+              continue;
+            }
+            b.Report("grouped_glu",
+                     std::format("affine4 g64 K{} N{}, {} of {} experts{}", sh.k, sh.n, sh.used,
+                                 sh.experts, skew ? ", skewed" : ""),
+                     tokens, {"gate+up pipes", "fused glu"}, {separate, fused});
+          }
           continue;
         }
         b.Report("grouped_prefill",
@@ -3626,7 +3665,8 @@ int main(int argc, char** argv) {
       selected != "fp8_shared" && selected != "fp4_fused" && selected != "fp4_shared" &&
       selected != "fp4_parts" && selected != "nvfp4_w4a8" && selected != "fp8_tiles" &&
       selected != "nvfp4_ggml" && selected != "grouped_vector" && selected != "grouped_prefill" &&
-      selected != "grouped_glu" && selected != "nvfp4_ggml_prefill" && selected != "q1_pq2")
+      selected != "grouped_glu" && selected != "nvfp4_grouped_glu" &&
+      selected != "nvfp4_ggml_prefill" && selected != "q1_pq2")
     Die("unknown --case");
   const int reps = Flag(argc, argv, "--reps", 64), batches = Flag(argc, argv, "--batches", 7);
   const int rows = Flag(argc, argv, "--rows", 0);
@@ -3698,6 +3738,10 @@ int main(int argc, char** argv) {
   if (selected == "grouped_vector") GroupedVector(b);
   if (selected == "grouped_prefill") GroupedPrefill(b);
   if (selected == "grouped_glu") GroupedPrefill(b, true);
+  if (selected == "nvfp4_grouped_glu") {
+    GroupedPrefill(b, true, true);
+    GroupedPrefill(b, true, true, Layout::kScaleAtoms);
+  }
   if (selected == "nvfp4_ggml_prefill") Nvfp4GgmlPrefill(b);
   if (selected == "nvfp4_dense") {
     bool atoms_only = false;

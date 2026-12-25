@@ -31,7 +31,7 @@ inline constexpr int kNvDenseBK = 64;
 inline constexpr int kNvDenseThreads = 256;
 inline constexpr int kNvDenseCodeStride = 32;
 
-enum class Nvfp4Epilogue : std::uint8_t { kPlain, kRelu2 };
+enum class Nvfp4Epilogue : std::uint8_t { kPlain, kRelu2, kGlu };
 
 constexpr std::uint32_t NvGroupedPipeSplitM(std::uint32_t pairs, std::uint32_t experts,
                                             std::uint32_t bm) {
@@ -489,9 +489,13 @@ __global__ void __launch_bounds__(kNvPipeThreads, 2) Nvfp4GroupedPipeKernel(cons
   __shared__ __align__(16) std::uint8_t b_codes[kStages][kNvPipeBN * kNvPipeCodeStride];
   __shared__ __align__(16) std::uint32_t b_scales[kStages][kNvPipeBN];
 
+  // Alternate eight gate and eight up columns within each warp. Both
+  // accumulators of an output stay in the same lane through the epilogue.
+  constexpr bool kGlu = kEpilogue == Nvfp4Epilogue::kGlu;
+  constexpr unsigned kOutputs = kGlu ? kNvPipeBN / 2U : kNvPipeBN;
+  const auto output_col = [](unsigned col) { return kGlu ? ((col >> 4U) * 8U + (col & 7U)) : col; };
   const bool use_descs = (a.tile_descs != nullptr);
-  const std::uint32_t grid_n = (a.outputs + static_cast<std::uint32_t>(kNvPipeBN) - 1U) /
-                               static_cast<std::uint32_t>(kNvPipeBN);
+  const std::uint32_t grid_n = (a.outputs + kOutputs - 1U) / kOutputs;
   std::uint32_t actual_tiles = 0U;
   std::uint32_t iter_idx = 0U;
   std::uint32_t iter_end = 0U;
@@ -538,7 +542,7 @@ __global__ void __launch_bounds__(kNvPipeThreads, 2) Nvfp4GroupedPipeKernel(cons
     std::uint32_t e = blockIdx.z;
     std::uint32_t m0 = iter_idx;
     std::uint32_t end = iter_end;
-    std::uint32_t n0 = blockIdx.x * kNvPipeBN;
+    std::uint32_t n0 = blockIdx.x * kOutputs;
     if (use_descs) {
       constexpr std::uint32_t kGroupM = 4U;
       const std::uint32_t panel_size = kGroupM * grid_n;
@@ -548,7 +552,7 @@ __global__ void __launch_bounds__(kNvPipeThreads, 2) Nvfp4GroupedPipeKernel(cons
       const std::uint32_t in_panel = iter_idx - (panel_id * panel_size);
       const std::uint32_t n_tile = in_panel / panel_m;
       const std::uint32_t m_tile = m_panel_base + (in_panel % panel_m);
-      n0 = n_tile * kNvPipeBN;
+      n0 = n_tile * kOutputs;
       const GroupedTileDesc d = a.tile_descs[m_tile];
       if (d.m_count == 0U || d.group >= a.experts_count) continue;
       e = d.group;
@@ -556,18 +560,25 @@ __global__ void __launch_bounds__(kNvPipeThreads, 2) Nvfp4GroupedPipeKernel(cons
       end = min(d.m_start + d.m_count, a.pairs);
     }
 
-    const bool use_up_table = (kEpilogue == Nvfp4Epilogue::kRelu2) && (a.experts2 != nullptr);
+    const bool use_up_table =
+        (kGlu && (br & 8U)) || ((kEpilogue == Nvfp4Epilogue::kRelu2) && (a.experts2 != nullptr));
     const Operand w = use_up_table ? a.experts2[e] : a.experts[e];
     const Operand& w_fmt = use_up_table ? a.w2 : a.w;
     const std::uint32_t first_row = use_up_table ? a.first2 : a.first;
-    if (w.k != w_fmt.k || w.rows != w_fmt.rows) continue;
+    // All warps must skip the same tile before the pipeline barriers.
+    if constexpr (kGlu) {
+      if (a.experts[e].k != a.w.k || a.experts[e].rows != a.w.rows || a.experts2[e].k != a.w2.k ||
+          a.experts2[e].rows != a.w2.rows)
+        continue;
+    } else if (w.k != w_fmt.k || w.rows != w_fmt.rows)
+      continue;
     const float up_sc = (kEpilogue == Nvfp4Epilogue::kRelu2 && a.up_scale != nullptr)
                             ? __ldg(a.up_scale + e)
                             : 1.0f;
 
     const std::uint32_t steps = w.k / kNvPipeBK;
     const std::uint32_t k_blocks = w.k / kNvfp4Block;
-    const std::uint32_t bn = n0 + br;
+    const std::uint32_t bn = n0 + output_col(br);
     const bool b_live = bn < a.outputs;
     const std::uint32_t b_row = first_row + (b_live ? bn : 0U);
     const std::uint8_t* const b_data_base =
@@ -578,9 +589,12 @@ __global__ void __launch_bounds__(kNvPipeThreads, 2) Nvfp4GroupedPipeKernel(cons
     float ts[kNt];
 #pragma unroll
     for (int nt = 0; nt < kNt; ++nt) {
-      const std::uint32_t col = n0 + row_b_base + (static_cast<std::uint32_t>(nt) * 8U);
-      ts[nt] = (w.tensor_scale != nullptr && col < a.outputs)
-                   ? (w.rows_per_scale > 0U ? RowScale(w, first_row + col) : __ldg(w.tensor_scale))
+      const std::uint32_t col = n0 + output_col(row_b_base + (static_cast<unsigned>(nt) * 8U));
+      const Operand scale_w = kGlu ? ((nt & 1) ? a.experts2[e] : a.experts[e]) : w;
+      const auto scale_first = kGlu ? ((nt & 1) ? a.first2 : a.first) : first_row;
+      ts[nt] = (scale_w.tensor_scale != nullptr && col < a.outputs)
+                   ? (scale_w.rows_per_scale > 0U ? RowScale(scale_w, scale_first + col)
+                                                  : __ldg(scale_w.tensor_scale))
                    : 1.0f;
     }
 
@@ -810,13 +824,23 @@ __global__ void __launch_bounds__(kNvPipeThreads, 2) Nvfp4GroupedPipeKernel(cons
     }
 
 #pragma unroll
-    for (int nt = 0; nt < kNt; ++nt) {
-      const std::uint32_t col =
-          (wn * kWarpNCols) + (static_cast<std::uint32_t>(nt) * 8U) + (q * 2U);
+    for (int nt = 0; nt < kNt; nt += kGlu ? 2 : 1) {
+      const unsigned col = output_col(wn * kWarpNCols + static_cast<unsigned>(nt) * 8U + q * 2U);
 #pragma unroll
       for (int mt = 0; mt < kMt; ++mt) {
-        store_pair(out_r0[mt], col, c[mt][nt][0], c[mt][nt][1]);
-        store_pair(out_r1[mt], col, c[mt][nt][2], c[mt][nt][3]);
+        const auto value = [&](int i) {
+          if constexpr (kGlu) {
+            const float gate = c[mt][nt][i], up = c[mt][nt + 1][i];
+            // The routed clamp kernel uses the same fast SiLU as plain
+            // GGML SwiGLU after the two asymmetric clamps.
+            if (a.glu == 3U)
+              return GgmlFastSwiGlu(fminf(gate, a.limit), fmaxf(fminf(up, a.limit), -a.limit));
+            return GroupedGluEval(a, gate, up);
+          }
+          return c[mt][nt][i];
+        };
+        store_pair(out_r0[mt], col, value(0), value(1));
+        store_pair(out_r1[mt], col, value(2), value(3));
       }
     }
   }
@@ -1007,7 +1031,8 @@ Status LaunchNvfp4GroupedVectorForm(const Args& a, cudaStream_t s) {
 
 template <bool kAtoms, bool kBf16In, bool kBf16Out, Nvfp4Epilogue kEpilogue>
 void LaunchNvfp4GroupedPipeInst(const Args& a, cudaStream_t s) {
-  const std::uint32_t grid_n = Blocks(a.outputs, kNvPipeBN);
+  const std::uint32_t grid_n =
+      Blocks(a.outputs, kEpilogue == Nvfp4Epilogue::kGlu ? kNvPipeBN / 2 : kNvPipeBN);
   if (a.tile_descs != nullptr && a.tile_m == static_cast<std::uint32_t>(kNvPipeBM)) {
     const std::uint64_t max_tiles = MaxGroupedTiles(a.pairs, a.experts_count, kNvPipeBM);
     if (max_tiles == 0) return;
@@ -1048,19 +1073,19 @@ Status LaunchNvfp4GroupedImpl(const Args& a, Stream stream) {
   const bool bf16_out = a.y_bf16 != nullptr;
   constexpr bool kAtoms = std::is_same_v<D, Nvfp4Atoms>;
   auto* const s = static_cast<cudaStream_t>(stream);
-  if constexpr (kEpilogue == Nvfp4Epilogue::kRelu2) {
+  if constexpr (kEpilogue != Nvfp4Epilogue::kPlain) {
     if (a.tile_rows != 64 || (a.w.k % kNvPipeBK) != 0) {
       return std::unexpected(
-          "grouped relu2: nvfp4 requires 64-row tiles (rows_hint >= 17) and K % 64 == 0");
+          "grouped glu: nvfp4 requires 64-row tiles (rows_hint >= 17) and K % 64 == 0");
     }
     if (bf16_in && bf16_out) {
-      LaunchNvfp4GroupedPipeInst<kAtoms, true, true, Nvfp4Epilogue::kRelu2>(a, s);
+      LaunchNvfp4GroupedPipeInst<kAtoms, true, true, kEpilogue>(a, s);
     } else if (bf16_in) {
-      LaunchNvfp4GroupedPipeInst<kAtoms, true, false, Nvfp4Epilogue::kRelu2>(a, s);
+      LaunchNvfp4GroupedPipeInst<kAtoms, true, false, kEpilogue>(a, s);
     } else if (bf16_out) {
-      LaunchNvfp4GroupedPipeInst<kAtoms, false, true, Nvfp4Epilogue::kRelu2>(a, s);
+      LaunchNvfp4GroupedPipeInst<kAtoms, false, true, kEpilogue>(a, s);
     } else {
-      LaunchNvfp4GroupedPipeInst<kAtoms, false, false, Nvfp4Epilogue::kRelu2>(a, s);
+      LaunchNvfp4GroupedPipeInst<kAtoms, false, false, kEpilogue>(a, s);
     }
     return Launched("llmp.decode.grouped_glu");
   }
@@ -1106,6 +1131,12 @@ Status LaunchNvfp4GroupedGlu(const Args& a, Stream stream) {
   // ir::GluKind::kRelu2 == 7 (ungated up_proj + relu(x)^2).
   if (a.glu == 7U) {
     return LaunchNvfp4GroupedImpl<D, Nvfp4Epilogue::kRelu2>(a, stream);
+  }
+  if (a.tile_rows == 64 && a.w.k % kNvPipeBK == 0 && a.experts2 != nullptr &&
+      SupportedGroupedGlu(a.glu) &&
+      (a.x_bf16 != nullptr ||
+       ((reinterpret_cast<std::uintptr_t>(a.x) & 15U) == 0U && a.x_stride % 4U == 0))) {
+    return LaunchNvfp4GroupedImpl<D, Nvfp4Epilogue::kGlu>(a, stream);
   }
   return LaunchGroupedGlu<D>(a, stream);
 }

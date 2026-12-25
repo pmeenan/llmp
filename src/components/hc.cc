@@ -336,6 +336,28 @@ std::expected<FragmentOut, std::string> SinkhornEmit(Fragment& f) {
                        .narrowed = in.params.Flag("gather")};
   }
   const std::uint64_t rows = Desc(b, x).ne(2);
+  if (in.params.Flag("shifted") && f.carry_needed && hc == 4) {
+    ir::TensorId previous = f.pre_mix;
+    if (!previous.valid()) {
+      const auto one = b.Fill(Shape({1, rows}), 1.0F, format::Encoding::kF32);
+      const auto zero = b.Fill(Shape({hc - 1, rows}), 0.0F, format::Encoding::kF32);
+      previous = b.Concat(one, zero, 0);
+    }
+    const std::array sources{x,
+                             f.Weight(kMixFn),
+                             parameters.Get(kMixScale),
+                             parameters.Get(kMixBase),
+                             parameters.Norm(kMixPostNorm),
+                             previous};
+    const auto out =
+        b.Fused(ir::FusedKind::kSinkhornHcInit, sources,
+                ir::SinkhornPreParams{
+                    .streams = static_cast<std::uint32_t>(hc),
+                    .eps = eps,
+                    .hc_eps = hc_eps,
+                    .iterations = static_cast<std::uint32_t>(in.params.Int("iterations"))});
+    return FragmentOut{.stream = out[0], .carry = out[1], .carry2 = out[2], .pre_mix = out[3]};
+  }
   const ir::TensorId flat = b.Reshape(x, Shape({w * hc, rows}));
   const ir::TensorId mixes = b.MatMul(f.Weight(kMixFn), b.RmsNorm(flat, eps));
   const ir::TensorId scale = parameters.Get(kMixScale);

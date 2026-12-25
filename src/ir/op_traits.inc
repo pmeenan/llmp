@@ -541,7 +541,9 @@ LLMP_FUSED(kSinkhornHcPre, "sinkhorn_hc_pre", sizeof(SinkhornPreParams), 5, 5, I
 // (x [W, hc, T], fn [W * hc, (2 + hc) * hc], scale [3],
 // base [(2 + hc) * hc], norm [W]): SinkhornPreParams: fused 4-stream Sinkhorn
 // Init corridor producing packed normed [W, T], post [hc, T], comb [hc, hc, T].
-LLMP_FUSED(kSinkhornHcInit, "sinkhorn_hc_init", sizeof(SinkhornPreParams), 5, 5, InferFused,
+// Optional sixth input is the preceding pre mix [hc,T]. In this shifted
+// form the fourth output is the new pre mix for the next sublayer.
+LLMP_FUSED(kSinkhornHcInit, "sinkhorn_hc_init", sizeof(SinkhornPreParams), 5, 6, InferFused,
            ValidateNone, kFixed, kWhole, true, DecomposeSinkhornHcPre, kDecomposition, 0, -1, -1)
 // (y [W, T], x [W, hc, T], post_in [hc, T], comb_in [hc, hc, T],
 //  fn [W * hc, (2 + hc) * hc], scale [3], base [(2 + hc) * hc], norm [W],

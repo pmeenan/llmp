@@ -2773,8 +2773,11 @@ Status RunGroupedGlu(const GroupedProduct& p, Stream stream) {
   const bool bf16_in = p.x_bf16 != nullptr;
   const bool bf16_out = p.y_bf16 != nullptr;
   if (bf16_in || bf16_out) {
-    if (*id != DecoderId::kAffineSplit && !nvfp4_relu2 && !bf16_relu2 && !(fp8_relu2 && !bf16_in))
-      return Refused("grouped glu: BF16 input/output requires affine.split or supported relu2");
+    const bool nvfp4_pipe = (*id == DecoderId::kNvfp4Split || *id == DecoderId::kNvfp4Atoms) &&
+                            !vector_rows && k % 64 == 0;
+    if (*id != DecoderId::kAffineSplit && !nvfp4_pipe && !bf16_relu2 && !(fp8_relu2 && !bf16_in))
+      return Refused(
+          "grouped glu: BF16 input/output requires affine.split, NVFP4 pipe or supported relu2");
     if (bf16_in) {
       if (p.x != nullptr || !Aligned(p.x_bf16, 16) || p.x_stride % 8 != 0 || p.x_stride < k)
         return Refused("grouped glu: BF16 input must be 16-byte aligned with x_stride % 8 == 0");

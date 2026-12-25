@@ -11094,6 +11094,7 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
     case FusedKind::kSinkhornHcInit:
     case FusedKind::kSinkhornHcPostPre: {
       const bool has_post = n.key.fused == FusedKind::kSinkhornHcPostPre;
+      const bool shifted = !has_post && n.nsrc == 6;
       const auto p = n.Params<ir::SinkhornPreParams>();
       ggml_tensor* x_t = has_post ? src(1) : src(0);
       const auto width = x_t->ne[0];
@@ -11112,9 +11113,9 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
       const bool bf16_h_out = has_post && sinkhorn_bf16_h_out_.contains(id.v);
       const std::uint32_t mxfp8_normed =
           sinkhorn_mxfp8_normed_.contains(id.v) ? sinkhorn_mxfp8_normed_.at(id.v) : 0U;
-      const auto layout = SinkhornCorridorShape(static_cast<std::uint64_t>(width), p.streams,
-                                                static_cast<std::uint64_t>(tokens), has_post,
-                                                f16_normed, dual_normed, bf16_h_out, mxfp8_normed);
+      const auto layout = SinkhornCorridorShape(
+          static_cast<std::uint64_t>(width), p.streams, static_cast<std::uint64_t>(tokens),
+          has_post, f16_normed, dual_normed, bf16_h_out, mxfp8_normed, shifted);
       if (!layout) return Refused("Sinkhorn corridor physical extents overflow");
       const SinkhornCorridorParams cp{.rms_eps = p.eps,
                                       .hc_eps = p.hc_eps,
@@ -11126,9 +11127,10 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
                                       .mxfp8_normed = mxfp8_normed};
       ggml_tensor* y_add = (has_post && n.nsrc > 8 && n.src[8].valid()) ? src(8) : nullptr;
       ggml_tensor* blob =
-          has_post ? SinkhornCorridorPostCompact(c_, src(0), src(1), src(2), src(3), src(4), src(5),
-                                                 src(6), src(7), cp, y_add)
-                   : SinkhornCorridorInitCompact(c_, src(0), src(1), src(2), src(3), src(4), cp);
+          shifted    ? SinkhornCorridorInit(c_, src(0), src(1), src(2), src(3), src(4), cp, src(5))
+          : has_post ? SinkhornCorridorPostCompact(c_, src(0), src(1), src(2), src(3), src(4),
+                                                   src(5), src(6), src(7), cp, y_add)
+                     : SinkhornCorridorInitCompact(c_, src(0), src(1), src(2), src(3), src(4), cp);
       if (!blob) return Refused("Sinkhorn corridor descriptors");
       Node(blob, id);
       placed_root_[n.out[0].v] = blob;
@@ -11169,6 +11171,12 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
       Node(comb, id);
       set(out_idx++, post);
       set(out_idx++, comb);
+      if (shifted) {
+        auto* next = TypedView(c_, blob, GGML_TYPE_F32, hc, tokens,
+                               static_cast<std::size_t>(layout->next_pre_off));
+        Node(next, id);
+        set(out_idx++, next);
+      }
       if (dual_normed) {
         if (mxfp8_normed == 3U) {
           set(out_idx++, make_mxfp8_view());
@@ -14236,7 +14244,7 @@ std::expected<LoweredStep, KernelFailure> Lowering::Run() {
           n.key == ir::Fused(FusedKind::kSinkhornHcInit) && impl == kSinkhornPreCorridorName;
       const bool is_post =
           n.key == ir::Fused(FusedKind::kSinkhornHcPostPre) && impl == kSinkhornPostPreCorridorName;
-      if (!is_init && !is_post) continue;
+      if ((!is_init && !is_post) || (is_init && n.nsrc == 6)) continue;
       const std::size_t normed_ir_idx = is_post ? 1U : 0U;
       if (n.nout <= normed_ir_idx || !n.out[normed_ir_idx].valid()) continue;
       const auto p = n.Params<ir::SinkhornPreParams>();
@@ -15217,8 +15225,8 @@ std::uint64_t WrittenBytes(const ir::Graph& graph, ir::TensorId root) {
       const bool dual_normed = p.dual_normed && made.nout == (has_post ? 5U : 4U);
       const bool f16_normed = !dual_normed && made.nout > normed_idx &&
                               graph.tensor(made.out[normed_idx]).format.encoding == Encoding::kF16;
-      const auto layout =
-          SinkhornCorridorShape(x.ne(0), x.ne(1), x.ne(2), has_post, f16_normed, dual_normed);
+      const auto layout = SinkhornCorridorShape(x.ne(0), x.ne(1), x.ne(2), has_post, f16_normed,
+                                                dual_normed, false, 0, !has_post && made.nsrc == 6);
       return layout ? layout->output_bytes : UINT64_MAX;
     }
     if (made.key == ir::Fused(FusedKind::kHcPrep)) {

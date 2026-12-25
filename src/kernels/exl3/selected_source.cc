@@ -61,6 +61,9 @@ std::uint64_t Align(std::uint64_t bytes) { return (bytes + 255U) / 256U * 256U; 
 constexpr std::uint64_t kLocksAligned = (kLockBytes + 255U) / 256U * 256U;
 constexpr std::uint64_t kMultiTableSlotBytes = 64U;
 constexpr std::uint32_t kMultiTableSlots = 4096U;
+// The PDL launch ABI carries four independent trellis/sign/output sets.
+constexpr int kPdlHeads = 4;
+constexpr bool BatchedGemvRows(int rows) { return rows >= 1 && rows <= 4; }
 constexpr std::uint64_t kSiblingTableSlotBytes = kSiblingTablesBytes;
 constexpr std::uint32_t kSiblingTableSlots = 1024U;
 // Persistent slot region for mixed-K2 EXL3 MoE pointer tables (9 * E * 8 B)
@@ -403,16 +406,33 @@ class Bound final : public BoundSelectedCall {
     switch (kind_) {
       case Kind::kGemm:
         if (batch_count > 1) {
-          for (int b = 0; b < batch_count; ++b) {
+          for (int b = 0; b < batch_count;) {
             const auto bi = static_cast<std::size_t>(b);
             LinearOperands slice = linear;
             slice.weights = batch_weights[bi];
             slice.x = linear.x + (static_cast<std::uint64_t>(b) * batch_x_stride);
             slice.y = linear.y + (static_cast<std::uint64_t>(b) * batch_y_stride);
+            if (batch_gemm_plans.empty() && BatchedGemvRows(linear.m) && batch_count - b > 1) {
+              const auto count = std::min(batch_count - b, kPdlHeads);
+              const auto heads =
+                  std::span(batch_weights).subspan(bi, static_cast<std::size_t>(count));
+              auto batched = runtime_.launch->TryBatchedGemv(slice, plan, heads, batch_x_stride,
+                                                             batch_y_stride);
+              if (!batched) {
+                ran = std::unexpected(batched.error());
+                if (b != 0) ran = runtime_.launch->AfterQueued(std::move(ran));
+                break;
+              }
+              if (*batched) {
+                b += count;
+                continue;
+              }
+            }
             const GemmPlan& slice_plan = batch_gemm_plans.empty() ? plan : batch_gemm_plans[bi];
             auto one = kernel_.Run(*runtime_.launch, slice, slice_plan, 0);
             ran = b == 0 ? std::move(one) : runtime_.launch->AfterQueued(std::move(one));
             if (!ran) break;
+            ++b;
           }
         } else {
           ran = kernel_.Run(*runtime_.launch, linear, plan, 0);
@@ -915,6 +935,8 @@ class Call final : public SelectedCall {
     if (kind == Kind::kMulti) return 256 + (input * 2);
     if (kind == Kind::kSibling)
       return Align(kSiblingTablesBytes) + (input * static_cast<std::uint64_t>(sibling_count));
+    if (kind == Kind::kGemm && BatchedGemvRows(rows) && batch_count > 1)
+      return conversion + input * static_cast<unsigned>(std::min(batch_count, kPdlHeads));
     if (kind == Kind::kGemm || kind == Kind::kGemv) return conversion + input;
     const auto slice = Align(static_cast<std::uint64_t>(k) *
                              static_cast<unsigned>(std::min(n, kReconstructSliceColumns)) * 2U);
@@ -1687,6 +1709,10 @@ class Call final : public SelectedCall {
       return bound;
     }
     std::uint64_t product_input = Address(x);
+    const auto rep_k2 =
+        static_cast<std::uint8_t>((2U * static_cast<unsigned>(bits)) + (half_bit ? 1U : 0U));
+    const bool mixed_batch_rates =
+        std::ranges::any_of(batch_slice_k2, [&](std::uint8_t r) { return r != rep_k2; });
     bool linear_x_is_f32 = false;
     if (convert_input) {
       const auto xf = x ? x.facts() : TensorFacts{};
@@ -1695,7 +1721,9 @@ class Call final : public SelectedCall {
         return Reject("EXL3 original F32 input descriptor changed before Bind");
       if (!disjoint(x) || !disjoint(y) || !std::ranges::all_of(parts, disjoint))
         return Reject("EXL3 F32 conversion scratch overlaps an actual operand");
-      if (batch_count == 1 && kind == Kind::kGemm && (Address(x) % 16U) == 0U &&
+      if ((batch_count == 1 ||
+           (BatchedGemvRows(rows) && !mixed_batch_rates && batch_x_stride % 16U == 0U)) &&
+          kind == Kind::kGemm && (Address(x) % 16U) == 0U &&
           runtime.launch->PdlGemv128Eligible(rows, bits, half_bit, plan.shape)) {
         linear_x_is_f32 = true;
       } else {
@@ -1829,11 +1857,6 @@ class Call final : public SelectedCall {
              batch_slice_addrs[2].size() != static_cast<std::size_t>(batch_count))) {
           return Reject("3D batched EXL3 slice_addresses incomplete across parts");
         }
-        const auto rep_k2 =
-            static_cast<std::uint8_t>((2U * static_cast<unsigned>(bits)) + (half_bit ? 1U : 0U));
-        const bool mixed_batch_rates =
-            !batch_slice_k2.empty() &&
-            std::ranges::any_of(batch_slice_k2, [&](std::uint8_t r) { return r != rep_k2; });
         bound->batch_weights.reserve(static_cast<std::size_t>(batch_count));
         if (mixed_batch_rates && kind != Kind::kFused && kind != Kind::kReconstruct) {
           if (kind == Kind::kGemv) {
