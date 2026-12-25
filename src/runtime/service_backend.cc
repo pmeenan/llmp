@@ -21,6 +21,7 @@
 #include "base/media.h"
 #include "base/work_pulse.h"
 #include "chat/fim.h"
+#include "chat/media_decode.h"
 #include "chat/mp4_encode.h"
 #include "runtime/api_openapi.h"
 #include "runtime/engine_decision_llm.h"
@@ -2101,9 +2102,6 @@ NodeBackend::SynthesizeSpeechBatch(std::span<const api::AudioSpeechRequest* cons
     per_audio.reserve(audio->size());
     for (auto& samples : *audio) per_audio.emplace_back(std::move(samples));
   }
-  // Held while the batch's audio is encoded (each member's waveform and its
-  // encoding).
-  std::vector<MemoryCharge> charges(live.size());
   bool served = false;
   for (std::size_t k = 0; k < live.size(); ++k) {
     const auto i = live[k];
@@ -2116,11 +2114,8 @@ NodeBackend::SynthesizeSpeechBatch(std::span<const api::AudioSpeechRequest* cons
       continue;
     }
     auto& samples = *per_audio[k];
-    // Its waveform and its encoding are host memory (D-102: a real
-    // resource), charged while it is encoded or refused (503). The decoded
-    // waveforms exist before the charge, and the encoding outlives it into
-    // the answer's body: owed, a charge of the batch's waveform bound
-    // before it runs, held until the answer is written.
+    // The engine has already produced the waveform. Hold its capacity and
+    // encoding workspace until the response owns the encoded bytes.
     const float speed = speech->is_kokoro() ? 1.F : requests[i]->speed;
     if (!std::ranges::all_of(samples, [](float x) { return std::isfinite(x); })) {
       out[i] = std::unexpected(
@@ -2129,8 +2124,19 @@ NodeBackend::SynthesizeSpeechBatch(std::span<const api::AudioSpeechRequest* cons
     }
     const auto count = std::max<std::size_t>(
         1, static_cast<std::size_t>(std::llround(static_cast<double>(samples.size()) / speed)));
-    const std::uint64_t held = samples.size() * sizeof(float) + count * (speed == 1.F ? 2 : 6) + 64;
-    if (!charges[k].Add(*memory_, held)) {
+    const auto& format = requests[i]->response_format;
+    const bool compressed = format != "pcm" && format != "wav";
+    const auto rate = speech->sample_rate();
+    // The bounded mux sink overlaps the right-sized result. A buffered
+    // HTTP response later copies that result into its string body.
+    const auto output = compressed ? chat::media::AudioOutputBound(count, rate) : (count * 2) + 44;
+    const auto resampled = rate ? ((count * 48000) / rate) + 1 : 0;
+    const auto workspace = compressed ? (8ULL << 20) + (resampled * sizeof(float)) : 0;
+    const auto stretched_bytes = speed == 1.F ? 0 : count * sizeof(float);
+    const std::uint64_t held =
+        (samples.capacity() * sizeof(float)) + stretched_bytes + (2 * output) + workspace;
+    MemoryCharge charge;
+    if (!charge.Add(*memory_, held)) {
       out[i] = std::unexpected(api::MemoryRefusal(*memory_, held, "the speech waveform"));
       continue;
     }
@@ -2143,7 +2149,22 @@ NodeBackend::SynthesizeSpeechBatch(std::span<const api::AudioSpeechRequest* cons
       }
       samples = std::move(*stretched);
     }
-    if (requests[i]->response_format == "pcm") {
+    if (compressed) {
+      auto encoded =
+          chat::media::EncodeAudio(samples, rate, format, [&] { return exchanges[i]->Continue(); });
+      if (!encoded) {
+        if (encoded.error() == "speech encoding cancelled")
+          out[i] = std::unexpected(Failure(499, encoded.error(), "cancelled"));
+        else
+          out[i] = std::unexpected(api::Error{.status = 500,
+                                              .type = "server_error",
+                                              .message = encoded.error(),
+                                              .param = {},
+                                              .code = "audio_encode_failed"});
+      } else {
+        out[i] = std::move(*encoded);
+      }
+    } else if (format == "pcm") {
       std::vector<std::uint8_t> pcm(samples.size() * 2);
       for (std::size_t s = 0; s < samples.size(); ++s) {
         const float x = std::clamp(samples[s], -1.0F, 1.0F);
@@ -2156,9 +2177,12 @@ NodeBackend::SynthesizeSpeechBatch(std::span<const api::AudioSpeechRequest* cons
     } else {
       out[i] = api::EncodeAudioSpeechWav(samples, speech->sample_rate());
     }
-    if (out[i].has_value()) served = true;
-    samples.clear();
-    samples.shrink_to_fit();
+    std::vector<float>().swap(samples);
+    if (out[i]) {
+      served = true;
+      charge.ReduceTo(out[i]->capacity() * (requests[i]->stream ? 1U : 2U));
+      exchanges[i]->speech_charge = std::move(charge);
+    }
   }
   if (served && ladder_ != nullptr) {
     ladder_->Served(m->name());
@@ -2282,13 +2306,19 @@ std::expected<api::AudioTranscriptionResult, api::Error> NodeBackend::Transcribe
     return std::unexpected(Failure(400, "the audio file is missing", "invalid_media", "file"));
   // Counted within the memory free for its samples (mono and resampled
   // floats; D-102): a compressed clip is counted by decoding it.
-  const std::uint64_t free_bytes =
-      memory_->capacity() > memory_->used() ? memory_->capacity() - memory_->used() : 0;
+  const auto used = memory_->used();
+  const auto free_bytes = memory_->capacity() - std::min(used, memory_->capacity());
+  constexpr auto kFrameBytes = 2 * sizeof(float);
+  if (free_bytes < kFrameBytes && !chat::media::SniffAudio(*request.audio).empty())
+    return std::unexpected(api::MemoryRefusal(*memory_, kFrameBytes, "decoded audio"));
+  bool limited = false;
   // Stops with the server (not exchange.Continue(), which admits and may
   // ask a valid clip to yield before its turn).
   const std::function<bool()> cancelled = [] { return !base::Pulse(); };
-  auto header = chat::InspectAudio(
-      *request.audio, 0, std::max<std::uint64_t>(free_bytes / (2 * sizeof(float)), 1), &cancelled);
+  auto header =
+      chat::InspectAudio(*request.audio, 0, free_bytes / kFrameBytes, &cancelled, &limited);
+  if (limited)
+    return std::unexpected(api::MemoryRefusal(*memory_, free_bytes + 1, "decoded audio"));
   if (!header) return std::unexpected(Failure(400, header.error(), "invalid_media", "file"));
   // The serial route (a backend whose cohort cannot take it); the
   // dispatcher's cohort runs the same chat turn (api::TranscriptionChat).

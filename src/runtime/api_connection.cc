@@ -3709,8 +3709,9 @@ void Server::OnRequest(Connection& c, http::Request request) {
   // the request memory cannot take now, which waits there for it.
   // Route::kCountTokens always runs on the parse thread so tokenization
   // never blocks the HTTP I/O event loop.
-  if (route != Route::kInspect && route != Route::kCountTokens &&
-      route != Route::kGeminiCountTokens && !may_hold_pdf &&
+  // Counting compressed transcription and translation samples decodes the entire clip.
+  if (route != Route::kAudioTranscription && route != Route::kInspect &&
+      route != Route::kCountTokens && route != Route::kGeminiCountTokens && !may_hold_pdf &&
       parse->body.size() < kParseOffThreadBytes && parse->Run(*memory_, true)) {
     OnParsed(c, *parse);
     return;

@@ -44,7 +44,8 @@ constexpr std::string_view kMcpMediaHelp =
     "and cancel_video.\n"
     "\n"
     "Options:\n"
-    "  --endpoint URL       llmp HTTP/HTTPS endpoint (default $LLMP_ENDPOINT or http://127.0.0.1:8114)\n"
+    "  --endpoint URL       llmp HTTP/HTTPS endpoint (default $LLMP_ENDPOINT or "
+    "http://127.0.0.1:8114)\n"
     "  --api-key KEY        optional API key for bearer authorization (default $LLMP_API_KEY)\n"
     "  --ca-cert PATH       optional PEM CA bundle for https:// verification\n"
     "  --timeout SECONDS    request timeout in seconds (0 for unlimited, default 0)\n"
@@ -202,8 +203,8 @@ std::expected<std::string, std::string> ReadLocalFileAsBase64(std::string_view r
   }
   const auto sz = std::filesystem::file_size(*p, ec);
   if (ec || sz > kMaxLocalFileBytes) {
-    return std::unexpected(std::format("input file '{}' exceeds max size ({} bytes)", raw_path,
-                                       kMaxLocalFileBytes));
+    return std::unexpected(
+        std::format("input file '{}' exceeds max size ({} bytes)", raw_path, kMaxLocalFileBytes));
   }
   std::ifstream in(*p, std::ios::binary);
   if (!in) {
@@ -282,7 +283,7 @@ constexpr std::string_view kToolsListJson =
     R"({"name":"generate_image","description":"Generate an image using the llmp image generation pipeline.","inputSchema":{"type":"object","properties":{"prompt":{"type":"string","description":"Text description of the desired image."},"model":{"type":"string","description":"Image model name (default: 'image')."},"negative_prompt":{"type":"string","description":"Negative prompt to guide generation."},"size":{"type":"string","description":"Image dimensions in WxH (e.g. '1024x1024')."},"n":{"type":"integer","description":"Number of images to generate (1-16, default: 1)."},"num_inference_steps":{"type":"integer","description":"Denoising steps (1-200)."},"guidance_scale":{"type":"number","description":"CFG guidance scale."},"seed":{"type":"integer","description":"RNG seed for reproducibility."},"output_path":{"type":"string","description":"Optional local file path to save the generated PNG."}},"required":["prompt"]},"annotations":{"title":"Generate Image","readOnlyHint":false,"destructiveHint":false,"idempotentHint":false}},)"
     R"({"name":"edit_image","description":"Edit an existing image using prompt guidance and an optional mask.","inputSchema":{"type":"object","properties":{"image":{"type":"string","description":"Base64 or data-URI encoded input image."},"image_path":{"type":"string","description":"Optional local file path to the input image."},"prompt":{"type":"string","description":"Description of the desired modification."},"model":{"type":"string","description":"Image model name (default: 'image')."},"mask":{"type":"string","description":"Optional base64 or data-URI encoded mask image."},"mask_path":{"type":"string","description":"Optional local file path to the mask image."},"negative_prompt":{"type":"string","description":"Negative prompt."},"size":{"type":"string","description":"Target dimensions WxH."},"num_inference_steps":{"type":"integer","description":"Denoising steps."},"guidance_scale":{"type":"number","description":"CFG guidance scale."},"seed":{"type":"integer","description":"RNG seed."},"output_path":{"type":"string","description":"Optional local file path to save the edited PNG."}},"required":["prompt"]},"annotations":{"title":"Edit Image","readOnlyHint":false,"destructiveHint":false,"idempotentHint":false}},)"
     R"({"name":"generate_speech","description":"Synthesize speech audio from text using the speech pipeline.","inputSchema":{"type":"object","properties":{"input":{"type":"string","description":"Text to speak."},"model":{"type":"string","description":"Speech model name (default: 'alpha')."},"voice":{"type":"string","description":"Voice identifier (e.g. 'alloy')."},"speed":{"type":"number","description":"Speaking speed rate (default: 1.0)."},"reference_audio":{"type":"string","description":"Optional base64 or data-URI WAV reference audio for voice cloning; refused unless the model binds a speaker encoder."},"reference_audio_path":{"type":"string","description":"Optional local file path to WAV reference audio."},"reference_text":{"type":"string","description":"Optional transcript of the reference audio (in-context cloning; needs reference_audio and a bound reference codec)."},"output_path":{"type":"string","description":"Optional local file path to save the synthesized WAV."}},"required":["input"]},"annotations":{"title":"Generate Speech","readOnlyHint":false,"destructiveHint":false,"idempotentHint":false}},)"
-    R"({"name":"transcribe_audio","description":"Transcribe speech audio into text.","inputSchema":{"type":"object","properties":{"file":{"type":"string","description":"Base64 or data-URI encoded WAV audio."},"file_path":{"type":"string","description":"Optional local file path to the WAV audio."},"model":{"type":"string","description":"Audio model name (default: 'whisper')."},"language":{"type":"string","description":"Language code (e.g. 'en')."},"prompt":{"type":"string","description":"Optional guide text for transcription."},"response_format":{"type":"string","description":"Format: 'json', 'verbose_json', 'text', 'srt', 'vtt' (default: 'json')."}},"required":[]},"annotations":{"title":"Transcribe Audio","readOnlyHint":true,"destructiveHint":false,"idempotentHint":true}},)"
+    R"({"name":"transcribe_audio","description":"Transcribe speech audio into text.","inputSchema":{"type":"object","properties":{"file":{"type":"string","description":"Base64 or data-URI encoded audio (WAV, or compressed audio with the media module)."},"file_path":{"type":"string","description":"Optional local file path to the audio."},"model":{"type":"string","description":"Audio model name (default: 'whisper')."},"language":{"type":"string","description":"Language code (e.g. 'en')."},"prompt":{"type":"string","description":"Optional guide text for transcription."},"response_format":{"type":"string","description":"Format: 'json', 'verbose_json', 'text', 'srt', 'vtt' (default: 'json')."}},"required":[]},"annotations":{"title":"Transcribe Audio","readOnlyHint":true,"destructiveHint":false,"idempotentHint":true}},)"
     R"({"name":"generate_video","description":"Submit an asynchronous video generation job.","inputSchema":{"type":"object","properties":{"prompt":{"type":"string","description":"Text description of the desired video."},"model":{"type":"string","description":"Video model name (default: 'image')."},"size":{"type":"string","description":"Video resolution WxH (e.g. '832x480')."},"seconds":{"type":"number","description":"Video duration in seconds."},"duration_seconds":{"type":"number","description":"Video duration in seconds."},"fps":{"type":"integer","description":"Frames per second."},"num_inference_steps":{"type":"integer","description":"Denoising steps."},"guidance_scale":{"type":"number","description":"CFG scale."},"seed":{"type":"integer","description":"RNG seed."},"image":{"type":"string","description":"Optional base64 or data-URI initial frame for image-to-video."},"image_path":{"type":"string","description":"Optional local file path to initial frame."}},"required":["prompt"]},"annotations":{"title":"Generate Video","readOnlyHint":false,"destructiveHint":false,"idempotentHint":false}},)"
     R"({"name":"get_video_status","description":"Check the status of a video generation job and optionally retrieve or save video content.","inputSchema":{"type":"object","properties":{"id":{"type":"string","description":"Video job identifier (e.g. 'video_...')."},"include_content":{"type":"boolean","description":"Fetch video MP4 content if completed (default: true)."},"output_path":{"type":"string","description":"Optional local file path to save the completed MP4."}},"required":["id"]},"annotations":{"title":"Get Video Status","readOnlyHint":true,"destructiveHint":false,"idempotentHint":true}},)"
     R"({"name":"cancel_video","description":"Cancel and delete a queued or running video generation job.","inputSchema":{"type":"object","properties":{"id":{"type":"string","description":"Video job identifier (e.g. 'video_...')."}},"required":["id"]},"annotations":{"title":"Cancel Video","readOnlyHint":false,"destructiveHint":false,"idempotentHint":true}})"
@@ -335,9 +336,8 @@ std::string HandleListMediaModels(std::string_view id_raw, const McpMediaOptions
           for (std::size_t j = 0; j < mods->size(); ++j) {
             if (!mods->at(j).is_string()) continue;
             const std::string m = LowerAscii(mods->at(j).string());
-            if (m == "image_gen" || m == "video_gen" || m == "tts" || m == "stt" ||
-                m == "speech" || m == "transcription" || m == "image_generation" ||
-                m == "video_generation") {
+            if (m == "image_gen" || m == "video_gen" || m == "tts" || m == "stt" || m == "speech" ||
+                m == "transcription" || m == "image_generation" || m == "video_generation") {
               is_media = true;
             }
           }
@@ -421,8 +421,8 @@ std::string HandleGenerateImage(std::string_view id_raw, const base::json::Value
   }
 
   std::string saved_note;
-  if (auto out_path = args.find("output_path"); out_path && out_path->is_string() &&
-      !out_path->string().empty() && data_val->size() > 0) {
+  if (auto out_path = args.find("output_path");
+      out_path && out_path->is_string() && !out_path->string().empty() && data_val->size() > 0) {
     if (auto b64 = data_val->at(0).find("b64_json"); b64 && b64->is_string()) {
       auto decoded = base::Base64Decode(b64->string(), kMaxLocalFileBytes);
       if (!decoded) {
@@ -535,8 +535,8 @@ std::string HandleEditImage(std::string_view id_raw, const base::json::Value& ar
   }
 
   std::string saved_note;
-  if (auto out_path = args.find("output_path"); out_path && out_path->is_string() &&
-      !out_path->string().empty() && data_val->size() > 0) {
+  if (auto out_path = args.find("output_path");
+      out_path && out_path->is_string() && !out_path->string().empty() && data_val->size() > 0) {
     if (auto b64 = data_val->at(0).find("b64_json"); b64 && b64->is_string()) {
       auto decoded = base::Base64Decode(b64->string(), kMaxLocalFileBytes);
       if (!decoded) {
@@ -628,8 +628,8 @@ std::string HandleGenerateSpeech(std::string_view id_raw, const base::json::Valu
   const std::span<const std::uint8_t> audio_bytes(
       reinterpret_cast<const std::uint8_t*>(resp->second.data()), resp->second.size());
   std::string saved_note;
-  if (auto out_path = args.find("output_path"); out_path && out_path->is_string() &&
-      !out_path->string().empty()) {
+  if (auto out_path = args.find("output_path");
+      out_path && out_path->is_string() && !out_path->string().empty()) {
     auto wrote = WriteLocalFileBytes(out_path->string(), audio_bytes);
     if (!wrote) return MakeMcpTextError(id_raw, wrote.error());
     saved_note = std::format(" Saved to {}.", out_path->string());
@@ -802,8 +802,8 @@ std::string HandleGetVideoStatus(std::string_view id_raw, const base::json::Valu
       const std::span<const std::uint8_t> vbytes(
           reinterpret_cast<const std::uint8_t*>(content_resp->second.data()),
           content_resp->second.size());
-      if (auto out_path = args.find("output_path"); out_path && out_path->is_string() &&
-          !out_path->string().empty()) {
+      if (auto out_path = args.find("output_path");
+          out_path && out_path->is_string() && !out_path->string().empty()) {
         auto wrote = WriteLocalFileBytes(out_path->string(), vbytes);
         if (!wrote) return MakeMcpTextError(id_raw, wrote.error());
       }
@@ -901,8 +901,7 @@ std::expected<std::pair<int, std::string>, std::string> DefaultHttpTransport(
   curl_easy_setopt(curl.get(), CURLOPT_CUSTOMREQUEST, std::string(method).c_str());
   if (!body.empty() || method == "POST" || method == "PUT") {
     curl_easy_setopt(curl.get(), CURLOPT_POSTFIELDS, body.data());
-    curl_easy_setopt(curl.get(), CURLOPT_POSTFIELDSIZE_LARGE,
-                     static_cast<curl_off_t>(body.size()));
+    curl_easy_setopt(curl.get(), CURLOPT_POSTFIELDSIZE_LARGE, static_cast<curl_off_t>(body.size()));
   }
   if (headers) {
     curl_easy_setopt(curl.get(), CURLOPT_HTTPHEADER, headers.get());

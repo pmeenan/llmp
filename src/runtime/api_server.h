@@ -171,6 +171,9 @@ class Exchange {
   Exchange& operator=(Exchange&&) = delete;
   virtual ~Exchange() = default;
 
+  // Held from speech encoding through handoff to the response queue.
+  MemoryCharge speech_charge;
+
   struct Admission {
     std::uint32_t prompt_tokens = 0;  // the whole conversation, rendered
     std::uint32_t max_tokens = 0;     // the completion's limit
@@ -1227,7 +1230,8 @@ class Server {
   void RefusePendingClosesLocked(const Error& error, std::vector<std::string>& lines,
                                  std::vector<std::uint64_t>* ended);
   void Respond(Pending& pending, int status, std::string_view content_type, std::string body,
-               std::vector<std::uint8_t> audio = {}, const Error* failure = nullptr);
+               std::vector<std::uint8_t> audio = {}, const Error* failure = nullptr,
+               MemoryCharge resp_charge = {});
   void Serve(Pending& pending, int wake_fd, const std::function<bool()>& on_wake);
   // A cohort from `first`; `substitute_for`, a substitute cohort's: the
   // class of the original cohort set aside for it.

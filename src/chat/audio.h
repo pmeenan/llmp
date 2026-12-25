@@ -72,7 +72,7 @@ inline constexpr std::uint32_t kMostAudioRate = 768000;
 // hold them; 0: none); `cancelled` is polled while a compressed clip is read.
 std::expected<AudioHeader, std::string> InspectAudio(
     std::span<const std::uint8_t> bytes, double max_seconds = 0, std::uint64_t max_frames = 0,
-    const std::function<bool()>* cancelled = nullptr);
+    const std::function<bool()>* cancelled = nullptr, bool* frame_limit_hit = nullptr);
 // `max_frames` bounds the samples decoded (a caller's memory; 0: none).
 std::expected<DecodedAudio, std::string> DecodeAudio(
     std::span<const std::uint8_t> bytes, std::uint64_t max_frames = 0,

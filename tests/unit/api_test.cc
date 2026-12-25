@@ -59,8 +59,10 @@
 #include "base/media.h"
 #include "base/trace.h"
 #include "catalog/catalog.h"
+#include "chat/audio.h"
 #include "chat/document_intake.h"
 #include "chat/image_decode.h"
+#include "chat/media_decode.h"
 #include "chat/media_intake.h"
 #include "config/node_config.h"
 #include "model/image_pipeline.h"
@@ -3994,16 +3996,29 @@ class FakeBackend final : public api::Backend {
     std::vector<llmp::test_support::AudioWindow> decoded_windows;
     const std::vector<llmp::test_support::AudioWindow>* windows = &decoded_windows;
     if (request.audio != nullptr && !request.audio->empty()) {
-      auto win_res =
-          llmp::test_support::DecodeAndWindowWav(*request.audio, {.window_seconds = 30.0});
-      if (!win_res) {
-        return std::unexpected(api::Error{.status = 400,
-                                          .type = "invalid_request_error",
-                                          .message = win_res.error(),
-                                          .param = "file",
-                                          .code = "audio_decode_failed"});
+      if (!llmp::chat::media::SniffAudio(*request.audio).empty()) {
+        auto clip = llmp::chat::DecodeAudio(*request.audio);
+        if (!clip)
+          return std::unexpected(api::Error{.status = 400,
+                                            .type = "invalid_request_error",
+                                            .message = clip.error(),
+                                            .param = "file",
+                                            .code = "audio_decode_failed"});
+        decoded_windows.push_back(
+            {.duration_seconds = static_cast<double>(clip->header.frames) / clip->header.rate,
+             .samples = std::move(clip->mono)});
+      } else {
+        auto win_res =
+            llmp::test_support::DecodeAndWindowWav(*request.audio, {.window_seconds = 30.0});
+        if (!win_res) {
+          return std::unexpected(api::Error{.status = 400,
+                                            .type = "invalid_request_error",
+                                            .message = win_res.error(),
+                                            .param = "file",
+                                            .code = "audio_decode_failed"});
+        }
+        decoded_windows = std::move(*win_res);
       }
-      decoded_windows = std::move(*win_res);
       windows = &decoded_windows;
     }
     last_transcription_windows = windows->size();
@@ -4084,6 +4099,17 @@ class FakeBackend final : public api::Backend {
                                         .message = "speech synthesis failed",
                                         .param = {},
                                         .code = {}});
+    }
+    if (request.input == "codec") {
+      auto encoded = llmp::chat::media::EncodeAudio(std::vector<float>(6000, 0.1F), 24000,
+                                                    request.response_format);
+      if (!encoded)
+        return std::unexpected(api::Error{.status = 500,
+                                          .type = "server_error",
+                                          .message = encoded.error(),
+                                          .param = {},
+                                          .code = {}});
+      return std::move(*encoded);
     }
     return std::vector<std::uint8_t>((request.input == "pour" || request.input == "rt-pour")
                                          ? 16U * 1024 * 1024
@@ -5139,7 +5165,7 @@ TEST_F(ServerTest, RealtimeSessionAndText) {
   RealtimeOpen(fd);
   for (auto field : {R"("modalities":["image"])", R"("turn_detection":{"type":"server_vad"})",
                      R"("temperature":-1)", R"("tools":[{}])", R"("output_audio_format":"mp3")",
-                     R"("input_audio_format":"opus")", R"("voice":42)", R"("voice":"alloy")",
+                     R"("input_audio_format":"amr")", R"("voice":42)", R"("voice":"alloy")",
                      R"("max_response_output_tokens":0)", R"("tool_choice":"maybe")",
                      R"("instructions":true)"}) {
     RealtimeSend(
@@ -5289,6 +5315,60 @@ TEST_F(ServerTest, RealtimeVadForceCommitAndPartialUpdate) {
   }
   RealtimeSend(fd, R"({"type":"response.create","response":{"turn_detection":null}})");
   EXPECT_THAT(RealtimeRead(fd), HasSubstr("response.created"));
+  (void)::close(fd);
+}
+
+TEST(AudioUpload, CompressedInspectionHonorsCancellationAndMemoryPressure) {
+  if (!llmp::chat::media::Available()) GTEST_SKIP() << "requires the media module";
+  auto file = llmp::chat::media::EncodeAudio(std::vector<float>(24000, 0.1F), 24000, "flac");
+  ASSERT_TRUE(file);
+  const auto upload =
+      std::string(
+          "--xx\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nwhisper\r\n"
+          "--xx\r\nContent-Disposition: form-data; name=\"file\"; filename=\"clip.flac\"\r\n\r\n") +
+      std::string(file->begin(), file->end()) + "\r\n--xx--\r\n";
+  constexpr std::string_view kMultipart = "multipart/form-data; boundary=xx";
+  llmp::runtime::RequestMemory pool(256 * 1024);
+  ASSERT_TRUE(pool.TryCharge(224 * 1024));
+  auto busy = api::ParseAudioTranscriptionRequest(upload, &pool, kMultipart);
+  ASSERT_FALSE(busy);
+  EXPECT_EQ(busy.error().status, 503);
+  EXPECT_EQ(busy.error().code, "request_memory_busy");
+  pool.Release(224 * 1024);
+  const std::function<bool()> cancelled = [] { return true; };
+  auto stopped = api::ParseAudioTranscriptionRequest(upload, &pool, kMultipart, &cancelled);
+  ASSERT_FALSE(stopped);
+  EXPECT_EQ(stopped.error().status, 499);
+  auto ok = api::ParseAudioTranscriptionRequest(upload, &pool, kMultipart);
+  ASSERT_TRUE(ok);
+  EXPECT_DOUBLE_EQ(ok->duration_seconds, 1.);
+  EXPECT_EQ(pool.used(), 0U);
+}
+
+TEST_F(ServerTest, RealtimeCompressedAudio) {
+  int fd = Connect(RealtimeHandshake());
+  RealtimeOpen(fd);
+  RealtimeSend(fd, R"({"type":"session.update","session":{"input_audio_format":"flac"}})");
+  if (!llmp::chat::media::Available()) {
+    EXPECT_THAT(ReadFrame(fd, 1), HasSubstr("error"));
+  } else {
+    EXPECT_THAT(ReadFrame(fd, 1), HasSubstr(R"("input_audio_format":"flac")"));
+    RealtimeSend(fd, R"({"type":"input_audio_buffer.append","audio":"T2dnUw=="})");
+    RealtimeSend(fd, R"({"type":"input_audio_buffer.commit"})");
+    EXPECT_THAT(ReadFrame(fd, 1), HasSubstr("invalid_audio_buffer"));
+    RealtimeSend(fd, R"({"type":"input_audio_buffer.clear"})");
+    EXPECT_THAT(ReadFrame(fd, 1), HasSubstr("input_audio_buffer.cleared"));
+    auto file = llmp::chat::media::EncodeAudio(std::vector<float>(2400, 0.1F), 24000, "flac");
+    ASSERT_TRUE(file);
+    auto bytes = std::span(*file);
+    for (auto part : {bytes.first(3), bytes.subspan(3)})
+      RealtimeSend(fd, R"({"type":"input_audio_buffer.append","audio":")" +
+                           api::Base64Encode(part) + R"("})");
+    RealtimeSend(fd, R"({"type":"input_audio_buffer.commit"})");
+    EXPECT_THAT(ReadFrame(fd, 1), HasSubstr("input_audio_buffer.committed"));
+    EXPECT_THAT(ReadFrame(fd, 1), HasSubstr("conversation.item.created"));
+    EXPECT_THAT(ReadFrame(fd, 1), HasSubstr("input_audio_transcription.completed"));
+  }
   (void)::close(fd);
 }
 
@@ -10262,6 +10342,52 @@ TEST_F(ServerTest, AudioTranslationAndTranscriptionStreams) {
   Start(opts);
   EXPECT_THAT(Exchange(post(tr, "json")), StartsWith("HTTP/1.1 401"));
 }
+TEST_F(ServerTest, CompressedSpeechFormats) {
+  auto post = [&](std::string_view format, bool stream) {
+    return Exchange(PostPath(
+        "/v1/audio/speech",
+        std::format(R"({{"model":"alpha","input":"codec","response_format":"{}","stream":{}}})",
+                    format, stream)));
+  };
+  EXPECT_THAT(post("mp3", false),
+              AllOf(StartsWith("HTTP/1.1 400"),
+                    HasSubstr("mp3 encoding requires an external MP3 encoder not yet bundled")));
+  EXPECT_THAT(post("unknown", true), StartsWith("HTTP/1.1 400"));
+  EXPECT_THAT(Get("/llmp/v1/discovery"), HasSubstr(std::string(api::SpeechFormatsJson())));
+  EXPECT_THAT(Get("/openapi.json"), HasSubstr(std::string(api::SpeechFormatsJson())));
+  for (const auto& [format, mime, magic] : std::array{
+           std::array{"flac", "audio/flac", "fLaC"}, std::array{"opus", "audio/ogg", "OggS"},
+           std::array{"ogg", "audio/ogg", "OggS"}, std::array{"aac", "audio/aac", "\xff\xf1"},
+           std::array{"m4a", "audio/mp4", "ftyp"}}) {
+    SCOPED_TRACE(format);
+    for (bool stream : {false, true}) {
+      const auto raw = post(format, stream);
+      if (!llmp::chat::media::Available()) {
+        EXPECT_THAT(raw, StartsWith("HTTP/1.1 400"));
+        continue;
+      }
+      ASSERT_THAT(raw, StartsWith("HTTP/1.1 200"));
+      EXPECT_THAT(raw, HasSubstr(std::format("Content-Type: {}\r\n", mime)));
+      EXPECT_EQ(raw.contains("Transfer-Encoding: chunked"), stream);
+      auto body = BodyOf(raw);
+      ASSERT_GT(body.size(), 8U);
+      EXPECT_TRUE(std::string_view(body)
+                      .substr(std::string_view(format) == "m4a" ? 4 : 0)
+                      .starts_with(magic));
+      if (!stream) {
+        auto upload =
+            std::string(
+                "--xx\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nwhisper\r\n"
+                "--xx\r\nContent-Disposition: form-data; name=\"file\"; "
+                "filename=\"clip\"\r\n\r\n") +
+            body + "\r\n--xx--\r\n";
+        for (auto route : {"/v1/audio/transcriptions", "/v1/audio/translations"})
+          EXPECT_THAT(Exchange(PostMultipart(route, "xx", upload)), StartsWith("HTTP/1.1 200"));
+      }
+    }
+  }
+}
+
 TEST_F(ServerTest, ServesAudioSpeechSynthesis) {
   const std::string speech_body =
       R"({"model":"alpha","input":"Good morning","voice":"alloy","response_format":"wav"})";

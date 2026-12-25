@@ -45,6 +45,14 @@ namespace llmp::chat::media {
 // Whether this build decodes through FFmpeg (the media module).
 bool Available() noexcept;
 
+// Headroom for headers, packet framing and the 64 kb/s encoders at >=8 kHz.
+inline std::uint64_t AudioOutputBound(std::uint64_t samples, std::uint32_t rate) {
+  return 65536 + (samples * 3) + (rate ? (samples * 16000) / rate : 0);
+}
+std::expected<std::vector<std::uint8_t>, std::string> EncodeAudio(
+    std::span<const float> samples, std::uint32_t rate, std::string_view format,
+    const std::function<bool()>& keep_going = {});
+
 // The decoders' identity for a media digest: FFmpeg's and dav1d's versions
 // and the conversion's settings ("none" without the module).
 std::string_view Identity() noexcept;
@@ -85,6 +93,8 @@ struct AudioRequest {
   std::uint64_t max_frames = 0;
   // Count only: `mono` stays empty and header.frames is the exact count.
   bool count_only = false;
+  // Set when the frame budget, rather than invalid input, stopped decoding.
+  bool* frame_limit_hit = nullptr;
   // Polled at every read and packet: true stops the decode, refused as
   // cancelled. Null: never.
   const std::function<bool()>* cancelled = nullptr;

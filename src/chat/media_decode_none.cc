@@ -12,6 +12,12 @@ namespace llmp::chat::media {
 
 bool Available() noexcept { return false; }
 
+std::expected<std::vector<std::uint8_t>, std::string> EncodeAudio(
+    std::span<const float> /*samples*/, std::uint32_t /*rate*/, std::string_view /*format*/,
+    const std::function<bool()>& /*keep_going*/) {
+  return std::unexpected("speech encoding requires the media module");
+}
+
 std::string_view Identity() noexcept { return "none"; }
 
 bool DecodesStill(std::string_view format) noexcept {

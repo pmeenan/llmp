@@ -290,6 +290,69 @@ double Snr(const std::vector<float>& x, const std::vector<float>& truth) {
   return best;
 }
 
+TEST(MediaDecode, SpeechRoundTrip) {
+  auto tone = [](unsigned rate) {
+    std::vector<float> samples(rate / 2);
+    for (std::size_t i = 0; i < samples.size(); ++i)
+      samples[i] = static_cast<float>(
+          0.5 * std::sin(2 * 3.141592653589793 * 440 * static_cast<double>(i) / rate));
+    return samples;
+  };
+  const auto input = tone(24000);
+  for (std::string_view format : {"flac", "opus", "ogg", "aac", "m4a"}) {
+    SCOPED_TRACE(format);
+    auto encoded = media::EncodeAudio(input, 24000, format);
+    if (!media::Available()) {
+      EXPECT_FALSE(encoded);
+      continue;
+    }
+    ASSERT_TRUE(encoded) << Why(encoded);
+    auto decoded = DecodeAudio(*encoded);
+    ASSERT_TRUE(decoded) << Why(decoded);
+    const unsigned rate = (format == "opus" || format == "ogg") ? 48000 : 24000;
+    EXPECT_EQ(decoded->header.rate, rate);
+    // ADTS carries AAC priming and trailing padding without edit lists.
+    EXPECT_NEAR(static_cast<double>(decoded->mono.size()), rate / 2,
+                format == "aac"   ? 2048
+                : format == "m4a" ? 1024
+                                  : 1);
+    EXPECT_GT(Snr(decoded->mono, tone(rate)), format == "flac" ? 80 : 15);
+  }
+}
+
+TEST(MediaDecode, SpeechEncodingEdges) {
+  if (!media::Available()) GTEST_SKIP() << "requires the media module";
+  for (std::string_view format : {"flac", "opus", "ogg", "aac", "m4a"}) {
+    SCOPED_TRACE(format);
+    EXPECT_FALSE(media::EncodeAudio({}, 24000, format));
+    auto tiny = media::EncodeAudio(std::array{0.1F}, 24000, format);
+    ASSERT_TRUE(tiny) << Why(tiny);
+    EXPECT_FALSE(tiny->empty());
+    EXPECT_EQ(tiny->capacity(), tiny->size());
+    for (float invalid :
+         {std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity(),
+          -std::numeric_limits<float>::infinity()})
+      EXPECT_FALSE(media::EncodeAudio(std::array{invalid}, 24000, format));
+    std::vector<float> loud(5000, 2.F);
+    std::fill_n(loud.begin(), 2500, -2.F);
+    auto encoded = media::EncodeAudio(loud, 50000, format);
+    ASSERT_TRUE(encoded) << Why(encoded);
+    auto decoded = DecodeAudio(*encoded);
+    ASSERT_TRUE(decoded) << Why(decoded);
+    EXPECT_EQ(decoded->header.rate, format == "flac" ? 50000 : 48000);
+    for (auto& x : loud) x *= 0.5F;
+    auto clipped = media::EncodeAudio(loud, 50000, format);
+    ASSERT_TRUE(clipped) << Why(clipped);
+    auto reference = DecodeAudio(*clipped);
+    ASSERT_TRUE(reference) << Why(reference);
+    EXPECT_EQ(decoded->mono, reference->mono);
+    int polls = 0;
+    auto stopped = media::EncodeAudio(loud, 50000, format, [&] { return ++polls < 2; });
+    ASSERT_FALSE(stopped);
+    EXPECT_EQ(stopped.error(), "speech encoding cancelled");
+  }
+}
+
 TEST(MediaDecode, AudioAgainstTheReference) {
   if (!media::Available()) GTEST_SKIP() << "the core profile refuses these (CoreProfile tests)";
   const auto truth = Floats(Data() / "golden" / "mono16k.wav.f32");

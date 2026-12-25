@@ -32,6 +32,7 @@ extern "C" {
 #include <libavutil/mem.h>
 #include <libavutil/pixdesc.h>
 #include <libavutil/samplefmt.h>
+#include <libswresample/swresample.h>
 #include <libswscale/swscale.h>
 #include <math.h>
 }
@@ -887,6 +888,205 @@ std::expected<int, std::string> VideoStream(AVFormatContext* fmt, std::string_vi
 
 bool Available() noexcept { return true; }
 
+namespace {
+// Seekable memory output lets MOV and FLAC finalize sizes in place. Never
+// open a URL or temporary file. The caller accounts for the output bound.
+struct AudioSink {
+  std::vector<std::uint8_t> bytes;
+  std::size_t offset = 0;
+  AVFormatContext* mux = nullptr;
+  AudioSink() = default;
+  AudioSink(const AudioSink&) = delete;
+  AudioSink(AudioSink&&) = delete;
+  AudioSink& operator=(const AudioSink&) = delete;
+  AudioSink& operator=(AudioSink&&) = delete;
+  ~AudioSink() {
+    if (!mux) return;
+    if (mux->pb) {
+      av_freep(static_cast<void*>(&mux->pb->buffer));
+      avio_context_free(&mux->pb);
+    }
+    avformat_free_context(mux);
+  }
+  static int Write(void* opaque, const std::uint8_t* data, int size) {
+    auto& sink = *static_cast<AudioSink*>(opaque);
+    if (size < 0 || std::cmp_greater(size, sink.bytes.capacity() - sink.offset))
+      return AVERROR(ENOSPC);
+    auto end = sink.offset + static_cast<std::size_t>(size);
+    if (end > sink.bytes.size()) sink.bytes.resize(end);
+    std::memcpy(sink.bytes.data() + sink.offset, data, static_cast<std::size_t>(size));
+    sink.offset = end;
+    return size;
+  }
+  static std::int64_t Seek(void* opaque, std::int64_t pos, int whence) {
+    auto& sink = *static_cast<AudioSink*>(opaque);
+    whence &= ~AVSEEK_FORCE;
+    if (whence == AVSEEK_SIZE) return static_cast<std::int64_t>(sink.bytes.size());
+    std::int64_t base = 0;
+    if (whence == SEEK_CUR)
+      base = static_cast<std::int64_t>(sink.offset);
+    else if (whence == SEEK_END)
+      base = static_cast<std::int64_t>(sink.bytes.size());
+    else if (whence != SEEK_SET)
+      return AVERROR(EINVAL);
+    if (__builtin_add_overflow(base, pos, &pos) || pos < 0 ||
+        std::cmp_greater(pos, sink.bytes.size()))
+      return AVERROR(EINVAL);
+    sink.offset = static_cast<std::size_t>(pos);
+    return pos;
+  }
+};
+
+std::expected<std::vector<float>, std::string> ResampleSpeech(
+    std::span<const float> samples, std::uint32_t rate, const std::function<bool()>& keep_going) {
+  const AVChannelLayout mono = AV_CHANNEL_LAYOUT_MONO;
+  SwrContext* raw = nullptr;
+  int rc = swr_alloc_set_opts2(&raw, &mono, AV_SAMPLE_FMT_FLT, 48000, &mono, AV_SAMPLE_FMT_FLT,
+                               static_cast<int>(rate), 0, nullptr);
+  const auto release = [](SwrContext* ptr) { swr_free(&ptr); };
+  std::unique_ptr<SwrContext, decltype(release)> swr(raw, release);
+  if (rc >= 0) rc = swr_init(swr.get());
+  if (rc < 0) return Refused("speech resampler: " + AvError(rc));
+  const auto total = ((samples.size() * 48000) + rate - 1) / rate;
+  std::vector<float> output;
+  output.reserve(total);
+  std::array<float, 1024> input{};
+  std::array<float, 8192> chunk{};
+  while (output.size() < total) {
+    if (keep_going && !keep_going()) return Refused("speech encoding cancelled");
+    const auto n = std::min(samples.size(), input.size());
+    for (std::size_t i = 0; i < n; ++i) {
+      if (!std::isfinite(samples[i])) return Refused("non-finite speech sample");
+      input[i] = std::clamp(samples[i], -1.F, 1.F);
+    }
+    // Give the filter enough history for even a one-sample utterance.
+    // Discard any output beyond the original duration.
+    auto count = n;
+    if (n && n == samples.size() && n < 256) {
+      std::fill(input.begin() + static_cast<std::ptrdiff_t>(n), input.end(), input[n - 1]);
+      count = input.size();
+    }
+    const auto* src = reinterpret_cast<const std::uint8_t*>(input.data());
+    auto* dst = reinterpret_cast<std::uint8_t*>(chunk.data());
+    rc = swr_convert(swr.get(), &dst, static_cast<int>(chunk.size()), n ? &src : nullptr,
+                     static_cast<int>(count));
+    if (rc < 0) return Refused("speech resampling: " + AvError(rc));
+    if (!n && !rc) break;
+    samples = samples.subspan(n);
+    const auto produced = std::min(total - output.size(), static_cast<std::size_t>(rc));
+    output.insert(output.end(), chunk.data(), chunk.data() + produced);
+  }
+  if (output.empty()) return Refused("speech resampler produced no samples");
+  return output;
+}
+}  // namespace
+
+std::expected<std::vector<std::uint8_t>, std::string> EncodeAudio(
+    std::span<const float> samples, std::uint32_t rate, std::string_view format,
+    const std::function<bool()>& keep_going) {
+  Quiet();
+  const bool opus = format == "opus" || format == "ogg";
+  const bool flac = format == "flac";
+  if ((!opus && !flac && format != "aac" && format != "m4a") || samples.empty() || rate < 7350 ||
+      rate > 192000)
+    return Refused("unsupported speech format or rate");
+  AudioSink sink;
+  sink.bytes.reserve(AudioOutputBound(samples.size(), rate));
+  std::vector<float> converted;
+  static constexpr auto kAacRates = std::to_array<std::uint32_t>(
+      {96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350});
+  if (!flac && rate != 48000 && (opus || !std::ranges::contains(kAacRates, rate))) {
+    auto result = ResampleSpeech(samples, rate, keep_going);
+    if (!result) return Refused(result.error());
+    converted = std::move(*result);
+    samples = converted;
+    rate = 48000;
+  }
+  const char* container = format == "aac" ? "adts" : "ipod";
+  const char* encoder = "aac";
+  if (opus) {
+    container = "ogg";
+    encoder = "opus";
+  } else if (flac) {
+    container = "flac";
+    encoder = "flac";
+  }
+  if (avformat_alloc_output_context2(&sink.mux, nullptr, container, nullptr) < 0)
+    return Refused("speech muxer unavailable");
+  auto* mux = sink.mux;
+  constexpr int kBuffer = 32768;
+  auto* buffer = static_cast<std::uint8_t*>(av_malloc(kBuffer));
+  if (!buffer) return Refused("audio buffer allocation failed");
+  mux->pb =
+      avio_alloc_context(buffer, kBuffer, 1, &sink, nullptr, AudioSink::Write, AudioSink::Seek);
+  if (!mux->pb) {
+    av_free(buffer);
+    return Refused("audio output allocation failed");
+  }
+  mux->flags |= AVFMT_FLAG_CUSTOM_IO;
+  const auto* codec = avcodec_find_encoder_by_name(encoder);
+  if (!codec) return Refused("speech encoder unavailable");
+  CodecPtr ctx(avcodec_alloc_context3(codec));
+  FramePtr frame(av_frame_alloc());
+  PacketPtr packet(av_packet_alloc());
+  auto* stream = avformat_new_stream(mux, nullptr);
+  if (!ctx || !stream || !frame || !packet) return Refused("speech encoder allocation failed");
+  ctx->sample_rate = static_cast<int>(rate);
+  ctx->time_base = stream->time_base = {1, ctx->sample_rate};
+  ctx->ch_layout = AV_CHANNEL_LAYOUT_MONO;
+  ctx->sample_fmt = flac ? AV_SAMPLE_FMT_S16 : AV_SAMPLE_FMT_FLTP;
+  if (!flac) ctx->bit_rate = 64000;
+  if (opus) ctx->strict_std_compliance = FF_COMPLIANCE_EXPERIMENTAL;
+  if (mux->oformat->flags & AVFMT_GLOBALHEADER) ctx->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
+  int rc = avcodec_open2(ctx.get(), codec, nullptr);
+  if (rc < 0) return Refused("opening speech encoder: " + AvError(rc));
+  if (ctx->frame_size <= 0) return Refused("speech encoder has no fixed frame size");
+  rc = avcodec_parameters_from_context(stream->codecpar, ctx.get());
+  if (rc >= 0) rc = avformat_write_header(mux, nullptr);
+  if (rc < 0) return Refused("speech header: " + AvError(rc));
+  auto send = [&](AVFrame* input) -> int {
+    int status = avcodec_send_frame(ctx.get(), input);
+    if (status < 0) return status;
+    while ((status = avcodec_receive_packet(ctx.get(), packet.get())) >= 0) {
+      av_packet_rescale_ts(packet.get(), ctx->time_base, stream->time_base);
+      status = av_write_frame(mux, packet.get());
+      av_packet_unref(packet.get());
+      if (status < 0) return status;
+    }
+    return status == (input ? AVERROR(EAGAIN) : AVERROR_EOF) ? 0 : status;
+  };
+  for (std::size_t offset = 0; offset < samples.size();) {
+    if (keep_going && !keep_going()) return Refused("speech encoding cancelled");
+    const auto n = std::min(samples.size() - offset, static_cast<std::size_t>(ctx->frame_size));
+    av_frame_unref(frame.get());
+    frame->format = ctx->sample_fmt;
+    frame->sample_rate = ctx->sample_rate;
+    frame->ch_layout = AV_CHANNEL_LAYOUT_MONO;
+    frame->nb_samples = static_cast<int>(n);
+    frame->pts = static_cast<std::int64_t>(offset);
+    rc = av_frame_get_buffer(frame.get(), 0);
+    if (rc < 0) return Refused(AvError(rc));
+    for (std::size_t i = 0; i < n; ++i) {
+      const float x = samples[offset + i];
+      if (!std::isfinite(x)) return Refused("non-finite speech sample");
+      const auto value = std::clamp(x, -1.F, 1.F);
+      if (flac)
+        reinterpret_cast<std::int16_t*>(frame->data[0])[i] =
+            static_cast<std::int16_t>(std::lrint(value * 32767.F));
+      else
+        reinterpret_cast<float*>(frame->data[0])[i] = value;
+    }
+    rc = send(frame.get());
+    if (rc < 0) return Refused("speech frame: " + AvError(rc));
+    offset += n;
+  }
+  rc = send(nullptr);
+  if (rc >= 0) rc = av_write_trailer(mux);
+  if (rc >= 0) rc = mux->pb->error;
+  if (rc < 0) return Refused("speech trailer: " + AvError(rc));
+  return std::vector<std::uint8_t>(sink.bytes.begin(), sink.bytes.end());
+}
+
 std::string_view Identity() noexcept {
   static const std::string identity = std::format(
       "ffmpeg {} (lavc {}.{}.{}, lavf {}.{}.{}, sws {}.{}.{} bilinear accurate "
@@ -1032,8 +1232,10 @@ std::expected<DecodedAudio, std::string> DecodeAudio(std::span<const std::uint8_
           std::cmp_not_equal(frame->ch_layout.nb_channels, out.header.channels))
         return Refused("the audio changes its rate or channels mid-stream");
       out.header.frames += static_cast<std::uint64_t>(frame->nb_samples);
-      if (most != 0 && out.header.frames > most)
+      if (most != 0 && out.header.frames > most) {
+        if (request.frame_limit_hit) *request.frame_limit_hit = true;
         return Refused(std::format("the audio decodes to more than its bound of {} samples", most));
+      }
       if (auto put = AppendMono(frame.get(), mono); !put) return put;
       av_frame_unref(frame.get());
     }

@@ -525,6 +525,7 @@ inline std::optional<Route> ClassifyPostRoute(std::string_view path) {
 
 struct RealtimeSettings {
   std::optional<ServerVadSettings> vad;
+  std::string input_format = "pcm16";
   std::string modalities = R"(["text"])", instructions, voice, tools = "[]", choice = R"("auto")",
               temperature = "0.8", limit = R"("inf")";
   bool Audio() const { return modalities.contains("\"audio\""); }
@@ -1229,7 +1230,8 @@ struct Server::Parse {
         break;
       }
       case Route::kAudioTranscription: {
-        auto raw = ParseAudioTranscriptionRequest(body, &memory, content_type);
+        auto raw = ParseAudioTranscriptionRequest(body, &memory, content_type,
+                                                  cancelled ? &cancelled : nullptr);
         if (raw) {
           if (translate && raw->language) {
             auto error = server_detail::Refusal(400, "translations do not accept language",

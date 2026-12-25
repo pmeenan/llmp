@@ -5,6 +5,7 @@
 
 #include "base/json.h"
 #include "base/media.h"
+#include "chat/media_decode.h"
 #include "runtime/api_server_internal.h"
 
 namespace llmp::runtime::api {
@@ -106,14 +107,19 @@ bool Update(RealtimeSettings& s, Value fields, bool session = false) {
                 (Field(v, "type") == "function" && !Field(v, "name").empty()))) {
       s.choice = JsonValue(v);
     } else if (key == "temperature" && v.float64().value_or(-1) >= 0.6 &&
-               v.float64().value_or(-1) <= 1.2) {
+               v.float64().value_or(2) <= 1.2) {
       s.temperature = v.number();
     } else if ((key == "max_response_output_tokens" || key == "max_output_tokens") &&
                (v.string() == "inf" ||
                 (v.uint64().value_or(0) > 0 && v.uint64().value_or(0) <= 4096))) {
       s.limit = JsonValue(v);
-    } else if (((key == "input_audio_format" || key == "output_audio_format") &&
-                v.string() == "pcm16") ||
+    } else if (key == "input_audio_format" &&
+               (v.string() == "pcm16" || v.string() == "wav" ||
+                (chat::media::Available() &&
+                 (v.string() == "mp3" ||
+                  (!SpeechMime(v.string()).empty() && v.string() != "pcm"))))) {
+      s.input_format = v.string();
+    } else if ((key == "output_audio_format" && v.string() == "pcm16") ||
                (key == "turn_detection" && (session ? UpdateVad(s, v) : v.is_null())) ||
                (key == "input_audio_transcription" && v.is_null())) {
       continue;
@@ -121,7 +127,7 @@ bool Update(RealtimeSettings& s, Value fields, bool session = false) {
       return false;
     }
   }
-  return true;
+  return !s.vad || s.input_format == "pcm16";
 }
 }  // namespace
 
@@ -178,8 +184,8 @@ std::string RealtimeSettings::Json() const {
   return R"({"modalities":)" + modalities + R"(,"instructions":)" + Quoted(instructions) +
          R"(,"voice":)" + Quoted(voice) + R"(,"tools":)" + tools + R"(,"tool_choice":)" + choice +
          R"(,"temperature":)" + temperature + R"(,"max_response_output_tokens":)" + limit +
-         R"(,"input_audio_format":"pcm16","output_audio_format":"pcm16","turn_detection":)" +
-         detection + "}";
+         R"(,"input_audio_format":)" + Quoted(input_format) +
+         R"(,"output_audio_format":"pcm16","turn_detection":)" + detection + "}";
 }
 std::string RealtimeSettings::Chat(std::string_view model, std::string_view history) const {
   std::string body = R"({"model":)" + Quoted(model) + R"(,"messages":[)";
@@ -439,13 +445,13 @@ void Server::RealtimeInput(Connection& c, std::string_view input, bool automatic
   }
   if (type == "input_audio_buffer.append") {
     const auto data = Field(root, "audio");
-
     if (data.empty() || (!rt.settings.vad && rt.pcm.size() >= cap)) {
       error("invalid_audio_buffer");
       return;
     }
     auto decoded = base::Base64Decode(data, rt.settings.vad ? cap : cap - rt.pcm.size());
-    if (!decoded || decoded->empty() || decoded->size() % 2) {
+    if (!decoded || decoded->empty() ||
+        (rt.settings.input_format == "pcm16" && decoded->size() % 2)) {
       error("invalid_audio_buffer");
       return;
     }
@@ -483,6 +489,10 @@ void Server::RealtimeInput(Connection& c, std::string_view input, bool automatic
     auto update = root.find("session");
     if (!update || !Update(settings, *update, true)) {
       error();
+      return;
+    }
+    if (!rt.pcm.empty() && settings.input_format != rt.settings.input_format) {
+      error("invalid_audio_buffer");
       return;
     }
     if (settings.vad &&
@@ -670,28 +680,45 @@ void Server::RealtimeInput(Connection& c, std::string_view input, bool automatic
     auto& req = turn.transcription.emplace();
     req.model = rt.asr;
     req.principal_scope = rt.principal;
-    req.duration_seconds = static_cast<double>(pcm.size()) / 48000;
-    // Preserve every signed little-endian sample. Only the RIFF header is new.
-    auto wav = std::make_shared<std::vector<std::uint8_t>>();
-    wav->reserve(pcm.size() + 44);
-    auto word = [&](std::size_t n, unsigned bytes = 4) {
-      for (unsigned i = 0; i < bytes; ++i) wav->push_back(static_cast<std::uint8_t>(n >> (8 * i)));
-    };
-    auto tag = [&](std::string_view name) { wav->insert(wav->end(), name.begin(), name.end()); };
-    tag("RIFF");
-    word(pcm.size() + 36);
-    tag("WAVEfmt ");
-    word(16);
-    word(1, 2);
-    word(1, 2);
-    word(24000);
-    word(48000);
-    word(2, 2);
-    word(16, 2);
-    tag("data");
-    word(pcm.size());
-    wav->insert(wav->end(), pcm.begin(), pcm.end());
-    req.audio = std::move(wav);
+    if (rt.settings.input_format != "pcm16") {
+      std::string_view expected = rt.settings.input_format;
+      if (expected == "opus") expected = "ogg";
+      if (expected == "m4a") expected = "mp4";
+      if (expected == "wav") {
+        if (!chat::media::SniffAudio(pcm).empty() || !chat::InspectAudio(pcm)) {
+          error("invalid_audio_buffer");
+          return;
+        }
+      } else if (chat::media::SniffAudio(pcm) != expected) {
+        error("invalid_audio_buffer");
+        return;
+      }
+      req.audio = std::make_shared<const std::vector<std::uint8_t>>(pcm);
+    } else {
+      req.duration_seconds = static_cast<double>(pcm.size()) / 48000;
+      // Preserve every signed little-endian sample. Only the RIFF header is new.
+      auto wav = std::make_shared<std::vector<std::uint8_t>>();
+      wav->reserve(pcm.size() + 44);
+      auto word = [&](std::size_t n, unsigned bytes = 4) {
+        for (unsigned i = 0; i < bytes; ++i)
+          wav->push_back(static_cast<std::uint8_t>(n >> (8 * i)));
+      };
+      auto tag = [&](std::string_view name) { wav->insert(wav->end(), name.begin(), name.end()); };
+      tag("RIFF");
+      word(pcm.size() + 36);
+      tag("WAVEfmt ");
+      word(16);
+      word(1, 2);
+      word(1, 2);
+      word(24000);
+      word(48000);
+      word(2, 2);
+      word(16, 2);
+      tag("data");
+      word(pcm.size());
+      wav->insert(wav->end(), pcm.begin(), pcm.end());
+      req.audio = std::move(wav);
+    }
     ch->model = rt.asr;
     ch->id = automatic ? rt.segments.front().id : rt.speech_id;
     if (ch->id.empty()) ch->id = "item_" + RequestId().substr(9);
@@ -889,7 +916,10 @@ class RealtimeExchange final : public Exchange {
         failure = pcm.error().message;
         return false;
       }
-      if (pcm->empty() || pcm->size() % 2 || !waveform.Add(pool_, pcm->capacity())) {
+      waveform = std::move(speech_charge);
+      waveform.ReduceTo(pcm->capacity());
+      if (pcm->empty() || pcm->size() % 2 ||
+          !waveform.Add(pool_, pcm->capacity() - waveform.bytes())) {
         failure = "Invalid or oversized speech waveform";
         return false;
       }

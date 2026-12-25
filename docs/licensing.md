@@ -1404,7 +1404,8 @@ The audits are in the source lock (`license.scope`, `evidence`,
   as five shared libraries
   (libavformat, libavcodec, libswresample, libswscale, libavutil), configured
   `--disable-gpl --disable-version3 --disable-nonfree --disable-everything`
-  with an allowlist of decoders, demuxers and parsers, so no GPL or non-free
+  with an allowlist of decoders, demuxers, parsers, native FLAC, Opus and
+  AAC encoders and their muxers. No GPL or non-free
   part is built. `libavutil/aarch64/crc.S` states GPL-2.0-or-later in its own
   header (LICENSE.md's GPL list does not name it); patch 0001 drops it from the
   Makefile and `--disable-arm-crc` keeps it out, so CRCs use the C tables. The

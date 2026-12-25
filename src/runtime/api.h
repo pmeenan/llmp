@@ -829,6 +829,9 @@ struct AudioWord {
   double end = 0.0;
 };
 
+std::string_view SpeechMime(std::string_view format);
+std::string_view SpeechFormatsJson();
+
 struct AudioTranscriptionRequest {
   std::string model;
   // The uploaded clip, shared with the chat turn that transcribes it
@@ -871,7 +874,8 @@ struct AudioTranscriptionResult {
 
 std::expected<AudioTranscriptionRequest, Error> ParseAudioTranscriptionRequest(
     std::string_view body, RequestMemory* memory = nullptr,
-    std::string_view content_type = "application/json");
+    std::string_view content_type = "application/json",
+    const std::function<bool()>* cancelled = nullptr);
 inline std::expected<AudioTranscriptionRequest, Error> ParseAudioTranscriptionRequest(
     std::string_view body, std::string_view content_type) {
   return ParseAudioTranscriptionRequest(body, nullptr, content_type);

@@ -226,6 +226,11 @@ class MemoryCharge {
   // The pool this charge was made to (null when it never held one).
   RequestMemory* pool() const { return pool_; }
   void Reset();
+  void ReduceTo(std::uint64_t bytes) {
+    if (bytes >= bytes_) return;
+    pool_->Release(bytes_ - bytes);
+    bytes_ = bytes;
+  }
 
  private:
   RequestMemory* pool_ = nullptr;

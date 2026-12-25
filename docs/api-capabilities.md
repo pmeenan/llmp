@@ -182,7 +182,8 @@ encoders behind native operation contracts; no interpreter enters serving.
 
 Images need encoder/projector import and numerical tests. Audio files need
 explicit tasks (transcription versus audio reasoning), formats and limits.
-The file APIs support chunked WAV/PCM output, playback speed, transcription
+The file APIs support chunked WAV/PCM output and, with the media module,
+FLAC, Ogg Opus and AAC (ADTS or M4A). They support playback speed, transcription
 SSE and timed subtitles. `POST /v1/audio/translations` requires a model
 that explicitly advertises English translation. No current engine does.
 See [the audio contract](client-api-baseline.md) for limits. Live

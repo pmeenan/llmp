@@ -1119,7 +1119,7 @@ std::string DiscoveryJson(const DiscoveryInfo& info, const std::vector<ModelInfo
       R"("idle_timeout_seconds":{},"keepalive_ms":{}}},)"
       R"("capabilities":{{"streaming":true,"tools":true,"thinking":{},"vision":{},"audio":{},)"
       R"("speech":{},"transcription":{},"translation":{},"image_generation":{},"video_generation":{},)"
-      R"("embeddings":{},"rerank":{},"moderation":{},"decision":{}}},"model_count":{}}})",
+      R"("embeddings":{},"rerank":{},"moderation":{},"decision":{},"speech_formats":{}}},"model_count":{}}})",
       Quoted(info.product_version), info.inference_version, info.reasoning_signature_version,
       info.auth_required ? "true" : "false", JsonStringArray(kProtocols), JsonStringArray(routes),
       info.max_body_bytes, info.max_header_bytes, info.max_connections, max_queued_json,
@@ -1128,7 +1128,7 @@ std::string DiscoveryJson(const DiscoveryInfo& info, const std::vector<ModelInfo
       any_audio ? "true" : "false", any_speech ? "true" : "false",
       any_transcription ? "true" : "false", any_translation, any_image ? "true" : "false",
       any_video ? "true" : "false", any_embedding ? "true" : "false", any_rerank, any_moderation,
-      any_decision ? "true" : "false", models.size());
+      any_decision ? "true" : "false", SpeechFormatsJson(), models.size());
 }
 
 namespace {

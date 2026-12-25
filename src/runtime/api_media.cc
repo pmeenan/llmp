@@ -19,6 +19,8 @@
 
 #include "base/json.h"
 #include "base/media.h"
+#include "chat/audio.h"
+#include "chat/media_decode.h"
 #include "chat/media_intake.h"
 #include "model/image_pipeline.h"
 #include "runtime/api.h"
@@ -236,7 +238,6 @@ std::expected<ImageGenerationRequest, Error> ParseImageGenerationRequest(
     const std::string_view fallback = DefaultModelScope::Current();
     if (!fallback.empty()) {
       request.model = std::string(fallback);
-      has_model = true;
     } else {
       return Bad("model is required", "model");
     }
@@ -852,8 +853,11 @@ std::expected<AudioSpeechRequest, Error> ParseAudioSpeechRequest(std::string_vie
       if (!v.is_string()) {
         return Bad("response_format must be a string", "response_format");
       }
-      if (v.string() != "wav" && v.string() != "pcm") {
-        return Bad("response_format must be 'wav' or 'pcm'", "response_format");
+      if (v.string() == "mp3")
+        return Bad("mp3 encoding requires an external MP3 encoder not yet bundled",
+                   "response_format");
+      if (SpeechMime(v.string()).empty()) {
+        return Bad("unsupported speech response_format for this build", "response_format");
       }
       request.response_format = std::string(v.string());
     } else if (key == "speed") {
@@ -922,7 +926,6 @@ std::expected<AudioSpeechRequest, Error> ParseAudioSpeechRequest(std::string_vie
     const std::string_view fallback = DefaultModelScope::Current();
     if (!fallback.empty()) {
       request.model = std::string(fallback);
-      has_model = true;
     } else {
       return Bad("model is required", "model");
     }
@@ -947,7 +950,7 @@ std::expected<std::vector<float>, Error> StretchSpeech(std::span<const float> sa
                                                        std::uint32_t rate, float speed,
                                                        const std::function<bool()>& live) {
   if (samples.empty()) return std::vector<float>{};
-  if (!rate || !(speed >= 0.25F && speed <= 4.F) ||
+  if (!rate || !std::isfinite(speed) || speed < 0.25F || speed > 4.F ||
       !std::ranges::all_of(samples, [](float x) { return std::isfinite(x); }))
     return std::unexpected(Error{.status = 500,
                                  .type = "server_error",
@@ -981,7 +984,7 @@ std::expected<std::vector<float>, Error> StretchSpeech(std::span<const float> sa
   // (never accumulate alignment drift), matching the already copied tail.
   const std::size_t hop =
       std::max<std::size_t>(1, std::min<std::size_t>(samples.size() / 2, rate * 15ULL / 1000));
-  const auto last = samples.size() > 2 * hop ? samples.size() - 2 * hop : 0;
+  const auto last = samples.size() > 2 * hop ? samples.size() - (2 * hop) : 0;
   for (std::size_t pos = 0; pos < count; pos += hop) {
     if (live && !live()) return cancelled();
     const auto target = std::min(last, static_cast<std::size_t>(static_cast<double>(pos) * speed));
@@ -1009,6 +1012,23 @@ std::expected<std::vector<float>, Error> StretchSpeech(std::span<const float> sa
     }
   }
   return output;
+}
+
+std::string_view SpeechFormatsJson() {
+  return chat::media::Available() ? R"(["pcm","wav","flac","opus","ogg","aac","m4a"])"
+                                  : R"(["pcm","wav"])";
+}
+
+std::string_view SpeechMime(std::string_view format) {
+  if (format == "pcm") return "audio/pcm";
+  if (format == "wav") return "audio/wav";
+  if (chat::media::Available()) {
+    if (format == "flac") return "audio/flac";
+    if (format == "ogg" || format == "opus") return "audio/ogg";
+    if (format == "aac") return "audio/aac";
+    if (format == "m4a") return "audio/mp4";
+  }
+  return {};
 }
 
 std::expected<std::vector<std::uint8_t>, Error> EncodeAudioSpeechWav(
@@ -1039,8 +1059,13 @@ ChatRequest TranscriptionChat(const AudioTranscriptionRequest& request) {
   // before the clip; no phrasing of ours around it.
   if (request.prompt && !request.prompt->empty())
     parts.emplace_back(chat::TextPart{.text = *request.prompt});
+  auto container = request.audio ? chat::media::SniffAudio(*request.audio) : std::string_view{};
+  if (container.empty()) container = "wav";
   parts.emplace_back(chat::AudioPart{
-      .media_type = "audio/wav", .source = {}, .format = "wav", .bytes = request.audio});
+      .media_type = container == "mp3" ? "audio/mpeg" : std::format("audio/{}", container),
+      .source = {},
+      .format = std::string(container),
+      .bytes = request.audio});
   if (request.translate)
     parts.emplace_back(
         chat::TextPart{.text = "Translate the speech into English. Return only the translation."});
@@ -1145,7 +1170,8 @@ std::pair<std::string, std::string> FormatAudioTranscriptionResponse(
 }
 
 std::expected<AudioTranscriptionRequest, Error> ParseAudioTranscriptionRequest(
-    std::string_view body, RequestMemory* memory, std::string_view content_type) {
+    std::string_view body, RequestMemory* memory, std::string_view content_type,
+    const std::function<bool()>* cancelled) {
   MemoryCharge req_charge;
   if (auto err = ChargeParser(memory, req_charge, sizeof(AudioTranscriptionRequest),
                               "the parsed request")) {
@@ -1158,7 +1184,8 @@ std::expected<AudioTranscriptionRequest, Error> ParseAudioTranscriptionRequest(
   std::string response_format = "json";
   double temperature = 0.0;
   bool stream = false;
-  bool words = false, segments = false;
+  bool words = false;
+  bool segments = false;
   auto granularity = [&](std::string_view value) {
     if (value == "word")
       words = true;
@@ -1605,20 +1632,32 @@ std::expected<AudioTranscriptionRequest, Error> ParseAudioTranscriptionRequest(
                "response_format");
   }
 
-  auto inspect_res =
-      base::InspectWavHeader(audio_bytes, std::numeric_limits<std::size_t>::max(), 0.0);
+  const auto used = memory ? memory->used() : 0;
+  const auto frames =
+      memory ? (memory->capacity() - std::min(used, memory->capacity())) / sizeof(float) : 0;
+  const bool compressed = !chat::media::SniffAudio(audio_bytes).empty();
+  if (compressed && memory && frames == 0)
+    return std::unexpected(MemoryRefusal(*memory, sizeof(float), "decoded audio"));
+  bool limited = false;
+  auto inspect_res = chat::InspectAudio(audio_bytes, 0, frames, cancelled, &limited);
   if (!inspect_res) {
+    if (cancelled && *cancelled && (*cancelled)())
+      return std::unexpected(Error{.status = 499,
+                                   .type = "server_error",
+                                   .message = "audio inspection cancelled",
+                                   .param = {},
+                                   .code = "cancelled"});
+    if (limited && memory)
+      return std::unexpected(MemoryRefusal(*memory, (frames + 1) * sizeof(float), "decoded audio"));
     return std::unexpected(
         Error{.status = 400,
               .type = "invalid_request_error",
-              .message = std::format("invalid WAV audio header: {}", inspect_res.error()),
+              .message = std::format("invalid audio header: {}", inspect_res.error()),
               .param = "file",
-              .code = "invalid_wav_header"});
+              .code = !compressed ? "invalid_wav_header" : "invalid_audio_header"});
   }
-  // Only the header is read here: the clip is decoded by the chat turn
-  // that transcribes it, which shares these bytes rather than copying them
-  // and charges that decode's peak where it runs (FitMedia's `decode`
-  // charge).
+  // Inspection counts compressed frames without retaining samples. The chat turn
+  // shares these bytes and charges the decode peak in FitMedia.
   AudioTranscriptionRequest req;
   req.model = std::move(model);
   req.audio = std::make_shared<const std::vector<std::uint8_t>>(std::move(audio_bytes));
@@ -1629,7 +1668,7 @@ std::expected<AudioTranscriptionRequest, Error> ParseAudioTranscriptionRequest(
   req.stream = stream;
   req.word_times = words;
   req.segment_times = segments;
-  req.duration_seconds = inspect_res->duration_seconds();
+  req.duration_seconds = static_cast<double>(inspect_res->frames) / inspect_res->rate;
   req.ignored = std::move(ignored_fields);
 
   const std::uint64_t json_parse_bytes = content_type.contains("multipart/form-data")
@@ -1776,7 +1815,6 @@ std::expected<VideoJobRequest, Error> ParseVideoJobRequest(std::string_view body
     const std::string_view fallback = DefaultModelScope::Current();
     if (!fallback.empty()) {
       request.model = std::string(fallback);
-      has_model = true;
     } else {
       return Bad("model is required", "model");
     }

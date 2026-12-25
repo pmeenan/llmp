@@ -282,9 +282,13 @@ and `response.output_audio_transcript.delta` / `.done`. Offering
 `conversation.item.created` and `response.content_part.added` / `.done`.
 The server sends `session.created`. Use `session.update` to select text
 or audio, instructions, voice, function tools and sampling settings.
-Audio is mono 24 kHz PCM16. Manual turns (`turn_detection: null`) are the default.
-To enable automatic turns, set `LLMP_VAD_MODEL` before starting the server
-(or set `ServerOptions::vad_model` when embedding it) to the
+Output and default input are mono 24 kHz PCM16. Set `input_audio_format` to
+`wav` or, with the media module, `mp3`, `opus`, `ogg`, `flac`, `aac` or `m4a`
+to append pieces of one complete file per commit (clear or commit before
+changing the format). Manual turns (`turn_detection: null`) are the default.
+To enable automatic turns (requires `input_audio_format: "pcm16"`), set
+`LLMP_VAD_MODEL` before starting the server (or set `ServerOptions::vad_model`
+when embedding it) to the
 [pinned Silero ONNX file](licensing.md#silero-vad-v512). With no explicit
 path the server looks for `silero_vad.onnx` at the root of the installed
 model store. A transcription
@@ -586,6 +590,8 @@ streamed finish chunk and `message_delta`. OpenAI's `image_url.detail`
 
 - **Input.** On an audio model, Chat Completions take OpenAI's
   `input_audio` parts (`{"data": <base64>, "format": "wav"}`; inline only).
+  Chat, transcription and translation accept WAV in every build. The media
+  module also reads MP3, FLAC, Ogg Opus or Vorbis, ADTS AAC and M4A.
   Anthropic's Messages API defines no audio content block, so none is
   taken there.
 - **`llmp.audio`.** The second `llmp` member. For each clip it gives:
@@ -626,12 +632,16 @@ streamed finish chunk and `message_delta`. OpenAI's `image_url.detail`
 - **`/v1/audio/speech`.** OpenAI's request shape: `model`, `input`,
   `voice` (the model's own speakers; OpenAI's voice names are a 400 that
   lists them, never mapped to a speaker), `instructions`,
-  `response_format` (`wav` or `pcm`, signed 16-bit mono at the model rate),
+  `response_format` (defaults to `wav`, with `pcm` and the media formats below),
   `speed` (0.25–4, omitted or null means 1) and `stream` (boolean).
   Kokoro controls duration directly. Other engines use waveform similarity
   overlap-add. Streaming uses chunked HTTP/1.1 with `stream_format: "audio"`.
-  The current engines finish synthesis before encoding begins. Other codecs
-  including FLAC and SSE speech framing return 400.
+  WAV and PCM carry signed 16-bit mono at the model rate.
+  The media module also supports `flac` (16-bit), `opus` and `ogg` (both Ogg
+  Opus at 48 kHz), `aac` (ADTS) and `m4a` (AAC in MP4). AAC uses 48 kHz
+  when the model rate is outside the MPEG-4 sample-rate table. Discovery lists
+  `capabilities.speech_formats`. Chunk delivery starts after synthesis and
+  encoding finish. MP3 encoding and SSE speech framing return 400.
   Extensions: `language`, `seed`, `temperature`, `top_k`, `top_p`,
   `repetition_penalty` (absent: the model's generation defaults; one
   setting applies to the talker and the code predictor alike), and voice

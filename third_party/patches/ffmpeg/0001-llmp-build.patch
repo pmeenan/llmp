@@ -18,7 +18,7 @@ new file mode 100644
 index 0000000..0000001
 --- /dev/null
 +++ b/llmp/CMakeLists.txt
-@@ -0,0 +1,167 @@
+@@ -0,0 +1,168 @@
 +# SPDX-FileCopyrightText: 2026 llmpalooza contributors
 +# SPDX-License-Identifier: Apache-2.0
 +
@@ -31,8 +31,8 @@ index 0000000..0000001
 +# written) with the SDK's compiler, target flags and sysroot. The build is
 +# LGPL-2.1-or-later only: --disable-gpl, --disable-version3, --disable-nonfree,
 +# --disable-autodetect, and --disable-everything with an allowlist of the
-+# demuxers, decoders and parsers media intake uses (below; no encoders,
-+# muxers, protocols, network, devices, filters, hardware acceleration or
++# media decoders, demuxers, parsers, speech encoders and muxers (no
++# protocols, network, devices, filters, hardware acceleration or
 +# programs). AV1 decodes through libdav1d (the dav1d component, linked
 +# statically into libavcodec). Shared libraries, linked dynamically by
 +# llmpalooza (the LGPL's dynamic-link arrangement; docs/licensing.md):
@@ -164,6 +164,7 @@ index 0000000..0000001
 +    --host-cc=${CMAKE_C_COMPILER}
 +    --enable-avformat --enable-avcodec --enable-swresample --enable-swscale --enable-libdav1d
 +    --enable-decoder=${decoders} --enable-demuxer=${demuxers} --enable-parser=${parsers}
++    --enable-encoder=flac,opus,aac --enable-muxer=flac,ogg,ipod,mp4,adts
 +    --enable-bsf=${bsfs} ${asm_flags}
 +  BUILD_COMMAND ${LLMP_FFMPEG_MAKE} -j${jobs}
 +  INSTALL_COMMAND ${LLMP_FFMPEG_MAKE} install

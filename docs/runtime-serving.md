@@ -3904,7 +3904,9 @@ and name the printed composition in a `[models]` entry
   available to other requests. `response_format` is `wav` (16-bit PCM at
   the codec's rate, its `config.json` `output_sample_rate`: 24 kHz; a
   codec artifact without one is not served) or `pcm` (the same samples,
-  raw little-endian).
+  raw little-endian). The optional media module adds FLAC, Ogg Opus and
+  AAC in ADTS or M4A. A seekable memory buffer holds the complete file
+  until the muxer finalizes it, then the same I/O path sends the chunks.
 
 Requests to one speech model batch, as decisions do: the dispatcher joins
 the queued requests to the request's model, up to the pipeline's batch

@@ -1372,12 +1372,12 @@ std::string OpenApiJson(std::string_view base_url, std::string_view version, boo
       R"json("EmbeddingRequest":{{"type":"object","required":["input"],"properties":{{"model":{{"$ref":"#/components/schemas/ModelRef"}},"input":{{"type":["string","array"]}},"encoding_format":{{"type":"string","enum":["float","base64"]}},"dimensions":{{"type":"integer"}}}}}},)json"
       R"json("SystemOneRequest":{{"type":"object","required":["state","questions"],"properties":{{"model":{{"$ref":"#/components/schemas/ModelRef"}},"state":{{"type":["string","object","array"]}},"questions":{{"oneOf":[{{"type":"array","items":{{"type":"object"}}}},{{"type":"object"}}]}},"decision_attention_layout":{{"type":"string","enum":["state_sees_own_question","state_sees_no_questions","state_sees_all_questions"]}}}}}},)json"
       R"json("ImageGenerationRequest":{{"type":"object","required":["prompt"],"properties":{{"model":{{"$ref":"#/components/schemas/ModelRef"}},"prompt":{{"type":"string"}},"size":{{"type":"string"}},"n":{{"type":"integer"}},"response_format":{{"type":"string"}}}}}},)json"
-      R"json("AudioSpeechRequest":{{"type":"object","required":["input"],"properties":{{"model":{{"$ref":"#/components/schemas/ModelRef"}},"input":{{"type":"string"}},"voice":{{"type":"string"}},"response_format":{{"enum":["pcm","wav"]}},"speed":{{"type":["number","null"],"minimum":0.25,"maximum":4,"default":1}},"stream":{{"type":["boolean","null"]}},"stream_format":{{"enum":["audio",null]}}}}}},)json"
+      R"json("AudioSpeechRequest":{{"type":"object","required":["input"],"properties":{{"model":{{"$ref":"#/components/schemas/ModelRef"}},"input":{{"type":"string"}},"voice":{{"type":"string"}},"response_format":{{"enum":{}}},"speed":{{"type":["number","null"],"minimum":0.25,"maximum":4,"default":1}},"stream":{{"type":["boolean","null"]}},"stream_format":{{"enum":["audio",null]}}}}}},)json"
       R"json("VideoJobRequest":{{"type":"object","required":["prompt"],"properties":{{"model":{{"$ref":"#/components/schemas/ModelRef"}},"prompt":{{"type":"string"}},"size":{{"type":"string"}},"seconds":{{"type":"integer"}}}}}},)json"
       R"json("CatalogEntry":{{"type":"object","properties":{{"short_name":{{"type":"string"}},"repo":{{"type":"string"}},"huggingface_url":{{"type":"string","format":"uri"}},"format":{{"type":"string"}},"modality":{{"type":"string"}},"approx_gib":{{"type":"number"}},"context_length":{{"type":"integer"}},"recommended_drafter":{{"type":"string"}},"installed":{{"type":"boolean"}},"archived":{{"type":"boolean"}}}}}})json"
       R"json(}}}},)json"
       R"json("paths":{{)json",
-      Quoted(version), Quoted(base_url));
+      Quoted(version), Quoted(base_url), SpeechFormatsJson());
 
   const auto add_op = [&](bool& first_path, std::string_view path, std::string_view body) {
     if (!first_path) out += ',';

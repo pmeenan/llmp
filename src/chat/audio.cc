@@ -603,7 +603,8 @@ std::expected<std::vector<float>, std::string> SlaneyMagnitudeLogMel(std::span<c
 
 std::expected<AudioHeader, std::string> InspectAudio(std::span<const std::uint8_t> bytes,
                                                      double max_seconds, std::uint64_t max_frames,
-                                                     const std::function<bool()>* cancelled) {
+                                                     const std::function<bool()>* cancelled,
+                                                     bool* frame_limit_hit) {
   // MediaIn: compressed containers through FFmpeg, counted exactly by a
   // decode that keeps no samples (a container's stated duration is checked
   // first, and the count stops at the bound).
@@ -611,6 +612,7 @@ std::expected<AudioHeader, std::string> InspectAudio(std::span<const std::uint8_
     auto counted = media::DecodeAudio(bytes, {.max_seconds = max_seconds,
                                               .max_frames = max_frames,
                                               .count_only = true,
+                                              .frame_limit_hit = frame_limit_hit,
                                               .cancelled = cancelled});
     if (!counted) return std::unexpected(counted.error());
     return counted->header;

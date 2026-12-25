@@ -13,6 +13,9 @@ stays at 0.x, where a minor release may break compatibility, until 1.0
 
 - Inference v1 Realtime supports optional Silero v5.1.2 server VAD,
   automatic speech commits and barge-in via `LLMP_VAD_MODEL`.
+- Inference v1 adds compressed file input for transcription, translation and
+  Realtime, and FLAC, Ogg Opus, ADTS AAC and M4A speech output with the media
+  module (minor release). MP3 is input only.
 
 Inference v1 uses OpenAI `service_tier` for local scheduling and reports
 the effective tier in Chat and Responses. Both routes support low-detail
