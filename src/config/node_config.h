@@ -262,6 +262,7 @@ struct ModelEntry {
 //                    at startup as served without it.
 //   port             the port of "loopback", "tailscale" and an address
 //                    written without one: 1-65535, default 8114
+//   mdns             advertise on listening IPv4 LAN interfaces (default false)
 // Every other key is a limit, permissive by default (D-102): absent, a
 // count or time limit does not apply and a byte limit follows the host's
 // memory (runtime/intake_limits.h). An owner may set a stricter one.
@@ -392,6 +393,7 @@ struct ClientConfig {
   // Optional inference API keys and key file (D-045, D-014); empty = anonymous.
   std::vector<std::string> api_keys;
   std::optional<std::filesystem::path> api_key_file;
+  bool mdns = false;
   // Optional CORS allowed origins (D-045); loopback origins on listening ports
   // are always allowed by default.
   std::vector<std::string> cors_allowed_origins;

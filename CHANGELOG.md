@@ -11,6 +11,10 @@ stays at 0.x, where a minor release may break compatibility, until 1.0
 
 ## [Unreleased]
 
+Inference v1 adds speech voice names and native sample rates to model listings.
+ComfyUI custom nodes and a separate Wyoming adapter use the HTTP API.
+Node configuration v2 adds opt-in IPv4 LAN discovery with `client.mdns`.
+
 Inference v1 adds `WS /v1/realtime` for stateful text and function calls,
 manual audio turns with configured ASR and TTS, and barge-in cancellation.
 

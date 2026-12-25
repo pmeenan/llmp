@@ -36,10 +36,12 @@
 #include <utility>
 #include <vector>
 
+#include "base/build_info.h"
 #include "base/report.h"
 #include "base/surface_versions.h"
 #include "platform/crash_policy.h"
 #include "platform/event_loop.h"
+#include "platform/mdns.h"
 #include "platform/memory_pressure.h"
 #include "platform/sockets.h"
 #include "runtime/api_server_internal.h"
@@ -267,6 +269,31 @@ std::expected<std::vector<std::uint16_t>, std::string> Server::Listen() {
     listener_tls_.push_back(use_tls);
     ports.push_back(listener->port);
     options_.hosts.AddPort(listener->port);
+  }
+  if (options_.mdns) {
+    auto interfaces = platform::ReadInterfaceAddresses();
+    if (!interfaces) {
+      Log(std::format("mDNS disabled: {}", interfaces.error()));
+    } else {
+      for (std::size_t i = 0; i < ports.size(); ++i) {
+        const auto& endpoint = options_.bind[i];
+        if (endpoint.ipv6 || is_loopback_endpoint(endpoint)) continue;
+        for (const auto& address : *interfaces) {
+          if (!address.up || address.ipv6 || address.loopback ||
+              (endpoint.address != "0.0.0.0" && endpoint.address != address.Text()))
+            continue;
+          platform::MdnsService service{
+              address, ports[i], std::string(base::GetBuildInfo().version), listener_tls_[i]};
+          if (auto worker = platform::Advertise(service)) {
+            options_.hosts.AddName(service.Host());
+            advertisements_.push_back(std::move(*worker));
+          } else {
+            Log(std::format("mDNS on {} failed: {}", address.Text(), worker.error()));
+          }
+        }
+      }
+      if (advertisements_.empty()) Log("mDNS inactive: no usable non-loopback IPv4 listener");
+    }
   }
   options_.hosts.SetAllowWildcardOrigin(loopback_only && AuthConfigured());
   return ports;

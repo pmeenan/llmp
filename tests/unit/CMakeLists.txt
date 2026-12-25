@@ -171,6 +171,10 @@ if(LLMP_CUDA)
   llmp_gtest(cuda_test TEST_PREFIX unit. PROPERTIES LABELS unit)
 endif()
 
+add_executable(mdns_test mdns_test.cc)
+target_link_libraries(mdns_test PRIVATE llmp_platform)
+llmp_gtest(mdns_test TEST_PREFIX unit. PROPERTIES LABELS unit)
+
 # The node configuration. Tests that need scratch trees (here and in
 # platform_test) put them in the build tree, whose parents no other user
 # shares, and remote runs map it (LLMP_TEST_SCRATCH).

@@ -162,6 +162,8 @@ schema_version = 2
 # bind = ["loopback", "tailscale"]
 # The port of "loopback", "tailscale" and an address written without one.
 # port = 8114
+# Announce the inference API on listening non-loopback IPv4 interfaces.
+# mdns = false
 #
 # Scheduling (D-069): when a queued request for a different model pauses
 # a cohort at a completed prompt/decode unit. Its exact state spills, one

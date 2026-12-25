@@ -54,6 +54,9 @@ endif()
 # tree, so it runs only where the tree is (native builds), in the shared set
 # every slice runs, so a boundary problem cannot land silently (BoundaryFix).
 if(NOT CMAKE_CROSSCOMPILING)
+  add_test(NAME smoke.bridges
+           COMMAND python3 -B ${CMAKE_SOURCE_DIR}/tests/tools/test_bridges.py)
+  set_tests_properties(smoke.bridges PROPERTIES LABELS smoke)
   add_test(NAME smoke.boundaries
            COMMAND python3 ${CMAKE_SOURCE_DIR}/tools/llmp_boundaries.py
            WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})

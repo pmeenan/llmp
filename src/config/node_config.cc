@@ -223,6 +223,7 @@ enum class Kind : std::uint8_t {
   kClientSwitchingPolicy,              // [client] switching_policy
   kClientMidConversationSystemPolicy,  // [client] mid_conversation_system_policy
   kClientApiKeys,                      // [client] api_keys
+  kClientMdns,                         // [client] mdns
   kClientCorsOrigins,                  // [client] cors_allowed_origins
   kClientDefaultModel,                 // [client] default_model
   kClientAliases,                      // [client] aliases
@@ -368,6 +369,7 @@ const std::vector<KeySpec>& Schema() {
       {.path = {"client", "request_memory_bytes"}, .kind = Kind::kClientInteger, .member = false},
       {.path = {"client", "max_body_bytes"}, .kind = Kind::kClientInteger, .member = false},
       {.path = {"client", "stream_buffer_bytes"}, .kind = Kind::kClientInteger, .member = false},
+      {.path = {"client", "mdns"}, .kind = Kind::kClientMdns, .member = false},
       {.path = {"client", "api_keys"}, .kind = Kind::kClientApiKeys, .member = false},
       {.path = {"client", "api_key_file"}, .kind = Kind::kAbsolutePath, .member = false},
       {.path = {"client", "cors_allowed_origins"},
@@ -788,6 +790,7 @@ class Validator {
         return "an integer of hours";
       case Kind::kMemoryGib:
         return "an integer of GiB";
+      case Kind::kClientMdns:
       case Kind::kMemoryKeep:
         return "a boolean";
       case Kind::kMemoryMode:
@@ -1138,12 +1141,16 @@ class Validator {
         }
         break;
       }
+      case Kind::kClientMdns:
       case Kind::kMemoryKeep: {
         const auto* value = node.as_boolean();
         if (value == nullptr) {
           out_.At(leaf, std::format("{} must be a boolean, not {}", key, TypeName(node)));
         } else {
-          keep_across_restart_ = value->get();
+          if (spec->kind == Kind::kClientMdns)
+            mdns_ = value->get();
+          else
+            keep_across_restart_ = value->get();
         }
         break;
       }
@@ -2053,6 +2060,7 @@ class Validator {
     if (bind_) {
       config.client.bind = *bind_;
     }
+    config.client.mdns = mdns_;
     config.client.port = client_port_.value_or(kDefaultClientPort);
     Client(config.client);
     {
@@ -2372,6 +2380,7 @@ class Validator {
   std::vector<std::unique_ptr<Entry>> inline_entries_;
   std::map<std::string, WorkingModel> models_;
   Found found_;
+  bool mdns_ = false;
   bool member_ = false;
   std::map<KeyPath, fs::path> paths_;
   std::string node_id_;

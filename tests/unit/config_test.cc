@@ -118,6 +118,7 @@ TEST(NodeConfigTest, VersionAloneIsTheDefaults) {
   EXPECT_EQ(config.client.bind[0].kind, Kind::kLoopback);
   EXPECT_EQ(config.client.bind[1].kind, Kind::kTailscale);
   EXPECT_EQ(config.client.port, 8114);
+  EXPECT_FALSE(config.client.mdns);
   // Every limit permissive by default (D-102): no count, wait or deadline,
   // the byte limits derived from memory, a stall reported only.
   EXPECT_FALSE(config.client.max_connections.has_value());
@@ -143,6 +144,11 @@ TEST(NodeConfigTest, VersionAloneIsTheDefaults) {
   EXPECT_TRUE(config.client.api_keys.empty());
   EXPECT_FALSE(config.client.api_key_file.has_value());
   EXPECT_TRUE(config.client.cors_allowed_origins.empty());
+}
+
+TEST(NodeConfigTest, MdnsRequiresBooleanOptIn) {
+  EXPECT_TRUE(Parsed("schema_version = 2\nclient.mdns = true\n").client.mdns);
+  EXPECT_FALSE(Failures("schema_version = 2\nclient.mdns = 1\n").empty());
 }
 
 // The chat route's listener (D-097 as amended 2026-09-28): symbolic

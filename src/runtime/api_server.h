@@ -879,6 +879,7 @@ struct ServerOptions {
   // `tls_on_loopback` is set (for loopback TLS tests).
   std::shared_ptr<tls::ServerContext> tls;
   bool tls_on_loopback = false;
+  bool mdns = false;
   std::FILE* log = nullptr;  // one line a request; nullptr: none
   // Called as the backend turns unhealthy or recovers, on the thread that
   // noticed (the I/O thread, the driver), one call at a time, with the
@@ -1309,6 +1310,7 @@ class Server {
   std::map<std::string, std::int64_t> ollama_expiry_;  // driver thread, advisory only
   std::int64_t created_ = 0;
   std::vector<http::Fd> listeners_;
+  std::vector<std::jthread> advertisements_;
   std::vector<bool> listener_tls_;
   Clock::time_point tls_reload_at_;
   platform::EventLoop loop_;

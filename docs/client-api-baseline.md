@@ -811,3 +811,49 @@ at backend checkpoints. POST `interrogate` takes a base64 `image` and
 prefers the default model when it supports vision chat. Otherwise it uses
 the first compatible model or returns 503 when none is configured.
 External client and real-model acceptance is pending.
+
+## ComfyUI, Wyoming and LAN discovery (M4.1 E1)
+
+The [ComfyUI custom nodes](../tools/comfyui_llmp/README.md) use the models,
+chat completions, image generations and image edits routes. The separate
+[Wyoming adapter](../tools/llmp_wyoming.py) uses the same standard-library
+HTTP client. Both read `LLMP_BASE_URL` (default `http://127.0.0.1:8114/v1`)
+and optional `LLMP_API_KEY` from their own process environment. They bypass
+environment proxies and allow up to ten seconds to connect. Set
+`LLMP_TIMEOUT` in seconds to limit socket waits during inference. Reads
+have no timeout by default.
+
+Run `python3 tools/llmp_wyoming.py --language en` for an English deployment.
+Repeat `--language` for languages supported by the configured models. Omit
+it to leave the language list empty. Connect Home Assistant's Wyoming
+integration to `127.0.0.1:10300` on the same host. Use `--host` and `--port`
+to change the listener. Wyoming TCP has no authentication or encryption.
+Only expose it on a trusted network. The adapter closes idle TCP connections
+after 30 seconds of waiting for client input. Its 256 MiB PCM budget allows
+four simultaneous sessions with room for two 32 MiB buffers each.
+
+On `describe` the adapter checks `/v1/models` for explicit transcription and
+speech endpoints. ASR names are model IDs. TTS voices are `model/speaker`
+from `llmp.speech_voices` and require `llmp.speech_sample_rate` for playback.
+The adapter buffers at most 32 MiB of mono or stereo PCM16 per utterance,
+wraps it in WAV and sends a JSON transcription request. Synthesis forwards
+`speed` (default 1) and returns mono PCM16 in Wyoming chunks after receiving
+the full response (also limited to 32 MiB). SIGINT or SIGTERM stops the
+listener and ends active connections.
+
+LAN discovery is off by default. For example, configure an existing LAN
+address and restart the server.
+
+```toml
+[client]
+bind = ["loopback", "192.168.1.5"]
+mdns = true
+```
+
+The server publishes `_llmp._tcp.local` and `_openai._tcp.local` on each
+listening non-loopback IPv4 interface via UDP 5353. A wildcard bind includes
+all such interfaces. TXT fields give `path=/v1`, the build `version` and
+`scheme` (http or https). Discovery does not change bindings, credentials
+or TLS certificates. A loopback-only or IPv6-only listener logs a warning
+and stays undiscoverable. Shutdown sends zero-TTL withdrawals. Live ComfyUI,
+Home Assistant and LAN client acceptance remain open.

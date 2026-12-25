@@ -849,7 +849,16 @@ std::string ModelJson(const ModelInfo& model, std::int64_t created) {
   if (model.word_times) add_llmp(R"("word_times":true)");
   if (model.segment_times) add_llmp(R"("segment_times":true)");
   if (model.transcription) add_llmp(R"("transcription":true)");
-  if (model.speech) add_llmp(R"("speech":true)");
+  if (model.speech) {
+    add_llmp(R"("speech":true)");
+    if (model.speech_sample_rate != 0)
+      add_llmp(std::format(R"("speech_sample_rate":{})", model.speech_sample_rate));
+    if (!model.speech_voices.empty()) {
+      const std::vector<std::string_view> voices(model.speech_voices.begin(),
+                                                 model.speech_voices.end());
+      add_llmp(R"("speech_voices":)" + JsonStringArray(voices));
+    }
+  }
   if (!model.artifact_id.empty()) {
     add_llmp("\"artifact_id\":" + Quoted(model.artifact_id));
   }

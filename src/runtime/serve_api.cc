@@ -722,6 +722,7 @@ int RunService(const config::NodeConfig& config, const config::RuntimeRoles& rol
         return s ? std::optional<std::chrono::milliseconds>(std::chrono::seconds(*s))
                  : std::nullopt;
       };
+      options.mdns = client.mdns;
       options.max_queued = client.max_queued;
       options.queue_wait = seconds(client.queue_wait_seconds);
       options.stall = std::chrono::seconds(client.stall_seconds);

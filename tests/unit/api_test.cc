@@ -1860,6 +1860,11 @@ TEST(ModelsJson, ASpeechModelListsAudioOut) {
             std::string::npos)
       << json;
   EXPECT_NE(json.find(R"("llmp":{"speech":true})"), std::string::npos) << json;
+  tts.speech_sample_rate = 22050;
+  tts.speech_voices = {"speaker"};
+  const auto listed = api::ModelJson(tts, 1);
+  EXPECT_NE(listed.find(R"("speech_sample_rate":22050)"), std::string::npos);
+  EXPECT_NE(listed.find(R"("speech_voices":["speaker"])"), std::string::npos);
   tts.speech = false;
   EXPECT_EQ(api::ModelJson(tts, 1).find(R"("speech":true)"), std::string::npos);
 }

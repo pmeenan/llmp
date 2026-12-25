@@ -4428,6 +4428,8 @@ every activation is a swap; measured numbers, not gates):
 ### New configuration keys (`src/config/node_config.{h,cc}`)
 
 - `[client]`:
+  - `client.mdns` defaults to false. Enable it at startup to advertise
+    `_llmp._tcp` and `_openai._tcp` on listening non-loopback IPv4 interfaces.
   - `default_model` — optional model or alias name used when a request omits or
     requests the default model.
   - `[client.aliases]` — map of short alias names to target model names

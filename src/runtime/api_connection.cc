@@ -4977,6 +4977,8 @@ void Server::Loop() {
           for (const http::Fd& l : listeners_) {
             loop_.Remove(l.get());
           }
+          for (auto& worker : advertisements_) worker.request_stop();
+          advertisements_.clear();
           listeners_.clear();
           for (auto& [id, c] : connections_) {
             if (c->ws && c->state == Connection::State::kIdle)
