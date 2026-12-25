@@ -11,6 +11,9 @@ stays at 0.x, where a minor release may break compatibility, until 1.0
 
 ## [Unreleased]
 
+Inference v1 adds private Files uploads and media references, background
+JSONL Batches, and SD WebUI discovery, progress, interrupt and captioning.
+
 Inference v1 adds persistent stateless Responses WebSockets and Ollama
 chat, generation, embedding and active-model routes.
 

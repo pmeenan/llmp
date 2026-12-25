@@ -86,9 +86,9 @@ llmpalooza requirements informed by the linked protocol references.
 | `GET /llmp/v1/catalog`, `GET /llmp/v1/catalog/{id}` | Added in M3.11 Wave 5 (optional-auth): curated qualified model catalog cross-referenced against installed models and the local checkpoint archive (`huggingface_url`, `installed`, `archived`). |
 | `GET /llmp/v1/archive`, `GET /llmp/v1/archive/{repo...}` | Added in M3.11 Wave 5 (optional-auth): checkpoint archive discovery (returns `200 OK` with `"available":false` when unset or unmounted). |
 | `GET /v1/models`, `GET /v1/models/{id}` | List of configured, supported model IDs, including unloaded models, in the OpenAI shape by default and in the Anthropic list shape (from M3.5, with Messages, [plan](plan.md)) when the request carries `anthropic-version` or `x-api-key`. Claude Code's opt-in discovery sends `x-api-key` only when an API key or helper is configured and a bare bearer `Authorization` otherwise; both shapes carry `data[].id`, `display_name` and `description`, which is all Claude Code reads, so a missed discriminator cannot break discovery. Answered from the catalog with no I/O and no redirect, inside Claude Code's 3 s bound. Entries carry `display_name` and `description` naming the actual model behind an alias. Listing does not load weights or promise admission. Entries carry the D-046 OpenRouter metadata fields (`context_length`, `architecture`, `top_provider.max_completion_tokens`, `supported_parameters`, `default_parameters`, `per_request_limits`, `hugging_face_id`) plus M3.11 Wave 5 enrichments (`default`, `aliases`, `format`, `max_slots`, `capabilities` with `modalities`/`streaming`/`tools`/`reasoning`/`json_schema`/`vision`/`audio`/`fim`/`decision_layouts`/`endpoints`, `source_repo`, and `huggingface_url`) with values from the artifact, configured limits and the implemented profile only; pricing and uptime are omitted. Passing `"model": "default"` (or omitting `model`) on inference routes resolves to `client.default_model`, or falls back to the first compatible installed model. |
-| `POST /v1/chat/completions` | Text conversations, `file` parts with inline `file_data` in user messages: plain text (DocIn-1) or a PDF read page by page from its text layer (DocIn-2b; encrypted PDFs, image-only PDFs on a model without images, and `file_id` refuse with `400`) and, for a model that takes images, each page also drawn as an image after its text (DocIn-2c), function tools and tool results (on M3's chat route from M3.5, [plan](plan.md); M5 re-verifies them in acceptance case 2), JSON responses and SSE streaming. Image, audio and video content parts arrive on M3's chat route in M3.5 (D-101) and carry over. |
+| `POST /v1/chat/completions` | Text conversations, `file` parts with inline `file_data` or a local `file_id` in user messages: plain text (DocIn-1) or a PDF read page by page from its text layer (DocIn-2b; encrypted PDFs and image-only PDFs on a model without images refuse with `400`) and, for a model that takes images, each page also drawn as an image after its text (DocIn-2c), function tools and tool results (on M3's chat route from M3.5, [plan](plan.md); M5 re-verifies them in acceptance case 2), JSON responses and SSE streaming. Image, audio and video content parts arrive on M3's chat route in M3.5 (D-101) and carry over. |
 | `POST /v1/responses` | Text input/history, instructions, function calls/results, JSON responses and SSE streaming; stateless full-history operation. `input_image` parts for models validated for images (D-101). |
-| `POST /v1/messages` | On the runtime from M3.5 with the Claude Code profile ([plan](plan.md)); M5 re-verifies it. Text/system content blocks, plain-text `document` blocks (DocIn-1: `text`, `base64` and `content` sources, framed as text; DocIn-2b: a `base64` `application/pdf` source, one framed `<document>` per page with text and, for a model that takes images, each page's drawing as an image after it (DocIn-2c; encrypted PDFs, image-only PDFs on a model without images and `url`/`file` sources refuse with `400`), tools/results, JSON responses and SSE streaming. Honor supported version semantics and handle the beta query independently of routing. `image` blocks for models validated for images (D-101). |
+| `POST /v1/messages` | On the runtime from M3.5 with the Claude Code profile ([plan](plan.md)); M5 re-verifies it. Messages accepts text and system blocks, tools and results, JSON responses and SSE streaming. Plain-text `document` blocks use `text`, `base64` or `content` sources (DocIn-1). A `base64` PDF yields one framed document per page (DocIn-2b), including the page image for vision models (DocIn-2c). Local `file` sources accept a `file_id` for documents and images. Encrypted PDFs, image-only PDFs on models without vision and `url` sources return 400. Honor supported version semantics and handle the beta query independently of routing. `image` blocks for models validated for images (D-101). |
 | `POST /tokenize`, `POST /detokenize` | Inspect chat or literal prompts and decode token IDs using the selected model. |
 | `POST /v1/messages/count_tokens` | From M3.5, with Messages. Count supported input using the selected model's actual tokenizer and prompt rendering, including system/tool overhead. No decode or weight residency is needed. Counts describe the local model, not Claude tokenization. |
 | Gemini API: `GET /v1beta/models`, `POST /v1beta/models/{model}:generateContent`, `:streamGenerateContent?alt=sse`, `:countTokens` | Added by D-101 for Gemini CLI and the google-genai SDKs. Text and tool turns, image `inlineData` in and out. Gemini CLI requires HTTPS off loopback. |
@@ -667,3 +667,45 @@ vision and context per chat alias. For `client=hermes`, merge the object into
 contexts. Vision, embedding, speech, transcription and rerank settings
 depend on the advertised model roles. Rerank needs a serving registration.
 Live client loops and optional provider support still need acceptance tests.
+
+## Local files, batches and SD WebUI (M4.1 B1)
+
+Upload multipart `file` and `purpose` with `POST /v1/files`. List with
+`GET /v1/files` (`purpose`, `after`, `limit` 1–10000, `order` asc or desc).
+Use `GET` or `DELETE /v1/files/{id}` for metadata or removal and
+`GET /v1/files/{id}/content` for bytes. Files belong to the presenting
+API key. Keyless clients share one scope. Anonymous uploads live under
+the configured spill directory (or the system temporary directory) until
+deletion or server shutdown. The next file or batch operation removes
+generated files past the configured memory retention period.
+ServerOptions defaults allow 256 files,
+64 MiB each, 512 MiB total, subject to request memory and HTTP body limits.
+Invalid input returns 400, missing files 404, excessive size 413 and
+exhausted storage 507.
+
+Chat accepts `file.file_id` for documents and `image_url.file_id` for images.
+Responses accepts `input_file.file_id` and `input_image.file_id`. Messages
+image and document blocks take `source: {"type":"file","file_id":"file-…"}`.
+Image fitting uses the same content and conversation digests as inline input.
+
+Upload JSONL with purpose `batch`. Each line needs a unique `custom_id`,
+`method` POST, matching `url` and non-streaming `body`. Submit to
+`POST /v1/batches` with `input_file_id`, `completion_window` of `24h`,
+optional string metadata and an `endpoint` of `/v1/chat/completions`,
+`/v1/responses` or `/v1/embeddings`. GET the collection or an individual
+`/v1/batches/{id}` for counts and output/error file IDs. POST to its
+`/cancel` suffix to stop. One item runs at a time in the background class.
+Admission needs two free file slots for output and errors. Transient
+429 and 503 responses retry with backoff within the completion window.
+Defaults allow 50000 items per batch and 64 records, recycling only the
+submitting principal’s oldest finished record on admission. Jobs and
+results do not survive restart.
+
+Under `/sdapi/v1`, GET `samplers` and `schedulers` list the model defaults.
+GET `progress` reports active job count and decode steps for the first
+active generation. Each step counts once per image in the current wave.
+POST `interrupt` cancels queued SD jobs for that key and stops running jobs
+at backend checkpoints. POST `interrogate` takes a base64 `image` and
+prefers the default model when it supports vision chat. Otherwise it uses
+the first compatible model or returns 503 when none is configured.
+External client and real-model acceptance is pending.

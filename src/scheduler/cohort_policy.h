@@ -141,16 +141,18 @@ class CohortPolicy {
   // model, or for this model whether `supports` admits it to a cohort) and
   // the first request for another model, with its class (`request_class`).
   // `key` gives a request's model. O(queue), under the caller's queue lock.
-  template <typename Request, typename Model, typename Key, typename Supports, typename Class>
-  static Queue Look(const std::deque<Request>& queue, const Model& model, Key key,
-                    Supports supports, Class request_class) {
+  template <typename Range, typename Model, typename Key, typename Supports, typename Class>
+  static Queue Look(const Range& queue, const Model& model, Key key, Supports supports,
+                    Class request_class) {
     Queue seen;
-    for (std::size_t i = 0; i < queue.size(); ++i) {
-      if (key(queue[i]) != model) {
+    std::size_t i = 0;
+    for (const auto& request : queue) {
+      if (key(request) != model) {
         seen.other = i;
-        seen.other_class = request_class(queue[i]);
+        seen.other_class = request_class(request);
         break;
       }
+      ++i;
     }
     if (!queue.empty()) {
       // NOLINTBEGIN(readability-avoid-nested-conditional-operator): flat selection chain

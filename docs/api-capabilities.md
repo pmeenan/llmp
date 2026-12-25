@@ -10,8 +10,7 @@ availability in M6a), targeted continuation close (M6) and download/warm jobs;
 D-042 accepted text resources, images and audio files, an optional MCP
 management adapter, application permissions, priorities, queue waits,
 cancellation and progress events, and later embeddings. Ollama registry and
-other management compatibility, live audio/video and batch/background
-inference are deferred behind concrete triggers (plan.md). D-045 settles the
+other management compatibility and live audio/video are deferred behind concrete triggers (plan.md). D-045 settles the
 front-door listener, auth and CORS defaults, the `keep_alive` mapping and the
 Ollama liveness/version routes. The [vLLM assessment](vllm-api-assessment.md)
 and the [OpenRouter assessment](openrouter-api-assessment.md) are separate.
@@ -224,7 +223,7 @@ hosting. Such hosting remains a non-goal (vision.md).
 | Next | Interactive/background class, maximum queue wait/deadline, output budget, optional affinity | Scheduler enforces priorities and starvation bounds. Timeout initiates cancellation, not backing reclamation. Affinity is a preference; explicit node constraints may fail admission. |
 | Next | Capability filters and explicit fallback policy | Keep exact-model selection as default. Any alternative model/quantization requires client opt-in and reports actual identity; no silent fallback. |
 | Next | Progress/events for import, warm, placement, drain and request state | Bounded replay window/cursors, gap indication and snapshot recovery; no prompt contents. Disconnecting an observer does not cancel an independent job. |
-| Later | Embeddings, batch/background jobs, repeatable generation configuration | Require concrete workloads, numerical/output contracts and resource budgets before adding endpoints. Tokenizer/template identity improves reproducibility but is not a determinism promise. |
+| Later | Embeddings, repeatable generation configuration | Require concrete workloads, numerical/output contracts and resource budgets before adding endpoints. Tokenizer/template identity improves reproducibility but is not a determinism promise. |
 
 ## Staging and validation
 
@@ -236,7 +235,11 @@ subset, text resources, MCP, application permissions and embeddings in M10.
 D-101 moves image, video and audio file inputs to M3.5 and M4 with their
 model families, and adds media generation routes in M3.5. MCP follows the
 native management API.
-Live audio/video and batch/background jobs remain deferred until concrete
+M4.1 B1 adds [principal-scoped files and background batches](client-api-baseline.md#local-files-batches-and-sd-webui-m41-b1),
+plus SD WebUI progress, interruption, sampler and scheduler discovery,
+and vision captioning. Cooperative dispatch can yield to interactive work.
+Serial backends finish the current unit before switching.
+Live audio/video remains deferred until concrete
 workloads establish their requirements; earliest M9 planning, not automatic M9
 obligations. All accepted scope still needs execution evidence.
 

@@ -23,6 +23,7 @@
 #include "grammar/compiler.h"
 #include "grammar/schema_validator.h"
 #include "runtime/api.h"
+#include "runtime/api_files.h"
 #include "runtime/pdf_extract.h"
 #include "runtime/reasoning_sig.h"
 
@@ -203,6 +204,17 @@ std::expected<chat::Content, Error> Content(const json::Value& content, const st
       } else if (img && img->is_string()) {
         url_sv = img->string();
       }
+      auto id = part.find("file_id");
+      if (img) {
+        if (auto nested = img->find("file_id"); nested && !nested->is_null()) id = nested;
+      }
+      if (id && !id->is_null()) {
+        if (!url_sv.empty()) return Bad("ambiguous file_id and url", where);
+        auto image = FileImage(id->string(), charge, detail);
+        if (!image) return std::unexpected(image.error());
+        text.emplace_back(std::move(*image));
+        continue;
+      }
       if (url_sv.empty()) {
         return Bad(std::format("{}.type is {}: this route takes text only", where, Quoted(ptype)),
                    where + ".type", "unsupported_content_type");
@@ -227,8 +239,7 @@ std::expected<chat::Content, Error> Content(const json::Value& content, const st
           .media_type = std::move(media_type), .source = std::string(url_sv), .detail = detail});
     } else if (ptype == "file") {
       // DocIn-1/2b: OpenAI's file part with inline `file_data` (a data URI or
-      // base64) holding a plain-text document or a PDF (read by llmp-pdf);
-      // `file_id` waits for the Files API (rule 11: refused, not guessed at).
+      // base64) or a local file_id holding plain text or a PDF read by llmp-pdf.
       // Only a user's message carries documents, as on the Messages route.
       if (role != Role::kUser) {
         return Bad(where + ": file parts are only read in user messages", where + ".type",
@@ -239,8 +250,13 @@ std::expected<chat::Content, Error> Content(const json::Value& content, const st
         return Bad(where + ".file must be an object", where + ".file");
       }
       if (auto id = file->find("file_id"); id && !id->is_null()) {
-        return Bad(where + ".file.file_id is not supported yet: send the document as file_data",
-                   where + ".file.file_id", "unsupported_content_type");
+        if (auto data = file->find("file_data"); data && !data->is_null())
+          return Bad("ambiguous file_id and file_data", where);
+        auto docs = FileDocument(id->string(), memory, charge);
+        if (!docs) return std::unexpected(docs.error());
+        auto added = AppendDocumentParts(std::move(*docs), text, memory, charge, "file text");
+        if (!added) return std::unexpected(added.error());
+        continue;
       }
       auto data = file->find("file_data");
       if (!data || !data->is_string() || data->string().empty()) {

@@ -419,6 +419,7 @@ std::string ModelCapabilitiesJson(const ModelInfo& m) {
     endpoints = {"/api/chat",       "/api/generate", "/v1/chat/completions",
                  "/v1/responses",   "/v1/messages",  "/v1/messages/count_tokens",
                  "/v1/completions", "/tokenize",     "/detokenize"};
+    if (m.vision) endpoints.emplace_back("/sdapi/v1/interrogate");
     if (m.fim) {
       endpoints.emplace_back("/v1/fim/completions");
       endpoints.emplace_back("/infill");
@@ -435,6 +436,9 @@ std::string ModelCapabilitiesJson(const ModelInfo& m) {
     endpoints.emplace_back("/v1/images/edits");
     endpoints.emplace_back("/sdapi/v1/txt2img");
     endpoints.emplace_back("/sdapi/v1/img2img");
+    for (auto path : {"/sdapi/v1/samplers", "/sdapi/v1/schedulers", "/sdapi/v1/progress",
+                      "/sdapi/v1/interrupt"})
+      endpoints.emplace_back(path);
   }
   if (m.speech) endpoints.emplace_back("/v1/audio/speech");
   if (m.transcription && !m.chat) endpoints.emplace_back("/v1/audio/transcriptions");
@@ -1190,6 +1194,9 @@ std::string RootDiscoveryJson(std::string_view base_url, std::string_view versio
       R"json("catalog":"/llmp/v1/catalog","archive":"/llmp/v1/archive",)json"
       R"json("mcp_server_card":"/.well-known/mcp/server-card.json","mcp":"/mcp",)json"
       R"json("chat_completions":"/v1/chat/completions","responses":"/v1/responses",)json"
+      R"json("files":"/v1/files","batches":"/v1/batches","sd_progress":"/sdapi/v1/progress",)json"
+      R"json("sd_interrupt":"/sdapi/v1/interrupt","sd_interrogate":"/sdapi/v1/interrogate",)json"
+      R"json("sd_samplers":"/sdapi/v1/samplers","sd_schedulers":"/sdapi/v1/schedulers",)json"
       R"json("ollama_chat":"/api/chat","ollama_generate":"/api/generate",)json"
       R"json("ollama_embed":"/api/embed","ollama_ps":"/api/ps",)json"
       R"json("messages":"/v1/messages","embeddings":"/v1/embeddings","systemone":"/v1/systemone",)json"
@@ -1323,34 +1330,34 @@ std::string OpenApiJson(std::string_view base_url, std::string_view version, boo
   std::string out;
   out.reserve(20480);
   const std::string sec_clause = auth_required ? R"json(,"security":[{"bearerAuth":[]}])json" : "";
-  out += std::
-      format(R"json({{"openapi":"3.1.0","info":{{"title":"llmpalooza API","version":{},)json"
-             R"json("description":"Native multi-model local inference and control API. Pass \"model\": \"default\" (or omit \"model\") on any inference route to use client.default_model or automatically fall back to the first installed model compatible with that route."}},)json"
-             R"json("servers":[{{"url":{}}}],)json"
-             R"json("components":{{"securitySchemes":{{"bearerAuth":{{"type":"http","scheme":"bearer"}}}},)json"
-             R"json("schemas":{{)json"
-             R"json("ErrorResponse":{{"type":"object","properties":{{"error":{{"type":"object","properties":{{"message":{{"type":"string"}},"type":{{"type":"string"}},"param":{{"type":["string","null"]}},"code":{{"type":["string","null"]}}}}}}}}}},)json"
-             R"json("ModelRef":{{"type":"string","default":"default","description":"Model ID, configured alias, or \"default\" (resolves to client.default_model or the first compatible installed model)."}},)json"
-             R"json("ModelInfo":{{"type":"object","properties":{{"id":{{"type":"string"}},"object":{{"type":"string"}},"default":{{"type":"boolean"}},"aliases":{{"type":"array","items":{{"type":"string"}}}},"source_repo":{{"type":"string"}},"huggingface_url":{{"type":"string","format":"uri"}},"format":{{"type":"string"}},"max_slots":{{"type":"integer"}},"context_length":{{"type":["integer","null"]}},"capabilities":{{"type":"object"}},"supported_parameters":{{"type":"array","items":{{"type":"string"}}}}}}}},)json"
-             R"json("GenerationControls":{{"type":"object","properties":{{"presence_penalty":{{"type":"number","minimum":-2,"maximum":2}},"frequency_penalty":{{"type":"number","minimum":-2,"maximum":2}},"repetition_penalty":{{"type":"number","exclusiveMinimum":0}},"typical_p":{{"type":"number","exclusiveMinimum":0,"maximum":1}},"dry_multiplier":{{"type":"number","minimum":0}},"dry_base":{{"type":"number","minimum":1}},"dry_allowed_length":{{"type":"integer","minimum":1}},"dry_penalty_last_n":{{"type":"integer","minimum":0}},"logit_bias":{{"type":"object","maxProperties":65536,"propertyNames":{{"pattern":"^[0-9]+$"}},"additionalProperties":{{"type":"number","minimum":-100,"maximum":100}}}},"structured_outputs":{{"type":"object","properties":{{"regex":{{"type":"string"}},"choice":{{"type":"array","minItems":1,"items":{{"type":"string"}}}},"grammar":{{"type":"string"}}}}}}}}}},)json"
-             R"json("ChatCompletionRequest":{{"allOf":[{{"$ref":"#/components/schemas/GenerationControls"}}],"type":"object","required":["messages"],"properties":{{"n":{{"type":"integer","minimum":1,"maximum":16}},"prediction":{{"type":"object","required":["type","content"],"properties":{{"type":{{"enum":["content"]}},"content":{{"oneOf":[{{"type":"string"}},{{"type":"array","minItems":1,"items":{{"type":"object","required":["type","text"],"properties":{{"type":{{"enum":["text"]}},"text":{{"type":"string"}}}}}}}}]}}}}}},"model":{{"$ref":"#/components/schemas/ModelRef"}},"messages":{{"type":"array","items":{{"type":"object"}}}},"stream":{{"type":"boolean"}},"max_tokens":{{"type":"integer"}},"temperature":{{"type":"number"}},"top_p":{{"type":"number"}},"tools":{{"type":"array","items":{{"type":"object"}}}},"response_format":{{"type":"object"}}}}}},)json"
-             R"json("FunctionCallOutput":{{"type":"object","properties":{{"type":{{"const":"function_call_output"}},"call_id":{{"type":"string"}},"output":{{"oneOf":[{{"type":"string"}},{{"type":"array","items":{{"oneOf":[{{"type":"object","properties":{{"text":{{"type":"string"}},"type":{{"enum":["input_text","text","output_text"]}}}},"required":["text"]}},{{"type":"object","properties":{{"type":{{"const":"input_image"}},"image_url":{{"oneOf":[{{"type":"string"}},{{"type":"object","properties":{{"url":{{"type":"string"}},"detail":{{"enum":["auto","low","high"]}}}},"required":["url"]}}]}},"detail":{{"enum":["auto","low","high"]}}}},"required":["type","image_url"]}}]}}}}]}}}},"required":["type","call_id","output"]}},)json"
-             R"json("TokenizeRequest":{{"type":"object","properties":{{"model":{{"$ref":"#/components/schemas/ModelRef"}},"messages":{{"type":"array","items":{{"type":"object"}}}},"prompt":{{"type":"string"}},"add_special_tokens":{{"type":"boolean"}}}},"required":[],"oneOf":[{{"required":["messages"]}},{{"required":["prompt"]}}]}},)json"
-             R"json("DetokenizeRequest":{{"type":"object","properties":{{"model":{{"$ref":"#/components/schemas/ModelRef"}},"tokens":{{"type":"array","items":{{"type":"integer","minimum":0}}}}}},"required":["tokens"]}},)json"
-             R"json("TokenizeResult":{{"type":"object","properties":{{"tokens":{{"type":"array","items":{{"type":"integer","minimum":0}}}},"count":{{"type":"integer"}},"max_model_len":{{"type":"integer"}},"prompt":{{"type":"string"}},"tokenizer":{{"type":"object"}}}},"required":["tokens","count","max_model_len","prompt","tokenizer"]}},)json"
-             R"json("DetokenizeResult":{{"type":"object","properties":{{"prompt":{{"type":"string"}}}},"required":["prompt"]}},)json"
-             R"json("ResponsesRequest":{{"allOf":[{{"$ref":"#/components/schemas/GenerationControls"}}],"type":"object","required":["input"],"properties":{{"model":{{"$ref":"#/components/schemas/ModelRef"}},"input":{{"oneOf":[{{"type":"string"}},{{"type":"array","items":{{"type":"object","if":{{"type":"object","properties":{{"type":{{"const":"function_call_output"}}}},"required":["type"]}},"then":{{"$ref":"#/components/schemas/FunctionCallOutput"}}}}}}]}},"stream":{{"type":"boolean"}},"max_output_tokens":{{"type":"integer"}}}}}},)json"
-             R"json("MessagesRequest":{{"type":"object","required":["messages"],"properties":{{"model":{{"$ref":"#/components/schemas/ModelRef"}},"messages":{{"type":"array","items":{{"type":"object"}}}},"max_tokens":{{"type":"integer"}},"stream":{{"type":"boolean"}}}}}},)json"
-             R"json("CompletionRequest":{{"type":"object","properties":{{"model":{{"$ref":"#/components/schemas/ModelRef"}},"prompt":{{"type":["string","array"]}},"suffix":{{"type":"string"}},"max_tokens":{{"type":"integer"}},"stream":{{"type":"boolean"}},"logprobs":{{"type":"integer"}}}}}},)json"
-             R"json("EmbeddingRequest":{{"type":"object","required":["input"],"properties":{{"model":{{"$ref":"#/components/schemas/ModelRef"}},"input":{{"type":["string","array"]}},"encoding_format":{{"type":"string","enum":["float","base64"]}},"dimensions":{{"type":"integer"}}}}}},)json"
-             R"json("SystemOneRequest":{{"type":"object","required":["state","questions"],"properties":{{"model":{{"$ref":"#/components/schemas/ModelRef"}},"state":{{"type":["string","object","array"]}},"questions":{{"oneOf":[{{"type":"array","items":{{"type":"object"}}}},{{"type":"object"}}]}},"decision_attention_layout":{{"type":"string","enum":["state_sees_own_question","state_sees_no_questions","state_sees_all_questions"]}}}}}},)json"
-             R"json("ImageGenerationRequest":{{"type":"object","required":["prompt"],"properties":{{"model":{{"$ref":"#/components/schemas/ModelRef"}},"prompt":{{"type":"string"}},"size":{{"type":"string"}},"n":{{"type":"integer"}},"response_format":{{"type":"string"}}}}}},)json"
-             R"json("AudioSpeechRequest":{{"type":"object","required":["input"],"properties":{{"model":{{"$ref":"#/components/schemas/ModelRef"}},"input":{{"type":"string"}},"voice":{{"type":"string"}},"response_format":{{"type":"string"}}}}}},)json"
-             R"json("VideoJobRequest":{{"type":"object","required":["prompt"],"properties":{{"model":{{"$ref":"#/components/schemas/ModelRef"}},"prompt":{{"type":"string"}},"size":{{"type":"string"}},"seconds":{{"type":"integer"}}}}}},)json"
-             R"json("CatalogEntry":{{"type":"object","properties":{{"short_name":{{"type":"string"}},"repo":{{"type":"string"}},"huggingface_url":{{"type":"string","format":"uri"}},"format":{{"type":"string"}},"modality":{{"type":"string"}},"approx_gib":{{"type":"number"}},"context_length":{{"type":"integer"}},"recommended_drafter":{{"type":"string"}},"installed":{{"type":"boolean"}},"archived":{{"type":"boolean"}}}}}})json"
-             R"json(}}}},)json"
-             R"json("paths":{{)json",
-             Quoted(version), Quoted(base_url));
+  out += std::format(
+      R"json({{"openapi":"3.1.0","info":{{"title":"llmpalooza API","version":{},)json"
+      R"json("description":"Native multi-model local inference and control API. Pass \"model\": \"default\" (or omit \"model\") on any inference route to use client.default_model or automatically fall back to the first installed model compatible with that route."}},)json"
+      R"json("servers":[{{"url":{}}}],)json"
+      R"json("components":{{"securitySchemes":{{"bearerAuth":{{"type":"http","scheme":"bearer"}}}},)json"
+      R"json("schemas":{{)json"
+      R"json("ErrorResponse":{{"type":"object","properties":{{"error":{{"type":"object","properties":{{"message":{{"type":"string"}},"type":{{"type":"string"}},"param":{{"type":["string","null"]}},"code":{{"type":["string","null"]}}}}}}}}}},)json"
+      R"json("ModelRef":{{"type":"string","default":"default","description":"Model ID, configured alias, or \"default\" (resolves to client.default_model or the first compatible installed model)."}},)json"
+      R"json("ModelInfo":{{"type":"object","properties":{{"id":{{"type":"string"}},"object":{{"type":"string"}},"default":{{"type":"boolean"}},"aliases":{{"type":"array","items":{{"type":"string"}}}},"source_repo":{{"type":"string"}},"huggingface_url":{{"type":"string","format":"uri"}},"format":{{"type":"string"}},"max_slots":{{"type":"integer"}},"context_length":{{"type":["integer","null"]}},"capabilities":{{"type":"object"}},"supported_parameters":{{"type":"array","items":{{"type":"string"}}}}}}}},)json"
+      R"json("GenerationControls":{{"type":"object","properties":{{"presence_penalty":{{"type":"number","minimum":-2,"maximum":2}},"frequency_penalty":{{"type":"number","minimum":-2,"maximum":2}},"repetition_penalty":{{"type":"number","exclusiveMinimum":0}},"typical_p":{{"type":"number","exclusiveMinimum":0,"maximum":1}},"dry_multiplier":{{"type":"number","minimum":0}},"dry_base":{{"type":"number","minimum":1}},"dry_allowed_length":{{"type":"integer","minimum":1}},"dry_penalty_last_n":{{"type":"integer","minimum":0}},"logit_bias":{{"type":"object","maxProperties":65536,"propertyNames":{{"pattern":"^[0-9]+$"}},"additionalProperties":{{"type":"number","minimum":-100,"maximum":100}}}},"structured_outputs":{{"type":"object","properties":{{"regex":{{"type":"string"}},"choice":{{"type":"array","minItems":1,"items":{{"type":"string"}}}},"grammar":{{"type":"string"}}}}}}}}}},)json"
+      R"json("ChatCompletionRequest":{{"description":"User file parts accept file.file_id for documents and image_url.file_id for images.","allOf":[{{"$ref":"#/components/schemas/GenerationControls"}}],"type":"object","required":["messages"],"properties":{{"n":{{"type":"integer","minimum":1,"maximum":16}},"prediction":{{"type":"object","required":["type","content"],"properties":{{"type":{{"enum":["content"]}},"content":{{"oneOf":[{{"type":"string"}},{{"type":"array","minItems":1,"items":{{"type":"object","required":["type","text"],"properties":{{"type":{{"enum":["text"]}},"text":{{"type":"string"}}}}}}}}]}}}}}},"model":{{"$ref":"#/components/schemas/ModelRef"}},"messages":{{"type":"array","items":{{"type":"object"}}}},"stream":{{"type":"boolean"}},"max_tokens":{{"type":"integer"}},"temperature":{{"type":"number"}},"top_p":{{"type":"number"}},"tools":{{"type":"array","items":{{"type":"object"}}}},"response_format":{{"type":"object"}}}}}},)json"
+      R"json("FunctionCallOutput":{{"type":"object","properties":{{"type":{{"const":"function_call_output"}},"call_id":{{"type":"string"}},"output":{{"oneOf":[{{"type":"string"}},{{"type":"array","items":{{"oneOf":[{{"type":"object","properties":{{"text":{{"type":"string"}},"type":{{"enum":["input_text","text","output_text"]}}}},"required":["text"]}},{{"type":"object","properties":{{"type":{{"const":"input_image"}},"file_id":{{"type":"string"}},"image_url":{{"oneOf":[{{"type":"string"}},{{"type":"object","properties":{{"url":{{"type":"string"}},"detail":{{"enum":["auto","low","high"]}}}},"required":["url"]}}]}},"detail":{{"enum":["auto","low","high"]}}}},"required":["type"],"oneOf":[{{"required":["image_url"]}},{{"required":["file_id"]}}]}}]}}}}]}}}},"required":["type","call_id","output"]}},)json"
+      R"json("TokenizeRequest":{{"type":"object","properties":{{"model":{{"$ref":"#/components/schemas/ModelRef"}},"messages":{{"type":"array","items":{{"type":"object"}}}},"prompt":{{"type":"string"}},"add_special_tokens":{{"type":"boolean"}}}},"required":[],"oneOf":[{{"required":["messages"]}},{{"required":["prompt"]}}]}},)json"
+      R"json("DetokenizeRequest":{{"type":"object","properties":{{"model":{{"$ref":"#/components/schemas/ModelRef"}},"tokens":{{"type":"array","items":{{"type":"integer","minimum":0}}}}}},"required":["tokens"]}},)json"
+      R"json("TokenizeResult":{{"type":"object","properties":{{"tokens":{{"type":"array","items":{{"type":"integer","minimum":0}}}},"count":{{"type":"integer"}},"max_model_len":{{"type":"integer"}},"prompt":{{"type":"string"}},"tokenizer":{{"type":"object"}}}},"required":["tokens","count","max_model_len","prompt","tokenizer"]}},)json"
+      R"json("DetokenizeResult":{{"type":"object","properties":{{"prompt":{{"type":"string"}}}},"required":["prompt"]}},)json"
+      R"json("ResponsesRequest":{{"description":"User input_image and input_file parts accept file_id.","allOf":[{{"$ref":"#/components/schemas/GenerationControls"}}],"type":"object","required":["input"],"properties":{{"model":{{"$ref":"#/components/schemas/ModelRef"}},"input":{{"oneOf":[{{"type":"string"}},{{"type":"array","items":{{"type":"object","if":{{"type":"object","properties":{{"type":{{"const":"function_call_output"}}}},"required":["type"]}},"then":{{"$ref":"#/components/schemas/FunctionCallOutput"}}}}}}]}},"stream":{{"type":"boolean"}},"max_output_tokens":{{"type":"integer"}}}}}},)json"
+      R"json("MessagesRequest":{{"description":"Image and document blocks accept source.type file with source.file_id.","type":"object","required":["messages"],"properties":{{"model":{{"$ref":"#/components/schemas/ModelRef"}},"messages":{{"type":"array","items":{{"type":"object"}}}},"max_tokens":{{"type":"integer"}},"stream":{{"type":"boolean"}}}}}},)json"
+      R"json("CompletionRequest":{{"type":"object","properties":{{"model":{{"$ref":"#/components/schemas/ModelRef"}},"prompt":{{"type":["string","array"]}},"suffix":{{"type":"string"}},"max_tokens":{{"type":"integer"}},"stream":{{"type":"boolean"}},"logprobs":{{"type":"integer"}}}}}},)json"
+      R"json("EmbeddingRequest":{{"type":"object","required":["input"],"properties":{{"model":{{"$ref":"#/components/schemas/ModelRef"}},"input":{{"type":["string","array"]}},"encoding_format":{{"type":"string","enum":["float","base64"]}},"dimensions":{{"type":"integer"}}}}}},)json"
+      R"json("SystemOneRequest":{{"type":"object","required":["state","questions"],"properties":{{"model":{{"$ref":"#/components/schemas/ModelRef"}},"state":{{"type":["string","object","array"]}},"questions":{{"oneOf":[{{"type":"array","items":{{"type":"object"}}}},{{"type":"object"}}]}},"decision_attention_layout":{{"type":"string","enum":["state_sees_own_question","state_sees_no_questions","state_sees_all_questions"]}}}}}},)json"
+      R"json("ImageGenerationRequest":{{"type":"object","required":["prompt"],"properties":{{"model":{{"$ref":"#/components/schemas/ModelRef"}},"prompt":{{"type":"string"}},"size":{{"type":"string"}},"n":{{"type":"integer"}},"response_format":{{"type":"string"}}}}}},)json"
+      R"json("AudioSpeechRequest":{{"type":"object","required":["input"],"properties":{{"model":{{"$ref":"#/components/schemas/ModelRef"}},"input":{{"type":"string"}},"voice":{{"type":"string"}},"response_format":{{"type":"string"}}}}}},)json"
+      R"json("VideoJobRequest":{{"type":"object","required":["prompt"],"properties":{{"model":{{"$ref":"#/components/schemas/ModelRef"}},"prompt":{{"type":"string"}},"size":{{"type":"string"}},"seconds":{{"type":"integer"}}}}}},)json"
+      R"json("CatalogEntry":{{"type":"object","properties":{{"short_name":{{"type":"string"}},"repo":{{"type":"string"}},"huggingface_url":{{"type":"string","format":"uri"}},"format":{{"type":"string"}},"modality":{{"type":"string"}},"approx_gib":{{"type":"number"}},"context_length":{{"type":"integer"}},"recommended_drafter":{{"type":"string"}},"installed":{{"type":"boolean"}},"archived":{{"type":"boolean"}}}}}})json"
+      R"json(}}}},)json"
+      R"json("paths":{{)json",
+      Quoted(version), Quoted(base_url));
 
   const auto add_op = [&](bool& first_path, std::string_view path, std::string_view body) {
     if (!first_path) out += ',';
@@ -1392,6 +1399,53 @@ std::string OpenApiJson(std::string_view base_url, std::string_view version, boo
           R"json({{"get":{{"summary":"Prometheus metrics"{},"responses":{{"200":{{"description":"Metrics text"}}}}}}}})json",
           sec_clause));
 
+  const auto operation = [&](std::string_view method, std::string_view summary,
+                             std::string_view extra = "") {
+    return Quoted(method) + R"(:{"summary":)" + Quoted(summary) + sec_clause + std::string(extra) +
+           R"(,"responses":{"200":{"description":"Success"}}})";
+  };
+  constexpr std::string_view id_param =
+      R"(,"parameters":[{"name":"id","in":"path","required":true,"schema":{"type":"string"}}])";
+  add_op(
+      first, "/v1/files",
+      "{" +
+          operation(
+              "get", "List files",
+              R"(,"parameters":[{"name":"purpose","in":"query","schema":{"type":"string"}},{"name":"after","in":"query","schema":{"type":"string"}},{"name":"limit","in":"query","schema":{"type":"integer","minimum":1,"maximum":10000}},{"name":"order","in":"query","schema":{"enum":["asc","desc"]}}])") +
+          "," +
+          operation(
+              "post", "Upload a private file",
+              R"(,"requestBody":{"required":true,"content":{"multipart/form-data":{"schema":{"type":"object","required":["file","purpose"],"properties":{"file":{"type":"string","format":"binary"},"purpose":{"type":"string"}}}}}})") +
+          "}");
+  add_op(first, "/v1/files/{id}",
+         "{" + operation("get", "Retrieve file metadata", id_param) + "," +
+             operation("delete", "Delete file", id_param) + "}");
+  add_op(first, "/v1/files/{id}/content",
+         "{" + operation("get", "Download file bytes", id_param) + "}");
+  add_op(
+      first, "/v1/batches",
+      "{" +
+          operation(
+              "get", "List batches",
+              R"(,"parameters":[{"name":"after","in":"query","schema":{"type":"string"}},{"name":"limit","in":"query","schema":{"type":"integer","minimum":1,"maximum":10000}},{"name":"order","in":"query","schema":{"enum":["asc","desc"]}}])") +
+          "," +
+          operation(
+              "post", "Submit background JSONL requests",
+              R"(,"requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object","required":["input_file_id","endpoint","completion_window"],"properties":{"input_file_id":{"type":"string"},"endpoint":{"enum":["/v1/chat/completions","/v1/responses","/v1/embeddings"]},"completion_window":{"const":"24h"},"metadata":{"type":"object"}}}}}})") +
+          "}");
+  add_op(first, "/v1/batches/{id}", "{" + operation("get", "Retrieve batch", id_param) + "}");
+  add_op(first, "/v1/batches/{id}/cancel", "{" + operation("post", "Cancel batch", id_param) + "}");
+  for (auto path :
+       {"/sdapi/v1/samplers", "/sdapi/v1/schedulers", "/sdapi/v1/progress", "/sdapi/v1/sd-models"})
+    add_op(first, path, "{" + operation("get", path) + "}");
+  add_op(first, "/sdapi/v1/interrupt", "{" + operation("post", "Interrupt image generation") + "}");
+  add_op(
+      first, "/sdapi/v1/interrogate",
+      "{" +
+          operation(
+              "post", "Caption an image with a vision chat model",
+              R"(,"requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object","required":["image"],"properties":{"image":{"type":"string"}}}}}})") +
+          "}");
   // Models, inventory, catalog & archive
   add_op(
       first, "/v1/models",

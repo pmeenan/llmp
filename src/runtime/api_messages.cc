@@ -21,6 +21,7 @@
 #include "chat/media_intake.h"
 #include "grammar/schema_validator.h"
 #include "runtime/api.h"
+#include "runtime/api_files.h"
 #include "runtime/pdf_extract.h"
 #include "runtime/reasoning_sig.h"
 
@@ -69,6 +70,12 @@ std::expected<chat::ImagePart, Error> ParseImageBlock(const json::Value& block,
   }
   auto stype = source->find("type");
   auto sdata = source->find("data");
+  if (stype && stype->string() == "file") {
+    auto id = source->find("file_id");
+    if (!id || id->is_null() || (sdata && !sdata->is_null()))
+      return Bad("expected image file_id", "messages");
+    return FileImage(id->string(), charge);
+  }
   if (!stype || !stype->is_string() || stype->string() != "base64" || !sdata ||
       !sdata->is_string() || sdata->string().empty()) {
     return Bad(at + ".source requires type 'base64' and nonempty data", "messages");
@@ -93,9 +100,8 @@ std::expected<chat::ImagePart, Error> ParseImageBlock(const json::Value& block,
 }
 
 // An Anthropic `document` block (DocIn-1): its text, framed. Sources `text`,
-// `base64` and `content` (text blocks) carry plain text; `url` and `file`
-// sources, citations and every other type refuse (rule 11); a PDF (a `base64`
-// source of application/pdf) is read by llmp-pdf, page by page (DocIn-2b).
+// `base64`, `file` and `content` (text blocks) can carry plain text. PDFs
+// from inline data or file IDs go through llmp-pdf page by page (DocIn-2b).
 std::expected<std::vector<chat::DocumentPart>, Error> DocumentBlockParts(const json::Value& block,
                                                                          const std::string& at,
                                                                          RequestMemory* memory,
@@ -141,6 +147,13 @@ std::expected<std::vector<chat::DocumentPart>, Error> DocumentBlockParts(const j
   std::string text_storage;
   std::string_view bytes;
   std::vector<std::uint8_t> decoded;
+  if (kind == "file") {
+    auto id = source->find("file_id");
+    auto data = source->find("data");
+    if (!id || id->is_null() || (data && !data->is_null()))
+      return Bad("expected document file_id", "messages");
+    return FileDocument(id->string(), memory, charge, fields, page_images);
+  }
   if (kind == "text") {
     auto data = source->find("data");
     if (!data || !data->is_string()) {
@@ -191,10 +204,11 @@ std::expected<std::vector<chat::DocumentPart>, Error> DocumentBlockParts(const j
       return std::move(*framed);
     }
   } else {
-    return Bad(std::format("{}.source.type '{}' is not supported: documents take 'text', 'base64' "
-                           "or 'content' sources",
-                           at, kind),
-               "messages", "unsupported_content_type");
+    return Bad(
+        std::format("{}.source.type '{}' is not supported: documents take 'text', 'file', 'base64' "
+                    "or 'content' sources",
+                    at, kind),
+        "messages", "unsupported_content_type");
   }
   auto framed = chat::FrameTextDocument(fields, bytes);
   if (!framed)

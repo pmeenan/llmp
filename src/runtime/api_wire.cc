@@ -136,6 +136,24 @@ bool AppendOllamaMessage(std::string& out, json::Value m, bool generate) {
 }
 }  // namespace
 
+std::expected<WireRequest, Error> NormalizeInterrogate(std::string_view body,
+                                                       std::string_view model,
+                                                       RequestMemory& memory,
+                                                       MemoryCharge& charge) {
+  auto bytes = json::ParseWorkingBytes(body) + body.size() * 3 + 1024;
+  if (!charge.Add(memory, bytes))
+    return std::unexpected(MemoryRefusal(memory, bytes, "interrogate"));
+  auto doc = json::Parse(body);
+  auto img = doc ? doc->root().find("image") : std::nullopt;
+  if (!img || img->string().empty()) return Bad("missing image");
+  std::string url(img->string());
+  if (!url.starts_with("data:")) url = "data:image/png;base64," + url;
+  WireRequest result;
+  result.json = std::format(
+      R"({{"model":{},"messages":[{{"role":"user","content":[{{"type":"text","text":"Describe this image."}},{{"type":"image_url","image_url":{{"url":{}}}}}]}}]}})",
+      detail::Quoted(model), detail::Quoted(url));
+  return result;
+}
 std::expected<WireRequest, Error> NormalizeWire(std::string_view body, Ollama mode,
                                                 RequestMemory& memory, MemoryCharge& charge) {
   // Reserve the first parse, quoted strings (including escaped function

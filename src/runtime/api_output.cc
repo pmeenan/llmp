@@ -1001,7 +1001,7 @@ std::string DiscoveryJson(const DiscoveryInfo& info, const std::vector<ModelInfo
   }
   static constexpr std::array<std::string_view, 5> kProtocols = {
       "openai", "anthropic", "ollama_discovery", "ollama", "llmp"};
-  static constexpr std::array<std::string_view, 32> kRoutes = {
+  static constexpr std::array<std::string_view, 47> kRoutes = {
       "GET /",
       "HEAD /",
       "GET /healthz",
@@ -1034,6 +1034,21 @@ std::string DiscoveryJson(const DiscoveryInfo& info, const std::vector<ModelInfo
       "POST /v1/audio/speech",
       "POST /v1/audio/transcriptions",
       "POST /v1/videos",
+      "GET /v1/files",
+      "POST /v1/files",
+      "GET /v1/files/{id}",
+      "DELETE /v1/files/{id}",
+      "GET /v1/files/{id}/content",
+      "GET /v1/batches",
+      "POST /v1/batches",
+      "GET /v1/batches/{id}",
+      "POST /v1/batches/{id}/cancel",
+      "GET /sdapi/v1/samplers",
+      "GET /sdapi/v1/schedulers",
+      "GET /sdapi/v1/progress",
+      "POST /sdapi/v1/interrupt",
+      "POST /sdapi/v1/interrogate",
+      "GET /sdapi/v1/sd-models",
   };
   const std::string max_queued_json =
       info.max_queued ? std::to_string(*info.max_queued) : std::string("null");

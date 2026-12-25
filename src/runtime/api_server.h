@@ -191,6 +191,9 @@ class Exchange {
   // watchdog allows it the stall time plus its expected time at the
   // floors times kWorkMargin.
   virtual bool Next(Phase phase, std::uint64_t size) = 0;
+  // Decode ticks cover all this request's images in the current wave.
+  // A smaller retry starts again at the last completed image.
+  virtual void ImageWave(std::uint32_t /*completed*/, std::uint32_t /*width*/) {}
   // Generated text, in order. Reasoning with empty text: the reasoning
   // block ended having said nothing.
   virtual bool Reasoning(std::string_view text) = 0;
@@ -875,6 +878,14 @@ struct ServerOptions {
   // `pdf_parse_queue_limit` bounds queued PDF parses (0: unbounded).
   std::size_t pdf_parse_workers = 2;
   std::size_t pdf_parse_queue_limit = 32;
+  // Private process-lifetime uploads and generated JSONL share these limits.
+  std::size_t max_file_bytes = 64U << 20;
+  std::size_t max_files_bytes = 512U << 20;
+  std::size_t max_files = 256;
+  std::size_t max_batches = 64;
+  std::filesystem::path file_spill_dir;
+  std::chrono::seconds file_retention{std::chrono::hours(168)};
+  std::size_t max_batch_items = 50000;
 };
 
 // The hang's default ([client] hang_seconds absent): ten minutes, or this
@@ -1058,6 +1069,17 @@ class Server {
     std::string handle;  // as the client sent it
   };
   struct Parse;
+  struct Local;
+
+  void PumpBatch();
+  void LocalRequest(Connection&, http::Request, MemoryCharge, std::string scope);
+  void QueueLocal(std::unique_ptr<Parse>);
+  void RunBatch(Parse&);
+  void CancelChannelLocked(const std::shared_ptr<Channel>&);
+  bool batch_pending_ = false, batch_waiting_ = false;
+  Clock::time_point batch_due_ = Clock::time_point::max();
+  void BindFiles(Parse&);
+
   struct SpeechInflightGuard;
   struct SystemOneInflightGuard;
   struct CoopInflightGuard;
@@ -1238,6 +1260,8 @@ class Server {
   // The request memory (ServerOptions::memory): declared before everything
   // that holds a charge to it, so it outlives them.
   std::shared_ptr<RequestMemory> memory_;
+  std::shared_ptr<Local> local_;
+  std::unique_ptr<Connection> batch_connection_;
   std::vector<ModelInfo> models_;
   std::map<std::string, std::int64_t> ollama_expiry_;  // driver thread, advisory only
   std::int64_t created_ = 0;

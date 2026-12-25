@@ -1539,20 +1539,23 @@ void Server::AcceptAll(std::size_t index) {
 
 void Server::CancelChannel(Connection& c) {
   const std::scoped_lock lock(mutex_);
-  if (c.channel) {
-    c.channel->gone = true;
+  CancelChannelLocked(c.channel);
+}
+void Server::CancelChannelLocked(const std::shared_ptr<Channel>& channel) {
+  if (channel) {
+    channel->gone = true;
     drained_.notify_all();  // a paused stream or coalescing speech batch no longer waits for it
-    c.channel->queued = false;
-    c.channel->parked = false;
-    std::erase_if(queue_, [&](const Pending& p) { return p.channel == c.channel; });
-    std::erase_if(parked_, [&](const Pending& p) { return p.channel == c.channel; });
-    Release(c.channel->body);
-    std::vector<std::byte>().swap(c.channel->raw_body);
-    c.channel->shared_raw_body.reset();
-    c.channel->response.Reset();
-    c.channel->shared_response.reset();
-    c.channel->out.Clear();
-    c.channel->unread.Reset();
+    channel->queued = false;
+    channel->parked = false;
+    std::erase_if(queue_, [&](const Pending& p) { return p.channel == channel; });
+    std::erase_if(parked_, [&](const Pending& p) { return p.channel == channel; });
+    Release(channel->body);
+    std::vector<std::byte>().swap(channel->raw_body);
+    channel->shared_raw_body.reset();
+    channel->response.Reset();
+    channel->shared_response.reset();
+    channel->out.Clear();
+    channel->unread.Reset();
   }
 }
 
@@ -1641,6 +1644,7 @@ void Server::Refuse(Connection& c, const Error& error, std::vector<std::string> 
 }
 
 void Server::Flush(Connection& c) {
+  if (c.batch_scope) return;
   while (!c.dead) {
     if (!c.pending_output()) {
       if (!c.wbuf.empty()) {
@@ -2195,7 +2199,7 @@ std::optional<Server::HeadRefusal> Server::Screen(const Connection& c,
     return std::nullopt;
   }
   if (request.path == "/api/version" || request.path == "/llmp/v1/discovery" ||
-      request.path == "/llmp/v1/openapi.json" ||
+      request.path == "/openapi.json" || request.path == "/llmp/v1/openapi.json" ||
       request.path == "/.well-known/mcp/server-card.json" ||
       request.path == "/.well-known/llmp-skill.md" || request.path == "/llmp/v1/skill.md") {
     if (request.method != "GET") {
@@ -2327,7 +2331,40 @@ std::optional<Server::HeadRefusal> Server::Screen(const Connection& c,
     }
     return std::nullopt;
   }
-  if (request.path == "/sdapi/v1/sd-models") {
+  if (request.path == "/v1/files" || request.path == "/v1/batches") {
+    if (request.method != "GET" && request.method != "POST") return method_not_allowed("GET, POST");
+    if (request.method == "POST") {
+      const bool upload = request.path == "/v1/files";
+      if (LowercaseMediaType(request.Find("content-type")) !=
+          (upload ? "multipart/form-data" : kJson))
+        return refuse(Refusal(415, "invalid content type"));
+      if (upload && request.body_bytes > options_.max_file_bytes &&
+          request.body_bytes - options_.max_file_bytes > 65536)
+        return refuse(Refusal(413, "file too large"));
+    }
+    return std::nullopt;
+  }
+  if (request.path.starts_with("/v1/files/")) {
+    if (request.path.ends_with("/content") && request.method != "GET")
+      return method_not_allowed("GET");
+    if (request.method != "GET" && request.method != "DELETE")
+      return method_not_allowed("GET, DELETE");
+    return std::nullopt;
+  }
+  if (request.path.starts_with("/v1/batches/")) {
+    auto method = request.path.ends_with("/cancel") ? "POST" : "GET";
+    if (request.method != method) return method_not_allowed(method);
+    return std::nullopt;
+  }
+  if (request.path == "/sdapi/v1/interrupt" || request.path == "/sdapi/v1/interrogate") {
+    if (request.method != "POST") return method_not_allowed("POST");
+    if (request.path.ends_with("interrogate") &&
+        LowercaseMediaType(request.Find("content-type")) != kJson)
+      return refuse(Refusal(415, "expected JSON"));
+    return std::nullopt;
+  }
+  if (request.path == "/sdapi/v1/samplers" || request.path == "/sdapi/v1/schedulers" ||
+      request.path == "/sdapi/v1/progress" || request.path == "/sdapi/v1/sd-models") {
     if (request.method != "GET") {
       return method_not_allowed("GET");
     }
@@ -2515,9 +2552,12 @@ void Server::OnRequest(Connection& c, http::Request request) {
 
   // Its head's checks: here a request whose body arrived with its head (the
   // others were screened before their bodies were read).
-  if (std::optional<HeadRefusal> refused = Screen(c, request)) {
-    Refuse(c, refused->error, std::move(refused->extra));
-    return;
+  channel->batch = c.batch_scope.has_value();
+  if (!channel->batch) {
+    if (std::optional<HeadRefusal> refused = Screen(c, request)) {
+      Refuse(c, refused->error, std::move(refused->extra));
+      return;
+    }
   }
   if (request.method == "OPTIONS") {
     {
@@ -2596,7 +2636,7 @@ void Server::OnRequest(Connection& c, http::Request request) {
     Flush(c);
     return;
   }
-  if (request.path == "/llmp/v1/openapi.json") {
+  if (request.path == "/openapi.json" || request.path == "/llmp/v1/openapi.json") {
     const std::string base_url = BaseUrlForRequest(c, request);
     const std::string body = OpenApiJson(base_url, base::GetBuildInfo().version, AuthConfigured());
     {
@@ -3157,6 +3197,54 @@ void Server::OnRequest(Connection& c, http::Request request) {
   }
   const bool anthropic_client =
       request.Find("anthropic-version") != nullptr || request.Find("x-api-key") != nullptr;
+  if (request.path == "/v1/files" || request.path.starts_with("/v1/files/") ||
+      request.path == "/v1/batches" || request.path.starts_with("/v1/batches/")) {
+    auto scope = PrincipalScope(request);
+    LocalRequest(c, std::move(request), std::move(body_charge), std::move(scope));
+    return;
+  }
+  if (request.path == "/sdapi/v1/samplers" || request.path == "/sdapi/v1/schedulers") {
+    answer(request.path.ends_with("samplers")
+               ? R"([{"name":"Default","aliases":[],"options":{}}])"
+               : R"([{"name":"automatic","label":"Automatic","aliases":[]}])");
+    return;
+  }
+  if (request.path == "/sdapi/v1/progress" || request.path == "/sdapi/v1/interrupt") {
+    const auto scope = PrincipalScope(request);
+    bool interrupt = request.method == "POST";
+    unsigned jobs = 0, step = 0, steps = 0;
+    bool interrupted = false;
+    {
+      const std::scoped_lock lock(mutex_);
+      if (interrupt) {
+        for (auto& p : queue_)
+          if (p.channel->sd_request && p.channel->principal_scope == scope)
+            p.channel->interrupted = true;
+      }
+      for (auto& ch : running_)
+        if (ch->sd_request && ch->principal_scope == scope) {
+          if (interrupt) ch->interrupted = true;
+          if (!ch->sd_active) continue;
+          if (!jobs++) {
+            step = ch->sd_step;
+            steps = ch->sd_steps;
+            interrupted = ch->interrupted;
+          }
+        }
+    }
+    answer(
+        interrupt
+            ? "{}"
+            : std::format(
+                  R"({{"progress":{},"eta_relative":0,"state":{{"job":{},"job_count":{},"job_no":0,"sampling_step":{},"sampling_steps":{},"interrupted":{}}},"current_image":null,"textinfo":null}})",
+                  steps ? static_cast<double>(step) / steps : 0.0,
+                  jobs ? R"("generation")" : R"("")", jobs, step, steps, interrupted));
+    return;
+  }
+  if (request.path == "/sdapi/v1/interrogate") {
+    request.path = "/v1/chat/completions";
+    channel->interrogate = true;
+  }
   if (request.path == "/sdapi/v1/sd-models") {
     answer(FormatSdModelsJson(models_));
     return;
@@ -3335,6 +3423,18 @@ void Server::OnRequest(Connection& c, http::Request request) {
   parse->connection = c.id;
   parse->channel = channel;
   parse->route = route;
+  channel->sd_request = server_detail::DescribeRoute(route).is_sd_webui;
+  if (channel->interrogate) {
+    auto preferred = ResolveConfiguredModelAlias(options_.default_model, options_.model_aliases);
+    for (const auto& model : models_) {
+      if (!model.chat || !model.vision) continue;
+      if (parse->vision_model.empty() || model.name == preferred) parse->vision_model = model.name;
+    }
+    if (parse->vision_model.empty()) {
+      Refuse(c, Refusal(503, "no vision chat model configured"));
+      return;
+    }
+  }
   parse->decode = request.path == "/detokenize";
   if (route == Route::kInfill) {
     for (const auto& m : models_) {
@@ -3365,7 +3465,9 @@ void Server::OnRequest(Connection& c, http::Request request) {
   if (const std::string* ct = request.Find("content-type")) {
     parse->content_type = *ct;
   }
-  parse->principal_scope = PrincipalScope(request);
+  parse->principal_scope = c.batch_scope.value_or(PrincipalScope(request));
+  parse->background_priority = channel->batch;
+  BindFiles(*parse);
   if (const std::string* req_class = request.Find("x-claude-code-request-class")) {
     const std::string_view cls = TrimOws(*req_class);
     if (cls == "auxiliary") {
@@ -3441,6 +3543,7 @@ void Server::OnRequest(Connection& c, http::Request request) {
   // the media type, filename and title alone and never sniffs "%PDF-" in the
   // decoded bytes, so every PDF part's text carries "pdf" or an escape.
   const bool may_hold_pdf =
+      parse->body.contains("file_id") ||
       !std::ranges::search(
            parse->body, std::string_view("pdf"),
            [](char a, char b) { return std::tolower(static_cast<unsigned char>(a)) == b; })
@@ -3495,7 +3598,16 @@ void Server::TakeParsed() {
   }
   bool large = false;
   for (const std::unique_ptr<Parse>& parse : done) {
+    if (parse->local_done) {
+      parse->local_done(*parse);
+      continue;
+    }
     large = large || parse->large;
+    if (parse->channel->batch) {
+      if (batch_connection_ && batch_connection_->channel == parse->channel)
+        OnParsed(*batch_connection_, *parse);
+      continue;
+    }
     // The connection may have gone (or moved on) while its body parsed.
     if (auto it = connections_.find(parse->connection);
         it != connections_.end() && !it->second->dead && it->second->channel == parse->channel) {
@@ -3618,7 +3730,10 @@ void Server::ParseWorkerLoop(const std::stop_token& stop, std::mutex& in_mutex,
       }
     }
     if (parse != nullptr) {
-      if (parse->content_type == "llmp/video-content") {
+      if (parse->local_work) {
+        parse->local_work(*parse);
+        hand_back(std::move(parse));
+      } else if (parse->content_type == "llmp/video-content") {
         bool gone = false;
         {
           const std::scoped_lock lock(mutex_);
@@ -3798,6 +3913,10 @@ void Server::OnParsed(Connection& c, Parse& parse) {
   std::optional<VideoJobRequest>& video_job = parse.video_job;
   if (!parsed) {
     Refuse(c, parsed.error());
+    return;
+  }
+  if (channel->batch && parsed->stream) {
+    Refuse(c, Refusal(400, "batch requests cannot stream"));
     return;
   }
   const auto& ignored_names = [&]() -> const std::vector<std::string>& {
@@ -4385,6 +4504,12 @@ Clock::time_point Server::Sweep(Clock::time_point now) {
     }
     std::erase_if(queue_, [&](const Pending& p) {
       Channel& ch = *p.channel;
+      if (ch.interrupted) {
+        ch.queued = false;
+        ch.PutError(Refusal(499, "interrupted"));
+        expired.push_back(ch.connection);
+        return true;
+      }
       if (p.started || (ch.candidates && ch.candidates->started) || p.route == Route::kVideoJob) {
         // A model-paused or reader-yielded request is already admitted.
         // Returning it to the FIFO cannot turn it into a new 429 refusal.
@@ -4624,7 +4749,9 @@ void Server::Loop() {
         std::ignore = loop_.Add(listeners_[i].get(), kListenerTag | i, platform::kReadable);
       }
     }
+    if (!draining_) PumpBatch();
     Clock::time_point next = Sweep(now);
+    if (!draining_ && !batch_pending_) next = std::min(next, batch_due_);
     if (accept_paused_until_ != Clock::time_point{}) {
       next = std::min(next, accept_paused_until_);
     }

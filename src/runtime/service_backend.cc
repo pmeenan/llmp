@@ -1733,6 +1733,11 @@ std::vector<std::expected<api::ImageGenerationResult, api::Error>> NodeBackend::
     for (const auto j : wave)
       if (std::ranges::find(in_wave, jobs[j].member) == in_wave.end())
         in_wave.push_back(jobs[j].member);
+    for (const auto i : in_wave) {
+      const auto width = std::ranges::count_if(wave, [&](auto j) { return jobs[j].member == i; });
+      exchanges[i]->ImageWave(static_cast<std::uint32_t>(results[i].b64_images.size()),
+                              static_cast<std::uint32_t>(width));
+    }
     const auto cancel = [&](std::size_t i) {
       out[i] =
           std::unexpected(Failure(499, "image generation cancelled during execution", "cancelled"));

@@ -3294,6 +3294,8 @@ struct FakeRetention {
 
 class FakeBackend final : public api::Backend {
  public:
+  std::atomic<bool> saw_background{false}, recalled{false};
+  rt::FitMemo file_memo;
   // The node's diagnostics (M6 D1): the query asked last and the priorities
   // the driver gave it, as the body.
   std::expected<std::string, api::Error> Diagnose(
@@ -3471,6 +3473,30 @@ class FakeBackend final : public api::Backend {
   }
   std::expected<api::Completion, api::Error> Complete(const api::ChatRequest& request,
                                                       api::Exchange& exchange) override {
+    if (request.background_priority) saw_background = true;
+    if (custom_models && !custom_models->empty() && custom_models->front().vision &&
+        !request.messages.empty() && request.messages.front().content.parts()) {
+      llmp::chat::Conversation conv;
+      for (const auto& m : request.messages)
+        conv.messages.push_back(
+            {m.role == api::Role::kUser ? llmp::chat::Role::kUser : llmp::chat::Role::kAssistant,
+             m.content,
+             m.reasoning,
+             {}});
+      auto items = llmp::chat::InspectAndValidateChatMedia(
+          conv, llmp::chat::DeriveMediaIntakeBounds(1ULL << 30, 8192));
+      if (items && items->size() == 1) {
+        const auto& item = items->front();
+        auto hour = std::chrono::hours(1);
+        if (item.latest_turn)
+          file_memo.Remember(
+              llmp::chat::FitMemoKey(item.context, llmp::chat::ReplyDigest{}.Text("parts").Finish(),
+                                     item.ordinal, item.digest),
+              {.most = 100}, hour, nullptr);
+        else
+          recalled = file_memo.Recall(item.context, hour).has_value();
+      }
+    }
     const std::string text = request.messages.back().content.parts() != nullptr
                                  ? std::string("parts")
                                  : request.messages.back().content.text().value_or("");
@@ -3483,6 +3509,13 @@ class FakeBackend final : public api::Backend {
     ++chat_calls;
     const OpenRequest open(*this);
     if (retention) return CompleteRetained(request, exchange);
+    if (text == "retry-batch" && chat_calls.load() == 1) {
+      return std::unexpected(api::Error{.status = 429,
+                                        .type = "rate_limit_error",
+                                        .message = "queue full",
+                                        .param = {},
+                                        .code = "queue_full"});
+    }
     if (text == "fail") {
       return std::unexpected(api::Error{.status = 400,
                                         .type = "invalid_request_error",
@@ -3496,6 +3529,16 @@ class FakeBackend final : public api::Backend {
     if (text == "late") {
       return std::unexpected(api::Error{
           .status = 500, .type = "server_error", .message = "failed", .param = {}, .code = {}});
+    }
+    if (text == "block-error") {
+      started.store(true);
+      while (!release.load() && exchange.Continue())
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      return std::unexpected(api::Error{.status = 400,
+                                        .type = "invalid_request_error",
+                                        .message = "bad item",
+                                        .param = {},
+                                        .code = {}});
     }
     if (text == "block" || text == "blocknext") {
       started.store(true);
@@ -3810,7 +3853,14 @@ class FakeBackend final : public api::Backend {
 
   std::expected<api::ImageGenerationResult, api::Error> GenerateImages(
       const api::ImageGenerationRequest& request, api::Exchange& exchange) override {
-    (void)exchange;
+    if (request.prompt == "block") {
+      exchange.ImageWave(0, std::min(request.n, 2U));
+      (void)exchange.Next(rt::Phase::kDecode, 1);
+      while (!release.load() && exchange.Continue())
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      return std::unexpected(api::Error{
+          .status = 499, .type = "cancelled", .message = "interrupted", .param = {}, .code = {}});
+    }
     ++generate_images_calls;
     last_image_prompt = request.prompt;
     last_image_steps = request.num_inference_steps;
@@ -4130,6 +4180,9 @@ class FakeBackend final : public api::Backend {
   std::atomic<int> idle_calls{0};
   std::atomic<int> idle_arrivals{0};
   void WhileIdle(const std::function<bool()>& arrived) override {
+    // SetUp can start the driver before the test enables idle work. Only
+    // publish readiness when this invocation will actually wait for arrival.
+    if (!idle_waits.load()) return;
     ++idle_calls;
     const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
     while (idle_waits.load() && std::chrono::steady_clock::now() < until) {
@@ -4739,6 +4792,36 @@ class ServerTest : public ::testing::Test {
     return server_->health();
   }
 
+  std::string Get(std::string path, std::string extra = "") const {
+    return Exchange("GET " + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\n" + extra + "\r\n");
+  }
+  std::string Upload(std::string_view data, std::string_view purpose = "user_data",
+                     std::string_view extra = "") const {
+    return Exchange(PostMultipart(
+        "/v1/files", "b",
+        std::format("--b\r\nContent-Disposition: form-data; "
+                    "name=\"purpose\"\r\n\r\n{}\r\n--b\r\nContent-Disposition: form-data; "
+                    "name=\"file\"; filename=\"a.txt\"\r\n\r\n{}\r\n--b--\r\n",
+                    purpose, data),
+        extra));
+  }
+  static std::string FieldOf(std::string raw, std::string_view name) {
+    auto doc = json::Parse(BodyOf(raw));
+    auto field = doc ? doc->root().find(name) : std::nullopt;
+    if (!field) {
+      ADD_FAILURE() << raw;
+      return {};
+    }
+    return std::string(field->string());
+  }
+  std::string BatchPost(std::string input, std::string endpoint = "/v1/chat/completions",
+                        std::string window = "24h") const {
+    return Exchange(PostPath(
+        "/v1/batches",
+        std::format(
+            R"({{"input_file_id":"{}","completion_window":"{}","endpoint":"{}","metadata":{{"name":"example"}}}})",
+            input, window, endpoint)));
+  }
   void WaitStarted() const {
     for (int i = 0; i < 2000 && !backend_.started.load(); ++i) {
       std::this_thread::sleep_for(std::chrono::milliseconds(5));
@@ -9555,6 +9638,327 @@ TEST_F(ServerTest, VideoJobSpillsMp4ToDiskAndServesOverHttp) {
   std::filesystem::remove_all(spill_dir, ec);
 }
 
+TEST_F(ServerTest, FilesLifecycleQuotaAndGuards) {
+  Stop();
+  api::ServerOptions opts;
+  opts.max_file_bytes = 5;
+  opts.max_files_bytes = 7;
+  opts.max_files = 2;
+  Start(opts);
+  EXPECT_THAT(Exchange(PostMultipart("/v1/files", "b", "invalid")), StartsWith("HTTP/1.1 400"));
+  EXPECT_THAT(Upload("123456"), StartsWith("HTTP/1.1 413"));
+  auto id = FieldOf(Upload("hello"), "id");
+  ASSERT_TRUE(id.starts_with("file-"));
+  EXPECT_EQ(BodyOf(Get("/v1/files/" + id + "/content")), "hello");
+  EXPECT_THAT(Get("/v1/files/" + id), HasSubstr("a.txt"));
+  EXPECT_THAT(Upload("abc"), StartsWith("HTTP/1.1 507"));
+  auto second = FieldOf(Upload("hi"), "id");
+  EXPECT_THAT(Upload(""), StartsWith("HTTP/1.1 507"));
+  EXPECT_THAT(Get("/v1/files?purpose=user_data&order=asc&limit=1"),
+              HasSubstr(R"("has_more":true)"));
+  EXPECT_EQ(FieldOf(Get("/v1/files?order=asc&after=" + id), "first_id"), second);
+  EXPECT_THAT(Get("/v1/files?purpose=batch"), HasSubstr(R"("data":[])"));
+  EXPECT_THAT(Get("/v1/files?limit=0"), StartsWith("HTTP/1.1 400"));
+  EXPECT_THAT(Get("/v1/files/../../etc/passwd"), StartsWith("HTTP/1.1 404"));
+  EXPECT_THAT(Exchange("DELETE /v1/files/" + id + " HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"),
+              HasSubstr(R"("deleted":true)"));
+  EXPECT_THAT(Get("/v1/files/" + id), StartsWith("HTTP/1.1 404"));
+  EXPECT_THAT(
+      Exchange(Post(std::format(
+          R"({{"model":"alpha","messages":[{{"role":"user","content":[{{"type":"file","file":{{"file_id":"{}"}}}}]}}]}})",
+          id))),
+      StartsWith("HTTP/1.1 404"));
+  EXPECT_THAT(Exchange("GET /v1/files HTTP/1.1\r\nHost: bad.example\r\n\r\n"),
+              StartsWith("HTTP/1.1 403"));
+  EXPECT_THAT(Get("/v1/batches", "Origin: https://bad.example\r\n"), StartsWith("HTTP/1.1 403"));
+  Stop();
+  opts.api_keys = {"one", "two"};
+  Start(opts);
+  EXPECT_THAT(Upload("abc"), StartsWith("HTTP/1.1 401"));
+  EXPECT_THAT(Get("/v1/batches"), StartsWith("HTTP/1.1 401"));
+  auto private_id = FieldOf(Upload("abc", "user_data", "Authorization: Bearer one\r\n"), "id");
+  EXPECT_THAT(Get("/v1/files/" + private_id, "Authorization: Bearer two\r\n"),
+              StartsWith("HTTP/1.1 404"));
+}
+TEST_F(ServerTest, FilesDocumentsAndMissingReferences) {
+  auto id = FieldOf(Upload("hello"), "id");
+  for (auto path : {"/v1/chat/completions", "/v1/responses", "/v1/messages"}) {
+    std::string route(path);
+    std::string content =
+        route == "/v1/messages"
+            ? R"({"type":"document","source":{"type":"file","file_id":"ID","data":null}})"
+        : route == "/v1/responses"
+            ? R"({"type":"input_file","file_id":"ID","file_data":null,"file_url":null})"
+            : R"({"type":"file","file":{"file_id":"ID","file_data":null}})";
+    auto send = [&](std::string key) {
+      auto part = content;
+      part.replace(part.find("ID"), 2, key);
+      return Exchange(PostPath(
+          path,
+          std::format(
+              R"({{"model":"alpha","max_tokens":12,"{}":[{{"role":"user","content":[{}]}}]}})",
+              route == "/v1/responses" ? "input" : "messages", part)));
+    };
+    auto result = send(id);
+    EXPECT_THAT(result, StartsWith("HTTP/1.1 200")) << result;
+    EXPECT_THAT(send("file-missing"), StartsWith("HTTP/1.1 404"));
+  }
+}
+TEST_F(ServerTest, FilesImageReplayAndInterrogation) {
+  EXPECT_THAT(Exchange(PostPath("/sdapi/v1/interrogate", "{}")), StartsWith("HTTP/1.1 503"));
+  Stop();
+  auto models = backend_.Models();
+  models.front().vision = true;
+  backend_.custom_models = models;
+  Start({});
+  auto png = llmp::model::EncodePng(std::vector<std::uint8_t>(3 * 64 * 64), 3, 64, 64);
+  ASSERT_TRUE(png);
+  auto id = FieldOf(
+      Upload(std::string_view(reinterpret_cast<const char*>(png->data()), png->size()), "vision"),
+      "id");
+  auto image = [&](std::string key) {
+    return std::format(R"({{"type":"image_url","image_url":{{"file_id":{}}}}})",
+                       api::detail::Quoted(key));
+  };
+  auto send = [&](std::string key, std::string extra = "") {
+    return Exchange(
+        Post(std::format(R"({{"model":"alpha","messages":[{{"role":"user","content":[{}]}}{}]}})",
+                         image(key), extra)));
+  };
+  EXPECT_THAT(send(FieldOf(Upload("hello"), "id")), StartsWith("HTTP/1.1 400"));
+  EXPECT_THAT(send(id), StartsWith("HTTP/1.1 200"));
+  EXPECT_THAT(
+      send(id, R"(,{"role":"assistant","content":"parts"},{"role":"user","content":"again"})"),
+      StartsWith("HTTP/1.1 200"));
+  EXPECT_TRUE(backend_.recalled.load());
+  auto response = Exchange(PostPath(
+      "/v1/responses",
+      std::format(
+          R"({{"model":"alpha","input":[{{"role":"user","content":[{{"type":"input_image","file_id":"{}"}}]}}]}})",
+          id)));
+  EXPECT_THAT(response, StartsWith("HTTP/1.1 200")) << response;
+  EXPECT_THAT(
+      Exchange(PostMessages(std::format(
+          R"({{"model":"alpha","max_tokens":12,"messages":[{{"role":"user","content":[{{"type":"image","source":{{"type":"file","file_id":"{}"}}}}]}}]}})",
+          id))),
+      StartsWith("HTTP/1.1 200"));
+  auto caption = Exchange(PostPath("/sdapi/v1/interrogate",
+                                   std::format(R"({{"image":"{}"}})", api::Base64Encode(*png))));
+  EXPECT_THAT(caption, HasSubstr(R"("caption":"parts")")) << caption;
+}
+TEST_F(ServerTest, BatchResultsAndValidation) {
+  auto line = [](std::string text) {
+    return std::format(
+               R"({{"custom_id":"{}","method":"POST","url":"/v1/chat/completions","body":{}}})",
+               text, Chat(text)) +
+           "\n";
+  };
+  auto input = FieldOf(Upload(line("ok") + line("fail") + "\r\n  \n", "batch"), "id");
+  auto created = BatchPost(input);
+  auto id = FieldOf(created, "id");
+  ASSERT_FALSE(id.empty()) << created;
+  auto get = [&] { return Get("/v1/batches/" + id); };
+  ASSERT_TRUE(WaitFor([&] { return FieldOf(get(), "status") == "completed"; })) << get();
+  auto result = get();
+  EXPECT_THAT(result, HasSubstr(R"("total":2,"completed":1,"failed":1)"));
+  EXPECT_TRUE(backend_.saw_background.load());
+  EXPECT_THAT(Get("/v1/batches"), HasSubstr(id));
+  EXPECT_THAT(Get("/v1/files/" + FieldOf(result, "output_file_id") + "/content"),
+              HasSubstr(R"("custom_id":"ok")"));
+  EXPECT_THAT(Get("/v1/files/" + FieldOf(result, "error_file_id") + "/content"),
+              HasSubstr("context_length_exceeded"));
+  EXPECT_THAT(BatchPost(input, "/v1/files"), StartsWith("HTTP/1.1 400"));
+  EXPECT_THAT(BatchPost(input, "/v1/chat/completions", "2h"), StartsWith("HTTP/1.1 400"));
+  EXPECT_THAT(BatchPost(FieldOf(Upload("bad", "batch"), "id")), StartsWith("HTTP/1.1 400"));
+  EXPECT_THAT(BatchPost(FieldOf(Upload(line("a")), "id")), StartsWith("HTTP/1.1 400"));
+  EXPECT_THAT(BatchPost("file-unknown"), StartsWith("HTTP/1.1 404"));
+}
+TEST_F(ServerTest, LocalRoutesAndQuotedFilename) {
+  auto discovery = Get("/llmp/v1/discovery");
+  for (auto route :
+       {"POST /v1/files", "GET /v1/files/{id}/content", "POST /v1/batches",
+        "GET /sdapi/v1/progress", "POST /sdapi/v1/interrupt", "POST /sdapi/v1/interrogate",
+        "GET /sdapi/v1/samplers", "GET /sdapi/v1/schedulers"})
+    EXPECT_THAT(discovery, HasSubstr(route));
+  EXPECT_THAT(Exchange(PostPath("/v1/files", "{}")), StartsWith("HTTP/1.1 415"));
+  EXPECT_THAT(Exchange("DELETE /v1/files/x/content HTTP/1.1\r\nHost: localhost\r\n\r\n"),
+              AllOf(StartsWith("HTTP/1.1 405"), HasSubstr("Allow: GET\r\n")));
+  EXPECT_EQ(
+      FieldOf(Exchange(PostMultipart(
+                  "/v1/files", "b",
+                  "--b\r\nContent-Disposition: form-data; name=\"purpose\"\r\n\r\nuser_data\r\n"
+                  "--b\r\nContent-Disposition: form-data; filename=\"a;b.txt\"; "
+                  "name=\"file\"\r\n\r\nx\r\n--b--\r\n")),
+              "filename"),
+      "a;b.txt");
+  EXPECT_THAT(
+      Exchange(Post(
+          R"({"model":"alpha","messages":[{"role":"user","content":[{"type":"file","file":{"file_id":null,"file_data":"aGVsbG8=","filename":"a.txt"}}]}]})")),
+      StartsWith("HTTP/1.1 200"));
+}
+TEST_F(ServerTest, BatchReservesOutputSlotsAndProtectsOtherPrincipals) {
+  Stop();
+  api::ServerOptions opts;
+  opts.max_files = 1;
+  opts.max_batches = 1;
+  Start(opts);
+  const std::string line =
+      R"({"custom_id":"a","method":"POST","url":"/v1/chat/completions","body":{"model":"alpha","messages":[{"role":"user","content":"ok"}]}})";
+  EXPECT_THAT(BatchPost(FieldOf(Upload(line, "batch"), "id")), StartsWith("HTTP/1.1 507"));
+  Stop();
+  opts.max_files = 8;
+  opts.api_keys = {"one", "two"};
+  Start(opts);
+  auto submit = [&](std::string key) {
+    auto id = FieldOf(Upload(line, "batch", key), "id");
+    return Exchange(PostPath(
+        "/v1/batches",
+        std::format(
+            R"({{"input_file_id":"{}","completion_window":"24h","endpoint":"/v1/chat/completions"}})",
+            id),
+        key));
+  };
+  std::string one = "Authorization: Bearer one\r\n";
+  auto path = "/v1/batches/" + FieldOf(submit(one), "id");
+  ASSERT_TRUE(WaitFor([&] { return FieldOf(Get(path, one), "status") == "completed"; }));
+  EXPECT_THAT(submit("Authorization: Bearer two\r\n"), StartsWith("HTTP/1.1 507"));
+  EXPECT_EQ(FieldOf(Get(path, one), "status"), "completed");
+}
+TEST_F(ServerTest, BatchRetriesBusyItemAndDefersResultUnderMemoryPressure) {
+  auto input = FieldOf(
+      Upload(
+          R"({"custom_id":"a","method":"POST","url":"/v1/chat/completions","body":{"model":"alpha","messages":[{"role":"user","content":"retry-batch"}]}}
+{"custom_id":"b","method":"POST","url":"/v1/chat/completions","body":{"model":"alpha","messages":[{"role":"user","content":"block-error"}]}})",
+          "batch"),
+      "id");
+  auto path = "/v1/batches/" + FieldOf(BatchPost(input), "id");
+  WaitStarted();
+  EXPECT_EQ(backend_.chat_calls.load(), 3U);
+  rt::MemoryCharge pressure;
+  auto& pool = server_->request_memory();
+  pressure.Force(pool, pool.grant());
+  backend_.release.store(true);
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  pressure.Reset();
+  ASSERT_TRUE(WaitFor([&] { return FieldOf(Get(path), "status") == "completed"; })) << Get(path);
+  EXPECT_THAT(Get(path), HasSubstr(R"("completed":1,"failed":1)"));
+  EXPECT_EQ(backend_.chat_calls.load(), 3U);
+}
+TEST_F(ServerTest, BatchDoesNotDrainInteractiveCohort) {
+  api::ServerOptions options;
+  options.keepalive = std::chrono::milliseconds(50);
+  StartCooperative(options);
+  cooperative_->pause_units.store(true);
+  auto input = FieldOf(
+      Upload(
+          R"({"custom_id":"a","method":"POST","url":"/v1/chat/completions","body":{"model":"tiny","messages":[{"role":"user","content":"other"}]}})",
+          "batch"),
+      "id");
+  int first = Connect(Post(Chat("a", R"(,"max_tokens":10)")));
+  ASSERT_TRUE(WaitFor([&] { return cooperative_->advances.load() != 0; }));
+  auto path = "/v1/batches/" + FieldOf(BatchPost(input), "id");
+  // Round-trip the same worker to let the synthetic request reach the FIFO.
+  EXPECT_THAT(Get(path), HasSubstr("in_progress"));
+  int second = Connect(Post(Chat("b", R"(,"stream":true)"), "llmp-progress: true\r\n"));
+  std::string data;
+  EXPECT_THAT(ReadUntil(second, data, R"("position":2)"), HasSubstr(R"("position":2)"));
+  cooperative_->release.store(true);
+  EXPECT_THAT(ReadUntil(second, data, "data: [DONE]"), HasSubstr("data: [DONE]"));
+  EXPECT_EQ(cooperative_->peak.load(), 2U);
+  (void)::close(first);
+  (void)::close(second);
+}
+TEST_F(ServerTest, SdInterruptCancelsQueuedGeneration) {
+  int blocker = Connect(Post(Chat("block")));
+  WaitStarted();
+  int image = Connect(PostPath("/sdapi/v1/txt2img", R"({"prompt":"queued"})"));
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  EXPECT_THAT(Exchange(PostPath("/sdapi/v1/interrupt", "{}")), StartsWith("HTTP/1.1 200"));
+  std::string pending;
+  EXPECT_THAT(ReadResponse(image, pending), HasSubstr("interrupted"));
+  EXPECT_EQ(backend_.generate_images_calls.load(), 0U);
+  backend_.release.store(true);
+  (void)::close(image);
+  (void)::close(blocker);
+}
+TEST_F(ServerTest, BatchYieldsToInteractive) {
+  api::ServerOptions options;
+  options.switching = {.quantum = std::chrono::seconds(30)};
+  StartCooperative(options);
+  auto input = FieldOf(
+      Upload(
+          R"({"custom_id":"a","method":"POST","url":"/v1/chat/completions","body":{"model":"alpha","messages":[{"role":"user","content":"long"}],"max_tokens":300}})",
+          "batch"),
+      "id");
+  auto path = "/v1/batches/" + FieldOf(BatchPost(input), "id");
+  ASSERT_TRUE(WaitFor([&] { return cooperative_->advances.load() != 0; }));
+  EXPECT_THAT(Exchange(Post(Chat("substitute", "", "tiny"))), StartsWith("HTTP/1.1 200 "));
+  EXPECT_EQ(cooperative_->yielded.load(), 1U);
+  EXPECT_TRUE(WaitFor([&] { return FieldOf(Get(path), "status") == "completed"; }));
+}
+TEST_F(ServerTest, BatchLimitsAndShutdown) {
+  Stop();
+  api::ServerOptions options;
+  options.max_batches = 1;
+  options.max_batch_items = 1;
+  backend_.release.store(false);
+  Start(options);
+  std::string line =
+      R"({"custom_id":"a","method":"POST","url":"/v1/chat/completions","body":{"model":"alpha","messages":[{"role":"user","content":"block"}]}})";
+  EXPECT_THAT(BatchPost(FieldOf(Upload(line + "\n" + line, "batch"), "id")),
+              StartsWith("HTTP/1.1 413"));
+  auto input = FieldOf(Upload(line, "batch"), "id");
+  ASSERT_THAT(BatchPost(input), StartsWith("HTTP/1.1 200"));
+  WaitStarted();
+  EXPECT_THAT(BatchPost(input), StartsWith("HTTP/1.1 507"));
+  Stop();
+  EXPECT_TRUE(returned_.load());
+  EXPECT_EQ(server_->response_bytes(), 0U);
+}
+TEST_F(ServerTest, BatchOtherEndpoints) {
+  for (auto endpoint : {"/v1/responses", "/v1/embeddings"}) {
+    auto body = std::string_view(endpoint) == "/v1/responses"
+                    ? R"({"model":"alpha","input":"hi"})"
+                    : R"({"model":"emb-gemma2","input":"hi"})";
+    auto line =
+        std::format(R"({{"custom_id":"a","method":"POST","url":"{}","body":{}}})", endpoint, body);
+    auto path =
+        "/v1/batches/" + FieldOf(BatchPost(FieldOf(Upload(line, "batch"), "id"), endpoint), "id");
+    ASSERT_TRUE(WaitFor([&] { return FieldOf(Get(path), "status") == "completed"; }));
+    EXPECT_THAT(Get(path), HasSubstr(R"("completed":1)")) << Get(path);
+  }
+}
+TEST_F(ServerTest, BatchCancellation) {
+  auto input = FieldOf(
+      Upload(
+          R"({"custom_id":"a","method":"POST","url":"/v1/chat/completions","body":{"model":"alpha","messages":[{"role":"user","content":"block"}]}})",
+          "batch"),
+      "id");
+  auto path = "/v1/batches/" + FieldOf(BatchPost(input), "id");
+  WaitStarted();
+  auto queued = "/v1/batches/" + FieldOf(BatchPost(input), "id");
+  EXPECT_THAT(Exchange(PostPath(queued + "/cancel", "{}")), HasSubstr("cancelling"));
+  EXPECT_TRUE(WaitFor([&] { return FieldOf(Get(queued), "status") == "cancelled"; }));
+  EXPECT_FALSE(backend_.cancelled.load());
+  EXPECT_THAT(Exchange(PostPath(path + "/cancel", "{}")), HasSubstr("cancelling"));
+  EXPECT_TRUE(WaitFor(
+      [&] { return backend_.cancelled.load() && FieldOf(Get(path), "status") == "cancelled"; }));
+  EXPECT_THAT(Exchange(Post(Chat("interactive"))), StartsWith("HTTP/1.1 200"));
+}
+TEST_F(ServerTest, SdProgressAndInterrupt) {
+  EXPECT_THAT(Get("/openapi.json"), HasSubstr("/v1/batches/{id}/cancel"));
+  EXPECT_THAT(Get("/sdapi/v1/samplers"), HasSubstr("Default"));
+  EXPECT_THAT(Get("/sdapi/v1/schedulers"), HasSubstr("Automatic"));
+  EXPECT_THAT(Get("/sdapi/v1/progress"), HasSubstr(R"("job_count":0)"));
+  int fd =
+      Connect(PostPath("/sdapi/v1/txt2img", R"({"prompt":"block","steps":10,"batch_size":4})"));
+  ASSERT_TRUE(WaitFor([&] { return Get("/sdapi/v1/progress").contains(R"("progress":0.05)"); }));
+  EXPECT_THAT(Exchange(PostPath("/sdapi/v1/interrupt", "{}")), StartsWith("HTTP/1.1 200"));
+  std::string pending;
+  EXPECT_THAT(ReadResponse(fd, pending), HasSubstr("interrupted"));
+  (void)::close(fd);
+  EXPECT_THAT(Get("/sdapi/v1/progress"), HasSubstr(R"("sampling_step":0)"));
+}
 TEST_F(ServerTest, StableDiffusionWebUiRoutes) {
   // GET /sdapi/v1/sd-models
   const std::string models_raw =
@@ -14180,6 +14584,17 @@ TEST_F(ServerTest, LlmsTxtAndOpenApi31SchemaCoverAllRoutes) {
            "/v1/systemone",
            "/v1/images/generations",
            "/v1/images/edits",
+           "/v1/files",
+           "/v1/files/{id}",
+           "/v1/files/{id}/content",
+           "/v1/batches",
+           "/v1/batches/{id}",
+           "/v1/batches/{id}/cancel",
+           "/sdapi/v1/samplers",
+           "/sdapi/v1/schedulers",
+           "/sdapi/v1/progress",
+           "/sdapi/v1/interrogate",
+           "/sdapi/v1/interrupt",
            "/sdapi/v1/txt2img",
            "/sdapi/v1/img2img",
            "/v1/audio/speech",

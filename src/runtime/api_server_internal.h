@@ -13,6 +13,7 @@
 
 #include "base/surface_versions.h"
 #include "platform/memory_pressure.h"
+#include "runtime/api_files.h"
 #include "runtime/api_fim.h"
 #include "runtime/api_gemini.h"
 #include "runtime/api_responses.h"
@@ -500,6 +501,11 @@ inline std::optional<Route> ClassifyPostRoute(std::string_view path) {
 // socket) and the driver (which produces it). The first fields are fixed
 // when it is made; the rest are under Server::mutex_.
 struct Server::Channel {
+  bool interrogate = false;
+  bool batch = false;
+  int response_status = 0;
+  bool sd_request = false, sd_active = false, interrupted = false;
+  std::uint32_t sd_step = 0, sd_steps = 0;
   bool websocket = false;
   std::optional<std::int64_t> keep_hint;
   std::string requested_model;
@@ -579,6 +585,11 @@ struct Server::Channel {
   // Everything below: with Server::mutex_ held.
   void PutHead(int status, std::string_view type, std::optional<std::size_t> length,
                std::vector<std::string> extra = {}) {
+    response_status = status;
+    if (batch) {
+      head_sent = true;
+      return;
+    }
     if (websocket) {
       head_sent = true;
       last_out = Clock::now();
@@ -897,6 +908,7 @@ struct Server::HeadReadingGuard {
 
 // A client connection: the I/O thread's alone.
 struct Server::Connection {
+  std::optional<std::string> batch_scope;
   enum class State : std::uint8_t {
     kIdle,    // between requests (or none yet)
     kHead,    // reading a request's head
@@ -987,6 +999,12 @@ struct Server::Connection {
 // A body to parse, on the I/O thread or (kParseOffThreadBytes and longer)
 // the parse thread, and what came of it.
 struct Server::Parse {
+  // File registry work runs serially on the ordinary parser. Only the
+  // completion callback may touch the socket or synthetic connection.
+  std::function<void(Parse&)> local_work, local_done;
+  std::optional<http::Request> local_request;
+  std::string vision_model;
+  FileReader files;
   std::uint64_t connection = 0;
   std::shared_ptr<Channel> channel;
   Route route = Route::kChat;
@@ -1040,14 +1058,17 @@ struct Server::Parse {
   // cannot take the charges now but its driver may grow it (`may_wait`):
   // the caller waits for it and runs the parse again.
   bool Run(RequestMemory& memory, bool may_wait) {
+    const FileScope file_scope(files);
     const chat::PdfCancelScope pdf_cancel(cancelled ? &cancelled : nullptr);
     const chat::PdfCacheScope pdf_cache_scope(&pdf_cache);
     const chat::PdfImageScope pdf_image_scope(takes_images ? &takes_images : nullptr);
     const DefaultModelScope default_model_scope(client_default_model);
     MemoryCharge normalization;
     std::optional<WireRequest> wire;
-    if (channel->websocket || channel->ollama != Ollama::kNone) {
-      auto result = NormalizeWire(body, channel->ollama, memory, normalization);
+    if (channel->interrogate || channel->websocket || channel->ollama != Ollama::kNone) {
+      auto result = channel->interrogate
+                        ? NormalizeInterrogate(body, vision_model, memory, normalization)
+                        : NormalizeWire(body, channel->ollama, memory, normalization);
       if (!result) {
         parsed = std::unexpected(result.error());
         if (parsed.error().code == "request_memory_busy" && may_wait && memory.grows())
@@ -1290,6 +1311,8 @@ class Server::Stream final : public Exchange {
 
   bool Admit(const Admission& admission) override;
   bool Next(Phase phase, std::uint64_t size) override;
+  void ImageWave(std::uint32_t completed, std::uint32_t width) override;
+  std::uint32_t wave_width_ = 1;
   bool Reasoning(std::string_view text) override;
   bool Content(std::string_view text) override;
   bool Content(std::string_view text, std::vector<TokenLogprob>&& scores) override;

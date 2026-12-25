@@ -26,6 +26,7 @@
 #include "chat/tool_calls.h"
 #include "config/node_config.h"
 #include "grammar/schema_validator.h"
+#include "runtime/api_files.h"
 #include "runtime/reasoning_sig.h"
 
 namespace llmp::runtime::api {
@@ -76,6 +77,10 @@ std::expected<chat::ImagePart, Error> ParseInputImage(const json::Value& part,
                    where + ".image_url.detail");
       }
     }
+  }
+  if (auto id = part.find("file_id"); id && !id->is_null()) {
+    if (img && !img->is_null()) return Bad("ambiguous file_id and image_url", where);
+    return FileImage(id->string(), charge, detail);
   }
   if (url_sv.empty()) {
     return Bad(where + ".image_url is required for input_image", where + ".image_url");
@@ -133,6 +138,16 @@ std::expected<chat::Content, Error> ParseMessageContent(const json::Value& conte
           ignored.Add("input[].content[].", key);
         }
       }
+    } else if (ptype == "input_file") {
+      auto id = part.find("file_id");
+      auto data = part.find("file_data"), url = part.find("file_url");
+      if (role != Role::kUser || !id || id->is_null() || (data && !data->is_null()) ||
+          (url && !url->is_null()))
+        return Bad("expected user input_file with file_id", where);
+      auto docs = FileDocument(id->string(), memory, charge);
+      if (!docs) return std::unexpected(docs.error());
+      auto added = AppendDocumentParts(std::move(*docs), parts, memory, charge, "input_file");
+      if (!added) return std::unexpected(added.error());
     } else if (ptype == "input_image") {
       if (role != Role::kUser) {
         return Bad(where + ": input_image is only supported in user messages", where + ".type",
@@ -143,7 +158,7 @@ std::expected<chat::Content, Error> ParseMessageContent(const json::Value& conte
       parts.emplace_back(std::move(*img));
       for (std::size_t k = 0; k < part.size(); ++k) {
         const std::string_view key = part.key(k);
-        if (key != "type" && key != "image_url" && key != "detail") {
+        if (key != "type" && key != "image_url" && key != "file_id" && key != "detail") {
           ignored.Add("input[].content[].", key);
         }
       }

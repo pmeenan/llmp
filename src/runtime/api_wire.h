@@ -13,6 +13,9 @@ struct WireRequest {
   bool literal = false;
   std::optional<std::int64_t> keep_seconds;
 };
+std::expected<WireRequest, Error> NormalizeInterrogate(std::string_view body,
+                                                       std::string_view model,
+                                                       RequestMemory& memory, MemoryCharge& charge);
 std::expected<WireRequest, Error> NormalizeWire(std::string_view body, Ollama mode,
                                                 RequestMemory& memory, MemoryCharge& charge);
 std::string OllamaReply(bool generate, std::string_view model, std::int64_t created,

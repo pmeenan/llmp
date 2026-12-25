@@ -110,10 +110,21 @@ bool Server::Stream::Admit(const Admission& admission) {
   return Check(std::nullopt, 0);
 }
 
+void Server::Stream::ImageWave(std::uint32_t completed, std::uint32_t width) {
+  if (!server_detail::DescribeRoute(pending_.route).is_sd_webui || !pending_.image_gen) return;
+  wave_width_ = width;
+  const std::scoped_lock lock(server_.mutex_);
+  channel_.sd_step = completed * pending_.image_gen->num_inference_steps;
+}
+
 bool Server::Stream::Next(Phase phase, std::uint64_t size) {
   // On the serial path the unit before this one has completed: the
   // `/metrics` snapshot follows it (a cooperative backend's units publish
   // in ServeCooperative).
+  if (phase == Phase::kDecode && server_detail::DescribeRoute(pending_.route).is_sd_webui) {
+    const std::scoped_lock lock(server_.mutex_);
+    channel_.sd_step = std::min(channel_.sd_steps, channel_.sd_step + wave_width_);
+  }
   if (!cooperative_) server_.PublishMetrics();
   return Check(phase, ExpectedSeconds(phase, size, floors_));
 }
@@ -457,7 +468,9 @@ int Server::Stream::End(const std::expected<Completion, Error>& result) {
             MemoryRefusal(*server_.memory_, peak, "serializing the completed response"));
     }
     if (funded) {
-      if (channel_.ollama != Ollama::kNone) {
+      if (channel_.interrogate) {
+        body = std::string(R"({"caption":)") + detail::Quoted(content_) + "}";
+      } else if (channel_.ollama != Ollama::kNone) {
         body = std::expected<std::string, Error>(
             OllamaReply(channel_.ollama == Ollama::kGenerate, channel_.requested_model,
                         channel_.created, content_, reasoning_view.value_or(""), tool_calls_,
@@ -974,7 +987,7 @@ bool Server::Stream::Check(std::optional<Phase> next, double expected) {
   {
     const std::scoped_lock lock(server_.mutex_);
     stopping_ = stopping_ || server_.stopping_;
-    if (stopping_ || channel_.gone || channel_.stalled || channel_.ended) {
+    if (stopping_ || channel_.interrupted || channel_.gone || channel_.stalled || channel_.ended) {
       return false;
     }
   }

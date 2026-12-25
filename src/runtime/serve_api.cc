@@ -773,6 +773,8 @@ int RunService(const config::NodeConfig& config, const config::RuntimeRoles& rol
       for (const std::string& origin : client.cors_allowed_origins) {
         options.hosts.AddCorsOrigin(origin);
       }
+      options.file_spill_dir = config.storage.spill;
+      options.file_retention = std::chrono::hours(config.memory.retention_hours);
       options.video_job_retention = std::chrono::hours(config.memory.retention_hours);
       if (config.memory.spill_budget_gib > 0 && !config.storage.spill.empty()) {
         options.video_job_spill_dir = config.storage.spill / "videos";

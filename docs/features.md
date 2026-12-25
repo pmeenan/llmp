@@ -340,7 +340,8 @@ clients generate images) are in
 | Specialized non-media domains (time-series, tabular, VLA/robotics, molecular) | confirmed | Owner-added 2026-11-30, M3.8: Chronos/TimesFM, TabPFN, OpenVLA/π0, ESM/Boltz over typed array/table/action/structure I/O; D-142 reference floor + GB10 roofline target |
 | Text-to-speech (`/v1/audio/speech`) | confirmed | D-101, M3.5: Breeze-TTS-2 and Kokoro-82M as testbeds (owner, 2026-10-02), and Qwen3-TTS with realtime voice latency as a target (time to first audio measured; one-frame first chunk; owner, 2026-10-09) |
 | MCP media server | confirmed | D-101, M3.5: an optional separate process exposing image and video generation as MCP tools, for coding agents whose built-in image generation cannot point at a local server |
-| Stable Diffusion WebUI routes (`/sdapi/v1/txt2img`, `/img2img`, `/sd-models`, `/options`) | confirmed | D-101, M3.5: for Open WebUI, SillyTavern and LibreChat over the image pipeline |
+| Files and Batches APIs | confirmed | M4.1 B1, D-042. Private process-lifetime uploads, file references across three chat protocols and cancellable background JSONL requests. [Contract](client-api-baseline.md#local-files-batches-and-sd-webui-m41-b1). External acceptance pending. |
+| Stable Diffusion WebUI routes (`/sdapi/v1/txt2img`, `/img2img`, `/sd-models`, `/options`, `/samplers`, `/schedulers`, `/progress`, `/interrupt`, `/interrogate`) | confirmed | D-101, M3.5: for Open WebUI, SillyTavern and LibreChat over the image pipeline |
 | Images in chat responses (OpenRouter `message.images` / `delta.images`) | confirmed | D-101, M3.5: a chat request to an image model returns its image |
 | Speech recognition (`/v1/audio/transcriptions`) | confirmed | D-101, M3.5: on the audio carrier, for Open WebUI's and LibreChat's voice input |
 | Google Gemini API (`generateContent`, streaming, `countTokens`, models) | confirmed | D-101, M5: for Gemini CLI and the google-genai SDKs by base URL; HTTPS off loopback |

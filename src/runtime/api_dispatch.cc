@@ -429,6 +429,7 @@ void Server::Respond(Pending& pending, int status, std::string_view content_type
     const std::scoped_lock lock(mutex_);
     blocked_ = false;
     RemoveRunning(pending.channel);
+    if (channel.ended) return;
     channel.PutHead(status, content_type, body.size());
     channel.body = std::move(body);
     channel.response = std::move(resp_charge);
@@ -703,7 +704,21 @@ void Server::Serve(Pending& pending, int wake_fd, const std::function<bool()>& o
       requests.push_back(&*member->image_gen);
       exchanges.push_back(&streams.back());
     }
+    {
+      const std::scoped_lock lock(mutex_);
+      for (auto* member : members) {
+        if (!member->image_gen) continue;
+        if (server_detail::DescribeRoute(member->route).is_sd_webui) {
+          member->channel->sd_active = true;
+          member->channel->sd_steps = member->image_gen->num_inference_steps * member->image_gen->n;
+        }
+      }
+    }
     auto results = backend_.GenerateImagesBatch(requests, exchanges);
+    {
+      const std::scoped_lock lock(mutex_);
+      for (auto* member : members) member->channel->sd_active = false;
+    }
     for (std::size_t i = 0; i < members.size(); ++i) {
       auto& member = *members[i];
       if (!member.image_gen) continue;
@@ -1524,8 +1539,16 @@ std::expected<void, std::string> Server::ServeCooperative(
   // for it hold their models' slots (their continuations), which no fresh
   // request of theirs may take.
   const auto look_as = [&](const auto& models) {
+    // The single outstanding batch item never competes with a live cohort.
+    // Keep the observed FIFO prefix identical to the one admission pops.
+    auto end = queue_.end();
+    auto batch = std::ranges::find_if(queue_, [](const Pending& p) { return p.channel->batch; });
+    if (batch != end) {
+      end = std::stable_partition(batch, end, [](const Pending& p) { return !p.channel->batch; });
+    }
     return Policy::Look(
-        queue_, models, [](const Pending& p) -> std::string_view { return p.request.model; },
+        std::ranges::subrange(queue_.begin(), end), models,
+        [](const Pending& p) -> std::string_view { return p.request.model; },
         [&](const Pending& head) {
           if (!server_detail::DescribeRoute(head.route).cooperative) {
             return false;
@@ -2071,6 +2094,12 @@ std::expected<void, std::string> Server::Run(int wake_fd, const std::function<bo
         if (stopping_ || queue_.empty()) {
           break;
         }
+        if (queue_.front().channel->batch) {
+          auto foreground = std::ranges::find_if(
+              queue_, [](const Pending& p) { return !p.request.background_priority; });
+          if (foreground != queue_.end())
+            std::rotate(queue_.begin(), foreground, std::next(foreground));
+        }
         next.emplace(std::move(queue_.front()));
         next->channel->queued = false;
         if (auto& group = next->channel->candidates) group->started = true;
@@ -2163,6 +2192,8 @@ std::expected<void, std::string> Server::Run(int wake_fd, const std::function<bo
     }
   }
   pdf_parsers_.clear();
+  batch_connection_.reset();
+  local_.reset();
   return result;
 }
 
