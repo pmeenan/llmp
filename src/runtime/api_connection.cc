@@ -104,8 +104,25 @@ bool ConstantTimeKeyValid(std::string_view candidate, std::span<const std::strin
   return matched;
 }
 
+std::optional<std::string_view> Protocol(const http::Request& request, std::string_view prefix,
+                                         bool exact = false) {
+  for (const auto& h : request.headers) {
+    if (h.name != "sec-websocket-protocol") continue;
+    std::string_view list = h.value;
+    while (!list.empty()) {
+      const auto comma = list.find(',');
+      const auto token = TrimOws(list.substr(0, comma));
+      if (exact ? token == prefix : token.starts_with(prefix)) return token.substr(prefix.size());
+      if (comma == list.npos) break;
+      list.remove_prefix(comma + 1);
+    }
+  }
+  return {};
+}
 std::optional<std::string_view> ExtractBearerToken(const http::Request& request) {
   const std::string* auth = request.Find("authorization");
+  if (auth == nullptr && request.path == "/v1/realtime" && request.method == "GET")
+    return Protocol(request, "openai-insecure-api-key.");
   if (auth == nullptr) return std::nullopt;
   std::string_view sv = TrimOws(*auth);
   if (sv.size() <= 7) return std::string_view{};
@@ -523,6 +540,7 @@ std::string ResolveConfiguredModelAlias(std::string_view name,
 
 bool ModelCompatibleWithRoute(const ModelInfo& m, Route route, bool translate = false) {
   switch (route) {
+    case Route::kRealtime:
     case Route::kChat:
     case Route::kChatImage:
     case Route::kCompletion:
@@ -567,6 +585,7 @@ std::string_view DefaultModelForRoute(std::span<const ModelInfo> models, Route r
   while (!models.empty() && !models.back().fast_base.empty())
     models = models.first(models.size() - 1);
   switch (route) {
+    case Route::kRealtime:
     case Route::kChat:
     case Route::kChatImage:
     case Route::kCompletion:
@@ -1704,7 +1723,19 @@ void Server::Flush(Connection& c) {
           // Frame one block only after the previous socket write drains.
           // The channel retains the waveform and its charge until disconnect or completion.
           auto& ch = *c.channel;
-          if (ch.out.empty() && !ch.ended && ch.audio_offset < ch.audio.size()) {
+          if (ch.realtime && ch.out.empty() && !ch.ended && !ch.realtime->terminal.empty()) {
+            auto& turn = *ch.realtime;
+            if (ch.audio_offset < ch.audio.size()) {
+              auto chunk = std::span<const std::uint8_t>(ch.audio).subspan(ch.audio_offset);
+              chunk = chunk.first(std::min<std::size_t>(chunk.size(), 12000));
+              ch.PutBody(turn.AudioDelta(chunk));
+              ch.audio_offset += chunk.size();
+            } else {
+              for (const auto& event : turn.terminal) ch.PutBody(event);
+              ch.PutEnd();
+            }
+            ch.unread.Force(*memory_, ch.out.capacity());
+          } else if (ch.out.empty() && !ch.ended && ch.audio_offset < ch.audio.size()) {
             const auto n = std::min<std::size_t>(16384, ch.audio.size() - ch.audio_offset);
             ch.PutBody({reinterpret_cast<const char*>(ch.audio.data() + ch.audio_offset), n});
             ch.audio_offset += n;
@@ -1743,9 +1774,35 @@ void Server::Flush(Connection& c) {
         Drop(c);
         return;
       }
+      if (!c.wbuf_size() && c.ws && c.ws->realtime && !c.ws->realtime->events.empty()) {
+        c.wbuf.swap(c.ws->realtime->events);
+        c.response = std::move(c.ws->realtime->events_charge);
+        c.progress_at = Clock::now();
+        continue;
+      }
       if (c.wbuf_size() == 0) {
         if (c.channel && ended && c.state == Connection::State::kBusy) {
-          c.channel.reset();
+          if (auto* turn = c.channel->realtime.get()) {
+            auto& rt = *c.ws->realtime;
+            for (auto& item : turn->history) rt.history.push_back(std::move(item));
+            bool failed_asr = turn->transcription && turn->history.empty();
+            c.channel.reset();
+            if (!draining_ && !c.close_after && !rt.deferred.empty()) {
+              auto deferred = std::exchange(rt.deferred, {});
+              auto charge = std::move(rt.deferred_charge);
+              auto create = std::exchange(rt.pending_create, std::nullopt);
+              c.state = Connection::State::kIdle;
+              c.idle_by = Clock::now() + options_.idle_timeout;
+              for (std::size_t i = 0; i < deferred.size(); ++i) {
+                if (failed_asr && create == i) continue;
+                auto& input = deferred[i];
+                RealtimeInput(c, input);
+                if (c.dead || c.ws->closing) return;
+              }
+              continue;
+            }
+          } else
+            c.channel.reset();
           if (keep_alive && !c.close_after && !draining_) {
             c.state = Connection::State::kIdle;
             if (!c.ws) {
@@ -1915,6 +1972,14 @@ void Server::SocketInput(Connection& c, std::string_view input) {
     ws.fragmented = !final;
     if (!final) continue;
     if (base::json::FirstInvalidUtf8(payload)) return close(1007);
+    if (ws.realtime) {
+      std::string body;
+      body.swap(payload);
+      auto charge = std::move(c.body);
+      RealtimeInput(c, body);
+      if (!c.dead && !ws.closing) Flush(c);
+      continue;
+    }
     if (c.channel) return close(1008);
     auto request = ws.request;
     request.body_bytes = payload.size();
@@ -2113,7 +2178,8 @@ void Server::OnReadable(Connection& c) {
         }
         return;
       }
-      if (c.request.path == "/v1/responses" && c.request.method == "GET") {
+      if ((c.request.path == "/v1/responses" || c.request.path == "/v1/realtime") &&
+          c.request.method == "GET") {
         c.head_reading.Reset();
         c.ws = std::make_unique<Connection::Socket>();
         auto& req = c.ws->request;
@@ -2123,9 +2189,37 @@ void Server::OnReadable(Connection& c) {
             "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: "
             "Upgrade\r\nSec-WebSocket-Accept: " +
             WebSocketAccept(*req.Find("sec-websocket-key")) + "\r\n\r\n";
-        req.method = "POST";
-        std::erase_if(req.headers, [](const auto& h) { return h.name == "content-type"; });
-        req.headers.push_back({"content-type", "application/json"});
+        if (req.path == "/v1/realtime") {
+          if (Protocol(req, "realtime", true))
+            c.wbuf.insert(c.wbuf.size() - 2, "Sec-WebSocket-Protocol: realtime\r\n");
+          auto& rt = *(c.ws->realtime = std::make_unique<RealtimeSession>());
+          rt.id = "sess_" + RequestId().substr(9);
+          rt.beta = Protocol(req, "openai-beta.realtime-v1", true).has_value();
+          auto control = ControlHeadersOf(req);
+          rt.retain = control->retain.value_or(RetainMode::kRetain);
+          rt.background = control->background.value_or(false);
+          rt.model = UrlDecodeBasic(*QueryParam(req.target, "model"));
+          if (rt.model == "default" && options_.default_model.empty() &&
+              !options_.model_aliases.contains("default") &&
+              std::ranges::find(*catalog_, "default", &ModelInfo::name) == catalog_->end())
+            rt.model = EffectiveDefaultModel(*catalog_, {}, options_.model_aliases);
+          rt.principal = PrincipalScope(req);
+          rt.asr = DefaultModelForRoute(*catalog_, Route::kAudioTranscription);
+          for (const auto& model : *catalog_) {
+            if (!model.speech || model.speech_sample_rate != 24000 || model.speech_voices.empty())
+              continue;
+            rt.tts = model.name;
+            rt.settings.voice = model.speech_voices.front();
+            rt.settings.modalities = R"(["text","audio"])";
+            break;
+          }
+          c.wbuf += WebSocketFrame(1, rt.SessionEvent("session.created"));
+          req = {};  // No credential or upgrade headers in retained session state.
+        } else {
+          req.method = "POST";
+          std::erase_if(req.headers, [](const auto& h) { return h.name == "content-type"; });
+          req.headers.push_back({"content-type", "application/json"});
+        }
         c.state = State::kIdle;
         c.idle_by = Clock::now() + options_.idle_timeout;
         c.progress_at = Clock::now();
@@ -2483,11 +2577,26 @@ std::optional<Server::HeadRefusal> Server::Screen(const Connection& c,
       }
     }
   }
-  if (request.path == "/v1/responses" && request.method == "GET") {
+  if (request.path == "/v1/realtime" && request.method != "GET")
+    return refuse(Refusal(405, "GET required"), {"Allow: GET"});
+  if ((request.path == "/v1/responses" || request.path == "/v1/realtime") &&
+      request.method == "GET") {
     const auto header = [&](std::string_view name) -> std::string_view {
       if (CountHeader(request, name) != 1) return {};
       return *request.Find(name);
     };
+    if (request.path == "/v1/realtime") {
+      Parse resolver;
+      resolver.catalog = catalog_;
+      resolver.model_aliases = options_.model_aliases;
+      resolver.client_default_model =
+          EffectiveDefaultModel(*catalog_, options_.default_model, options_.model_aliases);
+      auto model = UrlDecodeBasic(QueryParam(request.target, "model").value_or(""));
+      if (model.empty()) return refuse(Refusal(400, "model is required"));
+      auto selected = std::ranges::find(*catalog_, resolver.ResolveModel(model), &ModelInfo::name);
+      if (selected == catalog_->end() || !selected->chat)
+        return refuse(Refusal(404, "unknown chat model", "model_not_found"));
+    }
     if (request.Find("sec-websocket-version") && header("sec-websocket-version") != "13")
       return refuse(Refusal(426, "unsupported WebSocket version"), {"Sec-WebSocket-Version: 13"});
     if (request.http10 || request.body_bytes || !request.KeepAlive() ||

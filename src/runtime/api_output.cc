@@ -1060,6 +1060,7 @@ std::string DiscoveryJson(const DiscoveryInfo& info, const std::vector<ModelInfo
       "POST /api/generate",
       "POST /api/embed",
       "GET /v1/responses",
+      "GET /v1/realtime",
       "POST /api/show",
       "GET /llmp/v1/discovery",
       "POST /llmp/v1/continuations/close",

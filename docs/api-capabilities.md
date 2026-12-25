@@ -10,7 +10,7 @@ availability in M6a), targeted continuation close (M6) and download/warm jobs;
 D-042 accepted text resources, images and audio files, an optional MCP
 management adapter, application permissions, priorities, queue waits,
 cancellation and progress events, and later embeddings. Ollama registry and
-other management compatibility and live audio/video are deferred behind concrete triggers (plan.md). D-045 settles the
+other management compatibility and live video are deferred behind concrete triggers (plan.md). D-045 settles the
 front-door listener, auth and CORS defaults, the `keep_alive` mapping and the
 Ollama liveness/version routes. The [vLLM assessment](vllm-api-assessment.md)
 and the [OpenRouter assessment](openrouter-api-assessment.md) are separate.
@@ -268,7 +268,10 @@ M4.1 B1 adds [principal-scoped files and background batches](client-api-baseline
 plus SD WebUI progress, interruption, sampler and scheduler discovery,
 and vision captioning. Cooperative dispatch can yield to interactive work.
 Serial backends finish the current unit before switching.
-Live audio/video remains deferred until concrete
+M4.1 C2 adds `WS /v1/realtime` with manual PCM16 commits, transcription,
+chat and speech synthesis, tool calls and barge-in. Voice activity detection,
+native speech-to-speech, Wyoming and live Voice client acceptance remain open.
+Live video remains deferred until concrete
 workloads establish their requirements; earliest M9 planning, not automatic M9
 obligations. All accepted scope still needs execution evidence.
 

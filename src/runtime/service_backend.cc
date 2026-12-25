@@ -157,6 +157,8 @@ std::vector<api::ModelInfo> NodeBackend::Models() const {
       const auto* speech = m != nullptr ? dynamic_cast<const EngineSpeech*>(m) : nullptr;
       info.speech = speech != nullptr && speech->serves();
       if (speech != nullptr && speech->serves()) {
+        info.speech_voices = speech->speakers();
+        info.speech_sample_rate = speech->sample_rate();
         info.max_slots =
             static_cast<std::uint32_t>(std::max<std::size_t>(speech->batch_capacity(), 1));
       }

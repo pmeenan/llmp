@@ -83,7 +83,7 @@ bool Server::Stream::Admit(const Admission& admission) {
     const std::scoped_lock lock(server_.mutex_);
     channel_.continuation = *admission.continuation;
   }
-  if (pending_.request.stream) {
+  if (pending_.request.stream && !channel_.realtime) {
     const std::scoped_lock lock(server_.mutex_);
     if (!channel_.gone && !channel_.stalled && !channel_.ended) {
       if (pending_.route == Route::kMessages) {
@@ -981,8 +981,9 @@ bool Server::Stream::Backpressure() {
   if (yielding_) {
     return false;
   }
-  if (cooperative_ || (!pending_.request.stream &&
-                       !(pending_.audio_transcription && pending_.audio_transcription->stream))) {
+  if (channel_.realtime || cooperative_ ||
+      (!pending_.request.stream &&
+       !(pending_.audio_transcription && pending_.audio_transcription->stream))) {
     return true;
   }
   {

@@ -956,6 +956,7 @@ enum class Route : std::uint8_t {
   kGeminiCountTokens,
   kFimCompletions,
   kInfill,
+  kRealtime,
 };
 
 class Server {
@@ -1138,6 +1139,8 @@ class Server {
   void OnEvent(Connection& c, std::uint32_t events);
   void OnReadable(Connection& c);
   void CloseSocket(Connection& c, unsigned code = 1001, std::string_view echo = {});
+  void RealtimeInput(Connection& c, std::string_view input);
+  void ServeRealtime(Pending& pending, Stream& stream);
   void SocketInput(Connection& c, std::string_view input);
   void CancelChannel(Connection& c);
   void OnRequest(Connection& c, http::Request request);

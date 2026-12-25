@@ -106,6 +106,7 @@ llmpalooza requirements informed by the linked protocol references.
 | `GET /llmp/v1/archive`, `GET /llmp/v1/archive/{repo...}` | Added in M3.11 Wave 5 (optional-auth): checkpoint archive discovery (returns `200 OK` with `"available":false` when unset or unmounted). |
 | `GET /v1/models`, `GET /v1/models/{id}` | List of configured, supported model IDs, including unloaded models, in the OpenAI shape by default and in the Anthropic list shape (from M3.5, with Messages, [plan](plan.md)) when the request carries `anthropic-version` or `x-api-key`. Claude Code's opt-in discovery sends `x-api-key` only when an API key or helper is configured and a bare bearer `Authorization` otherwise; both shapes carry `data[].id`, `display_name` and `description`, which is all Claude Code reads, so a missed discriminator cannot break discovery. Answered from the catalog with no I/O and no redirect, inside Claude Code's 3 s bound. Entries carry `display_name` and `description` naming the actual model behind an alias. Listing does not load weights or promise admission. Entries carry the D-046 OpenRouter metadata fields (`context_length`, `architecture`, `top_provider.max_completion_tokens`, `supported_parameters`, `default_parameters`, `per_request_limits`, `hugging_face_id`) plus M3.11 Wave 5 enrichments (`default`, `aliases`, `format`, `max_slots`, `capabilities` with `modalities`/`streaming`/`tools`/`reasoning`/`json_schema`/`vision`/`audio`/`fim`/`decision_layouts`/`endpoints`, `source_repo`, and `huggingface_url`) with values from the artifact, configured limits and the implemented profile only; pricing and uptime are omitted. Passing `"model": "default"` (or omitting `model`) on inference routes resolves to `client.default_model`, or falls back to the first compatible installed model, subject to the [retrieval and moderation rules](#retrieval-and-moderation-m41-b2). |
 | `POST /v1/chat/completions` | Text conversations, `file` parts with inline `file_data` or a local `file_id` in user messages: plain text (DocIn-1) or a PDF read page by page from its text layer (DocIn-2b; encrypted PDFs and image-only PDFs on a model without images refuse with `400`) and, for a model that takes images, each page also drawn as an image after its text (DocIn-2c), function tools and tool results (on M3's chat route from M3.5, [plan](plan.md); M5 re-verifies them in acceptance case 2), JSON responses and SSE streaming. Image, audio and video content parts arrive on M3's chat route in M3.5 (D-101) and carry over. |
+| `WS /v1/realtime?model=<chat-model>` | Stateful Realtime JSON events, manual turns, tool calls and optional composed audio. |
 | `POST /v1/responses` | Text input/history, instructions, function calls/results, JSON responses and SSE streaming; stateless full-history operation. `input_image` parts for models validated for images (D-101). |
 | `POST /v1/messages` | On the runtime from M3.5 with the Claude Code profile ([plan](plan.md)); M5 re-verifies it. Messages accepts text and system blocks, tools and results, JSON responses and SSE streaming. Plain-text `document` blocks use `text`, `base64` or `content` sources (DocIn-1). A `base64` PDF yields one framed document per page (DocIn-2b), including the page image for vision models (DocIn-2c). Local `file` sources accept a `file_id` for documents and images. Encrypted PDFs, image-only PDFs on models without vision and `url` sources return 400. Honor supported version semantics and handle the beta query independently of routing. `image` blocks for models validated for images (D-101). |
 | `POST /tokenize`, `POST /detokenize` | Inspect chat or literal prompts and decode token IDs using the selected model. |
@@ -268,6 +269,37 @@ terminal event before sending the next turn and supply full history each
 time. The HTTP body limit applies across fragments. Closing cancels active work.
 An idle socket gets a Ping halfway through the idle timeout. A Pong or other
 traffic renews the timeout. Idle expiry, eviction and drain send Close 1001.
+
+On `GET /v1/realtime?model=<chat-model>` the same upgrade and browser
+checks apply. Use Bearer auth or offer `realtime` and
+`openai-insecure-api-key.<key>` as subprotocols. Only `realtime` is echoed.
+By default, deltas and completions use the GA names
+`response.output_text.delta` / `.done`, `response.output_audio.delta` / `.done`
+and `response.output_audio_transcript.delta` / `.done`. Offering
+`openai-beta.realtime-v1` selects `response.text`, `response.audio` and
+`response.audio_transcript` with the same suffixes. Both modes emit
+`conversation.item.created` and `response.content_part.added` / `.done`.
+The server sends `session.created`. Use `session.update` to select text
+or audio, instructions, voice, function tools and sampling settings.
+Only manual turns (`turn_detection: null`) and mono 24 kHz PCM16 are supported.
+Add text or function results with `conversation.item.create`. For speech,
+append base64 chunks with `input_audio_buffer.append` (at most 16 MiB
+decoded in total, also bounded by the body and request memory limits).
+Clear or commit the buffer. One `response.create` may follow a commit immediately.
+It runs after `conversation.item.input_audio_transcription.completed`.
+The server uses the first transcription model and the first 24 kHz speech
+model with named voices. Its first voice is the default. Other registrations
+start in text mode when no compatible voice is available.
+Speech synthesis starts after text generation and returns PCM in chunks.
+Without the corresponding backend the socket reports
+`audio_transcription_unavailable` or `audio_output_unavailable`.
+A second create during generation gets an error. `response.cancel` interrupts
+the active turn and leaves the connection available after `response.done`.
+Cancellation keeps partial assistant text. Items added during a turn follow
+it in history. Use `conversation.item.delete` to remove an item or
+`conversation.item.truncate` with `content_index: 0` and `audio_end_ms` to
+shorten assistant audio. Truncation clears its transcript because the
+synthesizer supplies no word timings. History lasts until disconnect.
 
 Ollama `POST /api/chat` and `POST /api/generate` stream NDJSON by default.
 Use `stream: false` for one JSON object. Both accept sampling `options`,

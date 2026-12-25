@@ -480,6 +480,13 @@ void Server::Serve(Pending& pending, int wake_fd, const std::function<bool()>& o
     return;
   }
   Recovered(recovered);
+  if (channel.realtime) {
+    Stream stream(*this, pending, wake_fd, on_wake, started);
+    ServeRealtime(pending, stream);
+    backend_.AfterResponse();
+    Progress(Phase::kIdle, 0);
+    return;
+  }
   if (pending.route == Route::kCountTokens || pending.route == Route::kGeminiCountTokens) {
     auto tokens = backend_.CountTokens(pending.request);
     const int status = tokens ? 200 : tokens.error().status;
@@ -1287,8 +1294,8 @@ bool Server::WaitersLocked() const {
 }
 
 bool Server::YieldDueLocked(const Channel& channel, Clock::time_point now) const {
-  return blocked_ && WaitersLocked() && channel.paused && !channel.gone && !channel.stalled &&
-         now - channel.paused_at >= options_.yield_after;
+  return !channel.realtime && blocked_ && WaitersLocked() && channel.paused && !channel.gone &&
+         !channel.stalled && now - channel.paused_at >= options_.yield_after;
 }
 
 void Server::Requeue(Pending& pending, Stream& stream, std::shared_ptr<Yielded> yielded) {

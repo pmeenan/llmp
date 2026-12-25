@@ -248,7 +248,7 @@ struct RouteDescriptor {
   bool is_image_edit;
 };
 
-inline constexpr std::array<RouteDescriptor, 24> kRouteDescriptors = {{
+inline constexpr std::array<RouteDescriptor, 25> kRouteDescriptors = {{
     {.route = Route::kChat,
      .id_prefix = "chatcmpl-",
      .stream_route = StreamRoute::kChatCompletions,
@@ -466,6 +466,8 @@ inline constexpr std::array<RouteDescriptor, 24> kRouteDescriptors = {{
      .allows_stream = true,
      .is_sd_webui = false,
      .is_image_edit = false},
+    {Route::kRealtime, "resp_", StreamRoute::kChatCompletions, false, true, true, true, false,
+     false},
 }};
 
 static_assert(
@@ -519,10 +521,50 @@ inline std::optional<Route> ClassifyPostRoute(std::string_view path) {
 }  // namespace server_detail
 // ---------------------------------------------------------------- Channel
 
+struct RealtimeSettings {
+  std::string modalities = R"(["text"])", instructions, voice, tools = "[]", choice = R"("auto")",
+              temperature = "0.8", limit = R"("inf")";
+  bool Audio() const { return modalities.contains("\"audio\""); }
+  std::string Json() const;
+  std::string Chat(std::string_view model, std::string_view history) const;
+};
+struct RealtimeItem {
+  // A generated turn stores quoted text and individual function calls so
+  // deleting one item preserves the others in the same assistant message.
+  std::string id, message, call, result, response;
+  std::size_t audio_bytes = 0;
+  MemoryCharge charge;
+};
+struct RealtimeSession {
+  std::vector<RealtimeItem> history;
+  std::vector<std::string> deferred;
+  MemoryCharge deferred_charge;
+  std::optional<std::size_t> pending_create;
+  bool beta = false, background = false;
+  RetainMode retain = RetainMode::kRetain;
+  std::string History() const;
+  std::string SessionEvent(std::string_view type) const;
+  RealtimeSettings settings;
+  std::string id, model, principal, asr, tts, events;
+  std::vector<std::uint8_t> pcm;
+  MemoryCharge audio_charge, settings_charge, events_charge;
+};
+struct RealtimeTurn {
+  std::string tts, voice, audio_part, partial, partial_id;
+  bool beta = false;
+  std::vector<RealtimeItem> history;
+  std::vector<std::string> terminal;
+  std::optional<AudioTranscriptionRequest> transcription;
+  MemoryCharge partial_charge, terminal_charge;
+  std::string AudioDelta(std::span<const std::uint8_t> bytes) const;
+  std::string ErrorEvent(const Error& error) const;
+  std::string Failed(std::string_view id) const;
+};
 // One request's response, shared by the I/O thread (which writes it to the
 // socket) and the driver (which produces it). The first fields are fixed
 // when it is made; the rest are under Server::mutex_.
 struct Server::Channel {
+  std::unique_ptr<RealtimeTurn> realtime;
   bool interrogate = false;
   bool batch = false;
   int response_status = 0;
@@ -767,7 +809,10 @@ struct Server::Channel {
     if (ended) {
       return;
     }
-    if (!head_sent) {
+    if (realtime) {
+      PutBody(realtime->ErrorEvent(error));
+      if (!realtime->transcription) PutBody(realtime->Failed(id));
+    } else if (!head_sent) {
       const std::string json =
           websocket
               ? R"({"type":"error","error":{"message":)" + detail::Quoted(error.message) +
@@ -961,6 +1006,7 @@ struct Server::Connection {
   std::string in;
   struct Socket {
     http::Request request;
+    std::unique_ptr<RealtimeSession> realtime;
     std::string header, control, reply, deferred;
     bool ping_sent = false;
     std::size_t length = 0, received = 0;
@@ -1273,6 +1319,7 @@ struct Server::Parse {
         parsed = ParseResponsesRequest(input, &memory, principal_scope, resolve);
         break;
       }
+      case Route::kRealtime:
       case Route::kChat:
       case Route::kChatImage: {
         parsed = ParseChatRequest(input, &memory, principal_scope, resolve);

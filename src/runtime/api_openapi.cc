@@ -422,9 +422,9 @@ std::string ModelCapabilitiesJson(const ModelInfo& m) {
   }
   std::vector<std::string> endpoints;
   if (m.chat) {
-    endpoints = {"/api/chat",       "/api/generate", "/v1/chat/completions",
-                 "/v1/responses",   "/v1/messages",  "/v1/messages/count_tokens",
-                 "/v1/completions", "/tokenize",     "/detokenize"};
+    endpoints = {"/api/chat",    "/api/generate", "/v1/chat/completions",      "/v1/responses",
+                 "/v1/realtime", "/v1/messages",  "/v1/messages/count_tokens", "/v1/completions",
+                 "/tokenize",    "/detokenize"};
     if (m.vision) endpoints.emplace_back("/sdapi/v1/interrogate");
     if (m.fim) {
       endpoints.emplace_back("/v1/fim/completions");
@@ -1211,7 +1211,7 @@ std::string RootDiscoveryJson(std::string_view base_url, std::string_view versio
       R"json("skill":"/llmp/v1/skill.md","models":"/v1/models","llmp_models":"/llmp/v1/models",)json"
       R"json("catalog":"/llmp/v1/catalog","archive":"/llmp/v1/archive",)json"
       R"json("mcp_server_card":"/.well-known/mcp/server-card.json","mcp":"/mcp",)json"
-      R"json("chat_completions":"/v1/chat/completions","responses":"/v1/responses",)json"
+      R"json("chat_completions":"/v1/chat/completions","responses":"/v1/responses","realtime":"/v1/realtime",)json"
       R"json("files":"/v1/files","batches":"/v1/batches","sd_progress":"/sdapi/v1/progress",)json"
       R"json("sd_interrupt":"/sdapi/v1/interrupt","sd_interrogate":"/sdapi/v1/interrogate",)json"
       R"json("sd_samplers":"/sdapi/v1/samplers","sd_schedulers":"/sdapi/v1/schedulers",)json"
@@ -1528,6 +1528,11 @@ std::string OpenApiJson(std::string_view base_url, std::string_view version, boo
       first, "/v1/chat/completions",
       std::format(
           R"json({{"post":{{"summary":"OpenAI Chat Completions"{},"requestBody":{{"required":true,"content":{{"application/json":{{"schema":{{"$ref":"#/components/schemas/ChatCompletionRequest"}}}}}}}},"responses":{{"200":{{"description":"Completion or SSE stream"}},"404":{{"description":"Model not found"}}}}}}}})json",
+          sec_clause));
+  add_op(
+      first, "/v1/realtime",
+      std::format(
+          R"json({{"get":{{"summary":"Realtime WebSocket session"{},"parameters":[{{"name":"model","in":"query","required":true,"schema":{{"type":"string"}}}}],"responses":{{"101":{{"description":"Realtime JSON events as text frames"}}}}}}}})json",
           sec_clause));
   add_op(
       first, "/v1/responses",

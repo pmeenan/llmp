@@ -11,6 +11,9 @@ stays at 0.x, where a minor release may break compatibility, until 1.0
 
 ## [Unreleased]
 
+Inference v1 adds `WS /v1/realtime` for stateful text and function calls,
+manual audio turns with configured ASR and TTS, and barge-in cancellation.
+
 Inference v1 adds chunked WAV/PCM speech, playback speed, transcription SSE,
 backend-supplied timestamps and a capability-gated multipart route for English translation at
 `POST /v1/audio/translations` (minor release).

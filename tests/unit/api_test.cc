@@ -3294,6 +3294,7 @@ struct FakeRetention {
 
 class FakeBackend final : public api::Backend {
  public:
+  std::atomic<bool> saw_partial{false}, saw_no_retain{false};
   std::atomic<bool> saw_background{false}, recalled{false};
   rt::FitMemo file_memo;
   // The node's diagnostics (M6 D1): the query asked last and the priorities
@@ -3384,6 +3385,8 @@ class FakeBackend final : public api::Backend {
              .description = "A fast test model",
              .audio = true,
              .speech = true,
+             .speech_voices = {"af_heart"},
+             .speech_sample_rate = 24000,
              .decision = true},
             {.name = "image",
              .chat = false,
@@ -3496,6 +3499,10 @@ class FakeBackend final : public api::Backend {
                  request.reasoning_effort, request.thinking_budget_tokens};
     }
     if (request.background_priority) saw_background = true;
+    if (request.retain == llmp::runtime::RetainMode::kNoRetain) saw_no_retain = true;
+    for (const auto& m : request.messages)
+      if (m.role == api::Role::kAssistant && !m.content.parts() && m.content.text() == "partial")
+        saw_partial = true;
     if (custom_models && !custom_models->empty() && custom_models->front().vision &&
         !request.messages.empty() && request.messages.front().content.parts()) {
       llmp::chat::Conversation conv;
@@ -3562,7 +3569,8 @@ class FakeBackend final : public api::Backend {
                                         .param = {},
                                         .code = {}});
     }
-    if (text == "block" || text == "blocknext") {
+    if (text == "realtime-block") (void)exchange.Content("partial");
+    if (text == "block" || text == "blocknext" || text == "realtime-block") {
       started.store(true);
       while (!release.load()) {
         // "blocknext": each poll a decode unit (Next), as a serial decode's.
@@ -3617,12 +3625,21 @@ class FakeBackend final : public api::Backend {
       }
       std::this_thread::sleep_for(std::chrono::seconds(1));
     }
-    if (text == "remember") {
+    if (text == "rt-limit" && request.max_tokens == 1) {
+      (void)exchange.Content("one");
+      return api::Completion{.completion_tokens = 1, .cached_tokens = 0, .stopped = false};
+    }
+    if (text == "remember" || text == "rt-tool") {
       // A vision request's new images' fits, remembered by the route under
       // the reply it delivered (P3a-3c; runtime::FitMemo).
       (void)exchange.Content("Hel");
       (void)exchange.Content("lo");
       (void)exchange.ToolCall({.id = {}, .name = "read", .input_json = R"({"filePath":"a"})"});
+      if (text == "rt-tool") {
+        started = true;
+        while (!release.load() && exchange.Continue())
+          std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      }
       api::Completion done{.completion_tokens = 3, .cached_tokens = 0, .stopped = true};
       done.remember_fits = [this](const std::array<std::uint8_t, 32>& reply,
                                   const std::shared_ptr<llmp::runtime::RequestMemory>& pool) {
@@ -4064,8 +4081,18 @@ class FakeBackend final : public api::Backend {
 
   std::expected<std::vector<std::uint8_t>, api::Error> SynthesizeSpeech(
       const api::AudioSpeechRequest& request, api::Exchange& exchange) override {
-    (void)exchange;
     ++synthesize_speech_calls;
+    if (request.input.starts_with("rt-") && request.voice != "af_heart")
+      return std::unexpected(api::Error{.status = 400,
+                                        .type = "invalid_request_error",
+                                        .message = "unknown voice",
+                                        .param = {},
+                                        .code = {}});
+    if (request.input == "realtime-tts-block") {
+      while (!release.load() && exchange.Continue())
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      cancelled.store(!release.load());
+    }
     if (request.model == "fail") {
       return std::unexpected(api::Error{.status = 500,
                                         .type = "server_error",
@@ -4073,7 +4100,8 @@ class FakeBackend final : public api::Backend {
                                         .param = {},
                                         .code = {}});
     }
-    return std::vector<std::uint8_t>(request.input == "pour"     ? 16U * 1024 * 1024
+    return std::vector<std::uint8_t>((request.input == "pour" || request.input == "rt-pour")
+                                         ? 16U * 1024 * 1024
                                      : request.input == "blocks" ? 32774U
                                                                  : 64U,
                                      0x42);
@@ -5284,6 +5312,336 @@ std::string ReadFrame(int fd, unsigned op) {
     n = static_cast<unsigned char>(ext[0]) * 256U + static_cast<unsigned char>(ext[1]);
   }
   return read(n);
+}
+
+std::string RealtimeHandshake(std::string model = "alpha", std::string extra = {}) {
+  auto request = std::string(kWsHandshake);
+  request.replace(4, 13, "/v1/realtime?model=" + model);
+  return request + extra + "\r\n";
+}
+std::string RealtimeOpen(int fd) {
+  timeval timeout{3, 0};
+  EXPECT_EQ(::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)), 0);
+  std::string head;
+  char byte = 0;
+  while (!head.ends_with("\r\n\r\n") && ::recv(fd, &byte, 1, 0) == 1) head += byte;
+  EXPECT_THAT(head, StartsWith("HTTP/1.1 101"));
+  if (!head.starts_with("HTTP/1.1 101")) return head;
+  auto created = ReadFrame(fd, 1);
+  EXPECT_THAT(created, AllOf(HasSubstr("session.created"), HasSubstr(R"("turn_detection":null)"),
+                             HasSubstr("pcm16")));
+  return head;
+}
+void RealtimeSend(int fd, std::string_view json) {
+  ASSERT_TRUE(llmp::runtime::http::WriteAll(fd, ClientFrame(1, json)));
+}
+void RealtimeUser(int fd, std::string_view text) {
+  RealtimeSend(
+      fd,
+      R"({"type":"conversation.item.create","item":{"type":"message","role":"user","content":[{"type":"input_text","text":)" +
+          api::detail::Quoted(text) + R"(}]}})");
+  EXPECT_THAT(ReadFrame(fd, 1), HasSubstr("conversation.item.created"));
+}
+std::string RealtimeRead(int fd) {
+  std::string events;
+  for (int i = 0; i < 32; ++i) {
+    auto event = ReadFrame(fd, 1);
+    events += event + "\n";
+    EXPECT_TRUE(llmp::base::json::Parse(event).has_value()) << event;
+    if (event.contains("response.done") || event.contains(R"("type":"error")") || event.empty())
+      break;
+  }
+  return events;
+}
+std::string RealtimeResponse(int fd, std::string_view modalities = R"(["text"])") {
+  RealtimeSend(fd, R"({"type":"response.create","response":{"modalities":)" +
+                       std::string(modalities) + "}}");
+  return RealtimeRead(fd);
+}
+TEST_F(ServerTest, RealtimeSessionAndText) {
+  EXPECT_THAT(Get("/llmp/v1/discovery"), HasSubstr("GET /v1/realtime"));
+  EXPECT_THAT(Get("/openapi.json"), HasSubstr("/v1/realtime"));
+  int fd = Connect(RealtimeHandshake());
+  RealtimeOpen(fd);
+  for (auto field : {R"("modalities":["image"])", R"("turn_detection":{"type":"server_vad"})",
+                     R"("temperature":-1)", R"("tools":[{}])", R"("output_audio_format":"mp3")",
+                     R"("input_audio_format":"opus")", R"("voice":42)", R"("voice":"alloy")",
+                     R"("max_response_output_tokens":0)", R"("tool_choice":"maybe")",
+                     R"("instructions":true)"}) {
+    RealtimeSend(
+        fd, R"({"type":"session.update","event_id":"bad","session":{)" + std::string(field) + "}}");
+    EXPECT_THAT(ReadFrame(fd, 1), AllOf(HasSubstr("error"), HasSubstr("bad")));
+  }
+  RealtimeSend(
+      fd,
+      R"({"type":"session.update","session":{"modalities":["text"],"instructions":"Answer briefly","voice":"af_heart","input_audio_transcription":null,"max_response_output_tokens":32,"temperature":0.8,"turn_detection":null}})");
+  EXPECT_THAT(ReadFrame(fd, 1), AllOf(HasSubstr("session.updated"), HasSubstr("Answer briefly")));
+  for (auto text : {"one", "two"}) {
+    RealtimeUser(fd, text);
+    EXPECT_THAT(
+        RealtimeResponse(fd),
+        AllOf(HasSubstr("response.created"), HasSubstr("response.output_item.added"),
+              HasSubstr("response.output_text.delta"), HasSubstr("response.output_text.done"),
+              HasSubstr("response.output_item.done"), HasSubstr("response.done"),
+              HasSubstr("response.content_part.added"), HasSubstr("response.content_part.done"),
+              HasSubstr("usage")));
+  }
+  (void)::close(fd);
+}
+TEST_F(ServerTest, RealtimeToolResult) {
+  int fd = Connect(RealtimeHandshake());
+  RealtimeOpen(fd);
+  RealtimeSend(
+      fd,
+      R"({"type":"session.update","session":{"tools":[{"type":"function","name":"read","parameters":{"type":"object","properties":{"filePath":{"type":"string"}}}}],"tool_choice":"auto"}})");
+  EXPECT_THAT(ReadFrame(fd, 1), HasSubstr("session.updated"));
+  RealtimeUser(fd, "rt-tool");
+  RealtimeSend(fd, R"({"type":"response.create","response":{"modalities":["text"]}})");
+  std::string events;
+  for (int i = 0; i < 16 && !events.contains("response.function_call_arguments.done"); ++i)
+    events += ReadFrame(fd, 1);
+  ASSERT_THAT(events, AllOf(HasSubstr("response.function_call_arguments.delta"),
+                            HasSubstr("response.function_call_arguments.done")));
+  auto start = events.find(R"("call_id":")");
+  ASSERT_NE(start, std::string::npos);
+  start += 11;
+  auto id = events.substr(start, events.find('"', start) - start);
+  RealtimeSend(
+      fd,
+      R"({"type":"conversation.item.create","item":{"type":"function_call_output","call_id":")" +
+          id + R"(","output":"read result"}})");
+  RealtimeSend(fd, R"({"type":"unknown"})");
+  EXPECT_THAT(ReadFrame(fd, 1), HasSubstr("response.output_item.done"));
+  EXPECT_THAT(ReadFrame(fd, 1), HasSubstr("invalid_event"));
+  backend_.release = true;
+  EXPECT_THAT(RealtimeRead(fd), HasSubstr("response.done"));
+  EXPECT_THAT(ReadFrame(fd, 1), HasSubstr("conversation.item.created"));
+  RealtimeSend(
+      fd,
+      R"({"type":"conversation.item.create","item":{"type":"function_call_output","call_id":"bad","output":"bad"}})");
+  EXPECT_THAT(ReadFrame(fd, 1), HasSubstr("invalid_call_id"));
+  EXPECT_THAT(RealtimeResponse(fd), HasSubstr("response.done"));
+  (void)::close(fd);
+}
+TEST_F(ServerTest, RealtimeComposedAudio) {
+  int fd = Connect(RealtimeHandshake());
+  RealtimeOpen(fd);
+  RealtimeSend(fd, R"({"type":"input_audio_buffer.append","audio":"AQ=="})");
+  EXPECT_THAT(ReadFrame(fd, 1), HasSubstr("invalid_audio_buffer"));
+  RealtimeSend(fd, R"({"type":"input_audio_buffer.append","audio":"AAAAAA=="})");
+  RealtimeSend(fd, R"({"type":"input_audio_buffer.clear"})");
+  EXPECT_THAT(ReadFrame(fd, 1), HasSubstr("input_audio_buffer.cleared"));
+  RealtimeSend(fd, R"({"type":"input_audio_buffer.commit"})");
+  EXPECT_THAT(ReadFrame(fd, 1), HasSubstr("commit_empty"));
+  for (int i = 0; i < 2; ++i)
+    RealtimeSend(
+        fd, R"({"type":"input_audio_buffer.append","audio":")" + std::string(3200, 'A') + R"("})");
+  RealtimeSend(fd, R"({"type":"input_audio_buffer.commit"})");
+  RealtimeSend(fd, R"({"type":"response.create"})");
+  EXPECT_THAT(ReadFrame(fd, 1), HasSubstr("input_audio_buffer.committed"));
+  EXPECT_THAT(ReadFrame(fd, 1), HasSubstr("conversation.item.created"));
+  EXPECT_THAT(ReadFrame(fd, 1),
+              AllOf(HasSubstr("conversation.item.input_audio_transcription.completed"),
+                    HasSubstr("Hello world transcribing audio")));
+  EXPECT_THAT(RealtimeRead(fd),
+              AllOf(HasSubstr("response.output_audio_transcript.delta"),
+                    HasSubstr("response.output_audio_transcript.done"),
+                    HasSubstr("response.output_audio.delta"), HasSubstr("QkJC"),
+                    HasSubstr("response.output_audio.done"), HasSubstr("response.done")));
+  EXPECT_EQ(backend_.synthesize_speech_calls.load(), 1);
+  EXPECT_EQ(backend_.transcribe_audio_calls.load(), 1);
+  (void)::close(fd);
+}
+TEST_F(ServerTest, RealtimeAbsentAudioAndFastAlias) {
+  Stop();
+  backend_.custom_models = {{.name = "alpha", .verified_fast_profile = true}};
+  api::ServerOptions options;
+  options.model_aliases = {{"alias", "alpha-fast"}};
+  Start(options);
+  int fd = Connect(RealtimeHandshake("%61lias"));
+  RealtimeOpen(fd);
+  RealtimeSend(fd, R"({"type":"input_audio_buffer.append","audio":"AAAAAA=="})");
+  RealtimeSend(fd, R"({"type":"input_audio_buffer.commit"})");
+  EXPECT_THAT(ReadFrame(fd, 1), HasSubstr("audio_transcription_unavailable"));
+  RealtimeUser(fd, "hello");
+  EXPECT_THAT(RealtimeResponse(fd, R"(["audio"])"), HasSubstr("audio_output_unavailable"));
+  EXPECT_THAT(RealtimeResponse(fd), HasSubstr("response.done"));
+  EXPECT_EQ(backend_.LastProfile().model, "alpha");
+  EXPECT_TRUE(backend_.LastProfile().fast);
+  (void)::close(fd);
+}
+TEST_F(ServerTest, RealtimeBargeInAndDisconnect) {
+  int fd = Connect(RealtimeHandshake());
+  RealtimeOpen(fd);
+  for (bool disconnect : {false, true}) {
+    backend_.started.store(false);
+    backend_.cancelled.store(false);
+    RealtimeUser(fd, "realtime-block");
+    RealtimeSend(fd, R"({"type":"response.create"})");
+    EXPECT_THAT(ReadFrame(fd, 1), HasSubstr("response.created"));
+    EXPECT_THAT(ReadFrame(fd, 1), HasSubstr("response.output_item.added"));
+    EXPECT_THAT(ReadFrame(fd, 1), HasSubstr("conversation.item.created"));
+    EXPECT_THAT(ReadFrame(fd, 1), HasSubstr("response.content_part.added"));
+    EXPECT_THAT(ReadFrame(fd, 1), HasSubstr("response.output_audio_transcript.delta"));
+    WaitStarted();
+    if (disconnect) {
+      (void)::close(fd);
+      EXPECT_TRUE(WaitFor(
+          [&] { return backend_.cancelled.load() && server_->request_memory().used() == 0; }));
+      break;
+    }
+    RealtimeSend(fd, R"({"type":"response.create"})");
+    EXPECT_THAT(ReadFrame(fd, 1), HasSubstr("conversation_already_has_active_response"));
+    EXPECT_FALSE(backend_.cancelled.load());
+    RealtimeSend(fd, R"({"type":"response.cancel"})");
+    EXPECT_THAT(ReadFrame(fd, 1), AllOf(HasSubstr("response.done"), HasSubstr("cancelled")));
+    EXPECT_TRUE(WaitFor([&] { return backend_.cancelled.load(); }));
+    RealtimeUser(fd, "after");
+    EXPECT_THAT(RealtimeResponse(fd), HasSubstr("response.done"));
+    EXPECT_TRUE(backend_.saw_partial.load());
+  }
+}
+TEST_F(ServerTest, RealtimeInterruptsSpeech) {
+  int fd = Connect(RealtimeHandshake());
+  RealtimeOpen(fd);
+  RealtimeUser(fd, "realtime-tts-block");
+  RealtimeSend(fd, R"({"type":"response.create","response":{"modalities":["audio"]}})");
+  for (auto type :
+       {"response.created", "response.output_item.added", "conversation.item.created",
+        "response.content_part.added", "response.output_audio_transcript.delta",
+        "response.output_audio_transcript.delta", "response.output_audio_transcript.done"})
+    EXPECT_THAT(ReadFrame(fd, 1), HasSubstr(type));
+  ASSERT_TRUE(WaitFor([&] { return backend_.synthesize_speech_calls.load() == 1; }));
+  RealtimeSend(fd, R"({"type":"response.cancel"})");
+  EXPECT_THAT(ReadFrame(fd, 1), AllOf(HasSubstr("response.done"), HasSubstr("cancelled")));
+  EXPECT_TRUE(WaitFor([&] { return backend_.cancelled.load(); }));
+  RealtimeUser(fd, "after speech");
+  EXPECT_THAT(RealtimeResponse(fd), HasSubstr("response.done"));
+  (void)::close(fd);
+}
+TEST_F(ServerTest, RealtimeBufferBoundAndRecovery) {
+  Stop();
+  api::ServerOptions options;
+  options.intake.max_body = 4096;
+  Start(options);
+  int fd = Connect(RealtimeHandshake());
+  RealtimeOpen(fd);
+  auto append =
+      R"({"type":"input_audio_buffer.append","audio":")" + std::string(3200, 'A') + R"("})";
+  RealtimeSend(fd, append);
+  RealtimeSend(fd, append);
+  EXPECT_THAT(ReadFrame(fd, 1), HasSubstr("invalid_audio_buffer"));
+  RealtimeSend(fd, R"({"type":"input_audio_buffer.clear"})");
+  EXPECT_THAT(ReadFrame(fd, 1), HasSubstr("input_audio_buffer.cleared"));
+  (void)::close(fd);
+  EXPECT_TRUE(WaitFor([&] { return server_->request_memory().used() == 0; }));
+}
+TEST_F(ServerTest, RealtimeBetaHistoryAndControls) {
+  EXPECT_THAT(Exchange(RoutedPost("/v1/realtime", "{}")),
+              AllOf(StartsWith("HTTP/1.1 405"), HasSubstr("Allow: GET")));
+  int fd = Connect(
+      RealtimeHandshake("default",
+                        "Sec-WebSocket-Protocol: realtime, openai-beta.realtime-v1\r\nllmp-retain: "
+                        "none\r\nllmp-request-class: background\r\n"));
+  RealtimeOpen(fd);
+  RealtimeUser(fd, "rt-audio");
+  auto events = RealtimeResponse(fd, R"(["audio"])");
+  EXPECT_THAT(events,
+              AllOf(HasSubstr("response.audio.delta"), HasSubstr("response.audio_transcript.done"),
+                    Not(HasSubstr("response.output_audio"))));
+  EXPECT_TRUE(backend_.saw_background.load());
+  EXPECT_TRUE(backend_.saw_no_retain.load());
+  auto start = events.find("item_");
+  ASSERT_NE(start, std::string::npos);
+  auto id = events.substr(start, events.find('"', start) - start);
+  RealtimeSend(
+      fd, R"({"type":"conversation.item.truncate","content_index":0,"audio_end_ms":1,"item_id":")" +
+              id + R"("})");
+  EXPECT_THAT(ReadFrame(fd, 1), HasSubstr("conversation.item.truncated"));
+  RealtimeSend(fd, R"({"type":"conversation.item.delete","item_id":")" + id + R"("})");
+  EXPECT_THAT(ReadFrame(fd, 1), HasSubstr("conversation.item.deleted"));
+  RealtimeUser(fd, "rt-limit");
+  RealtimeSend(
+      fd, R"({"type":"response.create","response":{"modalities":["text"],"max_output_tokens":1}})");
+  EXPECT_THAT(RealtimeRead(fd),
+              AllOf(HasSubstr("response.text.delta"), HasSubstr(R"("status":"incomplete")"),
+                    HasSubstr(R"("reason":"max_output_tokens")")));
+  (void)::close(fd);
+}
+TEST_F(ServerTest, RealtimeSlowSpeechReader) {
+  Stop();
+  api::ServerOptions options;
+  options.yield_after = std::chrono::milliseconds(10);
+  Start(options);
+  int fd = Connect(RealtimeHandshake());
+  RealtimeOpen(fd);
+  RealtimeUser(fd, "rt-pour");
+  RealtimeSend(fd, R"({"type":"response.create"})");
+  ASSERT_TRUE(WaitFor([&] { return backend_.synthesize_speech_calls.load() == 1; }));
+  EXPECT_THAT(Exchange(Post(Chat("other"))), StartsWith("HTTP/1.1 200"));
+  std::string last;
+  for (int i = 0; i < 1500; ++i) {
+    last = ReadFrame(fd, 1);
+    if (last.empty() || last.contains("response.done") || last.contains("Generation interrupted"))
+      break;
+  }
+  EXPECT_THAT(last, AllOf(HasSubstr("response.done"), HasSubstr(R"("status":"completed")")));
+  (void)::close(fd);
+}
+TEST_F(ServerTest, RealtimeIncompatibleRate) {
+  Stop();
+  backend_.custom_models = {{.name = "alpha",
+                             .speech = true,
+                             .speech_voices = {"af_heart"},
+                             .speech_sample_rate = 16000}};
+  Start({});
+  int fd = Connect(RealtimeHandshake());
+  RealtimeOpen(fd);
+  RealtimeUser(fd, "hello");
+  EXPECT_THAT(RealtimeResponse(fd, R"(["audio"])"), HasSubstr("audio_output_unavailable"));
+  EXPECT_EQ(backend_.synthesize_speech_calls.load(), 0);
+  (void)::close(fd);
+}
+TEST_F(ServerTest, RealtimeWatchdog) {
+  Stop();
+  backend_.release = false;
+  api::ServerOptions options;
+  options.stall = std::chrono::milliseconds(300);
+  options.stall_fails = true;
+  Start(options);
+  int fd = Connect(RealtimeHandshake());
+  RealtimeOpen(fd);
+  RealtimeUser(fd, "hang");
+  RealtimeSend(fd, R"({"type":"response.create"})");
+  EXPECT_THAT(ReadFrame(fd, 1), HasSubstr("response.created"));
+  EXPECT_THAT(ReadFrame(fd, 1), AllOf(HasSubstr("error"), HasSubstr("evt_")));
+  EXPECT_THAT(ReadFrame(fd, 1), AllOf(HasSubstr("response.done"), HasSubstr("failed")));
+  backend_.release = true;
+  (void)::close(fd);
+}
+TEST_F(ServerTest, RealtimeGuards) {
+  EXPECT_THAT(Exchange(RealtimeHandshake("missing")), StartsWith("HTTP/1.1 404"));
+  EXPECT_THAT(Exchange(RealtimeHandshake("")), StartsWith("HTTP/1.1 400"));
+  EXPECT_THAT(Exchange(RealtimeHandshake("alpha", "Origin: https://evil.invalid\r\n")),
+              StartsWith("HTTP/1.1 403"));
+  EXPECT_THAT(Exchange(RealtimeHandshake("alpha", "Sec-Fetch-Site: cross-site\r\n")),
+              StartsWith("HTTP/1.1 403"));
+  auto bad = RealtimeHandshake();
+  bad.replace(bad.find("localhost"), 9, "evil.invalid");
+  EXPECT_THAT(Exchange(bad), StartsWith("HTTP/1.1 403"));
+  Stop();
+  api::ServerOptions options;
+  options.api_keys = {"secret"};
+  Start(options);
+  EXPECT_THAT(Exchange(RealtimeHandshake()), StartsWith("HTTP/1.1 401"));
+  for (auto auth : {"Authorization: Bearer secret\r\nSec-WebSocket-Protocol: realtime\r\n",
+                    "Sec-WebSocket-Protocol: realtime, openai-insecure-api-key.secret, "
+                    "openai-beta.realtime-v1\r\n"}) {
+    int fd = Connect(RealtimeHandshake("alpha", auth));
+    EXPECT_THAT(RealtimeOpen(fd),
+                AllOf(HasSubstr("Sec-WebSocket-Protocol: realtime\r\n"), Not(HasSubstr("secret"))));
+    (void)::close(fd);
+  }
 }
 
 TEST_F(ServerTest, WebSocketIdlePingsExpiryAndDrain) {

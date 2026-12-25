@@ -1140,6 +1140,8 @@ struct ModelInfo {
   bool image = false;          // true: an image generation pipeline
   bool audio = false;          // true: a chat model that takes audio (P4)
   bool speech = false;         // true: a speech synthesis pipeline
+  std::vector<std::string> speech_voices = {};
+  std::uint32_t speech_sample_rate = 0;
   bool transcription = false;  // true: an audio transcription pipeline
   bool translation = false;
   bool word_times = false;
