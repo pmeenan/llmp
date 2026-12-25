@@ -91,6 +91,14 @@ src/base/xxh3.h, src/base/xxh3.cc, and src/base/xxhash64.h implement the XXH3
 (LICENSES/BSD-2-Clause.txt; full notice in
 packaging/notices/xxHash-BSD-2-Clause.txt).
 
+The optional media module uses LAME 3.100 (https://lame.sourceforge.io/),
+copyright the LAME authors, under the GNU Library General Public License
+version 2 or later (LICENSES/LGPL-2.0-or-later.txt) and GNU Lesser GPL
+version 2.1 or later for gain_analysis.c and gain_analysis.h
+(LICENSES/LGPL-2.1-or-later.txt). The unmodified encoder
+is included in replaceable libavcodec. Source and build instructions are
+identified in third_party/sources.lock.json and third_party/patches/lame/.
+
 The optional media module (shipped by default) dynamically links FFmpeg 9.1
 shared libraries (libavformat, libavcodec, libswresample, libswscale,
 libavutil) under the GNU Lesser General Public License, version 2.1 or later

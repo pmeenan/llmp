@@ -1,0 +1,36 @@
+diff --git a/llmp/CMakeLists.txt b/llmp/CMakeLists.txt
+new file mode 100644
+--- /dev/null
++++ b/llmp/CMakeLists.txt
+@@ -0,0 +1,31 @@
++# SPDX-FileCopyrightText: 2026 llmpalooza contributors
++# SPDX-License-Identifier: Apache-2.0
++cmake_minimum_required(VERSION 4.4.3)
++project(llmp_lame LANGUAGES C)
++set(root "${CMAKE_CURRENT_SOURCE_DIR}/..")
++configure_file("${root}/include/lame.h" include/lame/lame.h COPYONLY)
++# Linux LP64, scalar encoder only. No frontend, mpglib or assembler.
++file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/config.h" "
++#define STDC_HEADERS 1
++#define HAVE_INTTYPES_H 1
++#define HAVE_ERRNO_H 1
++#define HAVE_FCNTL_H 1
++#define HAVE_UNISTD_H 1
++#define HAVE_STRCHR 1
++#define HAVE_MEMCPY 1
++#define SIZEOF_FLOAT 4
++#define SIZEOF_DOUBLE 8
++#define SIZEOF_INT 4
++#define SIZEOF_LONG 8
++typedef float ieee754_float32_t;
++typedef double ieee754_float64_t;
++")
++set(sources VbrTag.c bitstream.c encoder.c fft.c gain_analysis.c id3tag.c
++    lame.c newmdct.c presets.c psymodel.c quantize.c quantize_pvt.c reservoir.c
++    set_get.c tables.c takehiro.c util.c vbrquantize.c version.c)
++list(TRANSFORM sources PREPEND "${root}/libmp3lame/")
++add_library(llmp_lame STATIC ${sources})
++set_target_properties(llmp_lame PROPERTIES POSITION_INDEPENDENT_CODE ON OUTPUT_NAME mp3lame)
++target_compile_definitions(llmp_lame PRIVATE HAVE_CONFIG_H)
++target_include_directories(llmp_lame PRIVATE "${CMAKE_CURRENT_BINARY_DIR}" "${root}/include"
++    PUBLIC "${CMAKE_CURRENT_BINARY_DIR}/include")

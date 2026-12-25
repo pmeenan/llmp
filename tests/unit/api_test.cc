@@ -4128,21 +4128,22 @@ class FakeBackend final : public api::Backend {
                                         .message = "unknown voice",
                                         .param = {},
                                         .code = {}});
-    if (request.input == "realtime-tts-block") {
+    if (request.SpeechText() == "realtime-tts-block") {
       while (!release.load() && exchange.Continue())
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
       cancelled.store(!release.load());
     }
-    if (request.model == "fail") {
+    if (request.SpeechText() == "empty.") return std::vector<std::uint8_t>{};
+    if (request.model == "fail" || request.SpeechText() == "fail-second") {
       return std::unexpected(api::Error{.status = 500,
                                         .type = "server_error",
                                         .message = "speech synthesis failed",
                                         .param = {},
                                         .code = {}});
     }
-    if (request.input == "codec") {
+    if (request.SpeechText() == "codec" || request.SpeechText() == "codec.") {
       auto encoded = llmp::chat::media::EncodeAudio(std::vector<float>(6000, 0.1F), 24000,
-                                                    request.response_format);
+                                                    request.response_format, {}, request.stream);
       if (!encoded)
         return std::unexpected(api::Error{.status = 500,
                                           .type = "server_error",
@@ -4151,11 +4152,10 @@ class FakeBackend final : public api::Backend {
                                           .code = {}});
       return std::move(*encoded);
     }
-    return std::vector<std::uint8_t>((request.input == "pour" || request.input == "rt-pour")
-                                         ? 16U * 1024 * 1024
-                                     : request.input == "blocks" ? 32774U
-                                                                 : 64U,
-                                     0x42);
+    const auto text = request.SpeechText();
+    if (text == "pour" || text == "pour." || text == "rt-pour")
+      return std::vector<std::uint8_t>(16U * 1024 * 1024, 0x42);
+    return std::vector<std::uint8_t>(text == "blocks" ? 32774U : 64U, 0x42);
   }
 
   std::atomic<bool> translated = false;
@@ -10332,11 +10332,154 @@ TEST_F(ServerTest, SpeechSpeedAndStreaming) {
         StartsWith("HTTP/1.1 400"));
   }
 }
-TEST_F(ServerTest, StalledSpeechReaderDoesNotBlockQueuedInference) {
-  const int fd =
-      Connect(PostPath("/v1/audio/speech", R"({"model":"alpha","input":"pour","stream":true})"));
+TEST(ApiMediaRoutes, SentenceBoundariesPreserveDecimalsAndUtf8) {
+  api::AudioSpeechRequest request;
+  request.input = "It costs 3.14.  Next?! 中文。終わり！";
+  request.stream = true;
+  for (const std::string_view format : {"pcm", "mp3", "ogg", "opus", "aac", "wav", "flac", "m4a"}) {
+    auto part = request;
+    part.response_format = format;
+    part.NextSentence();
+    if (part.response_format == "wav" || part.response_format == "flac" ||
+        part.response_format == "m4a") {
+      EXPECT_EQ(part.SpeechText(), request.input);
+    } else {
+      EXPECT_EQ(part.SpeechText(), "It costs 3.14.");
+      for (const std::string_view sentence : {"Next?!", "中文。", "終わり！"}) {
+        ASSERT_TRUE(part.MoreSpeech());
+        part.NextSentence();
+        EXPECT_EQ(part.SpeechText(), sentence);
+      }
+    }
+    EXPECT_FALSE(part.MoreSpeech());
+  }
+}
+
+TEST(ApiMediaRoutes, SpeechSentenceBoundariesAndSeed) {
+  const auto check = [](std::string_view text, std::initializer_list<std::string_view> parts) {
+    SCOPED_TRACE(text);
+    api::AudioSpeechRequest request;
+    request.input = text;
+    request.stream = true;
+    request.response_format = "pcm";
+    std::optional<std::uint64_t> seed;
+    for (auto part : parts) {
+      request.NextSentence();
+      EXPECT_EQ(request.SpeechText(), part);
+      if (parts.size() > 1) {
+        ASSERT_TRUE(request.seed);
+        if (!seed) seed = request.seed;
+        EXPECT_EQ(request.seed, seed);
+      }
+    }
+    EXPECT_FALSE(request.MoreSpeech());
+  };
+  check("本当！？はい。", {"本当！？", "はい。"});
+  check("「終わり。」次。", {"「終わり。」", "次。"});
+  check("そう。。。でも", {"そう。。。", "でも"});
+  check("終…』）”’次", {"終…』）”’", "次"});
+  check("Intro.\n---\nBody text.", {"Intro.", "---\nBody text."});
+  check("The quick brown\nfox jumps", {"The quick brown\nfox jumps"});
+  check("Hello\n\"World\"", {"Hello\n\"World\""});
+  check("Hello\n\n\"World\"", {"Hello", "\"World\""});
+  check("Hello\r\n\r\nWorld", {"Hello", "World"});
+  check("---\n\nHello.\n\n👍\n\nBye. ”", {"---\n\nHello.", "👍\n\nBye. ”"});
+  check("Hello. 👍", {"Hello. 👍"});
+  check("Hello. ”. Bye.", {"Hello.", "”. Bye."});
+  constexpr std::string_view sentence = "Dr. Smith met J. K. Rowling at 5 p.m. on Main St. today.";
+  check(sentence, {sentence});
+  check("1. Mr. vs. Mrs. Smith. 2. Ms. Green.", {"1. Mr. vs. Mrs. Smith.", "2. Ms. Green."});
+  check("Prof. Li, e.g. here, i.e. now. Next.", {"Prof. Li, e.g. here, i.e. now.", "Next."});
+  api::AudioSpeechRequest request;
+  request.input = "First. Last.";
+  request.stream = true;
+  request.response_format = "pcm";
+  request.seed = 0;
+  request.NextSentence();
+  request.NextSentence();
+  EXPECT_EQ(request.seed, 0U);
+}
+
+TEST_F(ServerTest, SpeechEmptyIntermediateWaveformContinues) {
+  const auto raw = Exchange(PostPath(
+      "/v1/audio/speech",
+      R"({"model":"alpha","input":"empty. Next.","response_format":"pcm","stream":true})"));
+  EXPECT_EQ(BodyOf(raw), std::string(64, 'B'));
+  EXPECT_EQ(backend_.synthesize_speech_calls.load(), 2U);
+  EXPECT_TRUE(WaitFor([&] { return server_->request_memory().used() == 0; }));
+}
+
+TEST_F(ServerTest, SpeechSecondSentenceFailureClosesIncompleteStream) {
+  const int fd = Connect(PostPath(
+      "/v1/audio/speech",
+      R"({"model":"alpha","input":"First. fail-second","response_format":"pcm","stream":true})"));
+  std::string raw;
+  while (Recv(fd, raw)) {
+  }
+  (void)::close(fd);
+  EXPECT_THAT(raw, StartsWith("HTTP/1.1 200"));
+  EXPECT_TRUE(raw.ends_with("40\r\n" + std::string(64, 'B') + "\r\n"));
+  EXPECT_EQ(backend_.synthesize_speech_calls.load(), 2U);
+  EXPECT_TRUE(WaitFor([&] { return server_->request_memory().used() == 0; }));
+}
+
+TEST_F(ServerTest, SpeechRequeuedSentenceSurvivesQueueDeadline) {
+  // Stall the first waveform until a different request occupies the driver.
+  backend_.release = false;
+  const int fd = Connect(
+      PostPath("/v1/audio/speech",
+               R"({"model":"alpha","input":"pour. Next.","response_format":"pcm","stream":true})",
+               "llmp-max-queue-wait: 1\r\n"));
   std::string buf;
-  EXPECT_THAT(ReadUntil(fd, buf, "BBBB"), HasSubstr("audio/wav"));
+  EXPECT_THAT(ReadUntil(fd, buf, "BBBB"), HasSubstr("audio/pcm"));
+  const int blocker = Connect(Post(Chat("block")));
+  WaitStarted();
+  constexpr std::size_t bytes = 16U * 1024 * 1024;
+  while (buf.size() < bytes && Recv(fd, buf)) {
+  }
+  EXPECT_GE(buf.size(), bytes);
+  std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+  backend_.release = true;
+  EXPECT_EQ(BodyOf(ReadResponse(fd, buf)).size(), bytes + 64);
+  EXPECT_EQ(backend_.synthesize_speech_calls.load(), 2U);
+  (void)::close(blocker);
+  (void)::close(fd);
+  EXPECT_TRUE(WaitFor([&] { return server_->request_memory().used() == 0; }));
+}
+
+TEST_F(ServerTest, StreamedMp3JoinsFramesWithoutFileHeaders) {
+  if (!llmp::chat::media::Available()) GTEST_SKIP() << "requires the media module";
+  const auto raw = Exchange(PostPath(
+      "/v1/audio/speech",
+      R"({"model":"alpha","input":"codec. codec","response_format":"mp3","stream":true})"));
+  ASSERT_THAT(raw, StartsWith("HTTP/1.1 200"));
+  EXPECT_EQ(backend_.synthesize_speech_calls.load(), 2U);
+  auto body = BodyOf(raw);
+  ASSERT_GT(body.size(), 8U);
+  EXPECT_TRUE(body.starts_with("\xff\xf3"));
+  EXPECT_EQ(body.substr(0, body.size() / 2), body.substr(body.size() / 2));
+}
+
+TEST_F(ServerTest, SpeechFirstSentenceArrivesBeforeSecondFinishes) {
+  backend_.release = false;
+  const int fd = Connect(PostPath(
+      "/v1/audio/speech",
+      R"({"model":"alpha","input":"First. realtime-tts-block","response_format":"pcm","stream":true})"));
+  std::string buf;
+  EXPECT_THAT(ReadUntil(fd, buf, "BBBB"), AllOf(HasSubstr("audio/pcm"), HasSubstr("BBBB")));
+  EXPECT_TRUE(WaitFor([&] { return backend_.synthesize_speech_calls.load() == 2; }));
+  EXPECT_FALSE(buf.ends_with("0\r\n\r\n"));
+  backend_.release = true;
+  EXPECT_EQ(BodyOf(ReadResponse(fd, buf)), std::string(128, 'B'));
+  (void)::close(fd);
+}
+
+TEST_F(ServerTest, StalledSpeechReaderDoesNotBlockQueuedInference) {
+  const int fd = Connect(
+      PostPath("/v1/audio/speech",
+               R"({"model":"alpha","input":"pour. Next.","response_format":"pcm","stream":true})"));
+  std::string buf;
+  EXPECT_THAT(ReadUntil(fd, buf, "BBBB"), HasSubstr("audio/pcm"));
   EXPECT_GE(server_->request_memory().used(), 16U * 1024 * 1024);
   EXPECT_THAT(Exchange(Post(Chat("next"))), StartsWith("HTTP/1.1 200"));
   (void)::close(fd);
@@ -10479,16 +10622,13 @@ TEST_F(ServerTest, CompressedSpeechFormats) {
         std::format(R"({{"model":"alpha","input":"codec","response_format":"{}","stream":{}}})",
                     format, stream)));
   };
-  EXPECT_THAT(post("mp3", false),
-              AllOf(StartsWith("HTTP/1.1 400"),
-                    HasSubstr("mp3 encoding requires an external MP3 encoder not yet bundled")));
   EXPECT_THAT(post("unknown", true), StartsWith("HTTP/1.1 400"));
   EXPECT_THAT(Get("/llmp/v1/discovery"), HasSubstr(std::string(api::SpeechFormatsJson())));
   EXPECT_THAT(Get("/openapi.json"), HasSubstr(std::string(api::SpeechFormatsJson())));
   for (const auto& [format, mime, magic] : std::array{
-           std::array{"flac", "audio/flac", "fLaC"}, std::array{"opus", "audio/ogg", "OggS"},
-           std::array{"ogg", "audio/ogg", "OggS"}, std::array{"aac", "audio/aac", "\xff\xf1"},
-           std::array{"m4a", "audio/mp4", "ftyp"}}) {
+           std::array{"mp3", "audio/mpeg", "ID3"}, std::array{"flac", "audio/flac", "fLaC"},
+           std::array{"opus", "audio/ogg", "OggS"}, std::array{"ogg", "audio/ogg", "OggS"},
+           std::array{"aac", "audio/aac", "\xff\xf1"}, std::array{"m4a", "audio/mp4", "ftyp"}}) {
     SCOPED_TRACE(format);
     for (bool stream : {false, true}) {
       const auto raw = post(format, stream);
@@ -10501,9 +10641,10 @@ TEST_F(ServerTest, CompressedSpeechFormats) {
       EXPECT_EQ(raw.contains("Transfer-Encoding: chunked"), stream);
       auto body = BodyOf(raw);
       ASSERT_GT(body.size(), 8U);
-      EXPECT_TRUE(std::string_view(body)
-                      .substr(std::string_view(format) == "m4a" ? 4 : 0)
-                      .starts_with(magic));
+      EXPECT_TRUE(
+          std::string_view(body)
+              .substr(std::string_view(format) == "m4a" ? 4 : 0)
+              .starts_with(stream && std::string_view(format) == "mp3" ? "\xff\xf3" : magic));
       if (!stream) {
         auto upload =
             std::string(

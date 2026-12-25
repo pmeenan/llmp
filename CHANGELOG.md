@@ -21,7 +21,9 @@ stays at 0.x, where a minor release may break compatibility, until 1.0
   automatic speech commits and barge-in via `LLMP_VAD_MODEL`.
 - Inference v1 adds compressed file input for transcription, translation and
   Realtime, and FLAC, Ogg Opus, ADTS AAC and M4A speech output with the media
-  module (minor release). MP3 is input only.
+  module (minor release). The media module also encodes MP3. Streaming PCM,
+  MP3, ADTS AAC and Ogg Opus deliver the first sentence while later sentences
+  are still pending.
 - Added native Qwen3 pair reranking and single-user Qwen3Guard moderation on
   the existing inference routes.
 - Inference v1 accepts structured `{"text":"…"}` items on `/v1/embeddings`;

@@ -51,7 +51,7 @@ inline std::uint64_t AudioOutputBound(std::uint64_t samples, std::uint32_t rate)
 }
 std::expected<std::vector<std::uint8_t>, std::string> EncodeAudio(
     std::span<const float> samples, std::uint32_t rate, std::string_view format,
-    const std::function<bool()>& keep_going = {});
+    const std::function<bool()>& keep_going = {}, bool streaming = false);
 
 // The decoders' identity for a media digest: FFmpeg's and dav1d's versions
 // and the conversion's settings ("none" without the module).

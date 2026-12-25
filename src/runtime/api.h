@@ -643,6 +643,15 @@ struct AudioSpeechRequest {
   std::optional<float> temperature, top_p, repetition_penalty;
   std::optional<std::uint32_t> top_k;
   std::vector<std::string> ignored;
+
+  // Offsets survive a move between the driver and the parked queue. The
+  // complete request (including any cloning audio) stays charged once.
+  std::size_t sentence_begin = 0, sentence_end = std::string::npos;
+  void NextSentence();
+  std::string_view SpeechText() const {
+    return std::string_view(input).substr(sentence_begin, sentence_end - sentence_begin);
+  }
+  bool MoreSpeech() const { return sentence_end < input.size(); }
 };
 
 struct VideoJobRequest {

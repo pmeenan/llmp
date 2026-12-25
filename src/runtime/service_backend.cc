@@ -2205,8 +2205,8 @@ NodeBackend::SynthesizeSpeechBatch(std::span<const api::AudioSpeechRequest* cons
       samples = std::move(*stretched);
     }
     if (compressed) {
-      auto encoded =
-          chat::media::EncodeAudio(samples, rate, format, [&] { return exchanges[i]->Continue(); });
+      auto encoded = chat::media::EncodeAudio(
+          samples, rate, format, [&] { return exchanges[i]->Continue(); }, requests[i]->stream);
       if (!encoded) {
         if (encoded.error() == "speech encoding cancelled")
           out[i] = std::unexpected(Failure(499, encoded.error(), "cancelled"));

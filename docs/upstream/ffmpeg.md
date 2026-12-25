@@ -63,3 +63,15 @@ from ceil(77/2) = 39 to 77 columns, so chroma drifts across the image
 9.0.2 configured with `--disable-unstable` fails to link `libswscale.so`:
 `graph.c` calls `ff_sws_chroma_pos`, defined in `format.c` only with
 `CONFIG_UNSTABLE`. Llmpalooza builds with the unstable code (LGPL).
+
+## MP3 Xing delay at MPEG-2 rates (9.1)
+
+With libmp3lame 3.100, encoding 12,000 samples of 24 kHz mono and decoding
+the resulting seekable MP3 returned 12,529 samples. In
+`libavcodec/audio_frame_queue.c`, `ff_af_queue_remove` splits the 1,105
+initial samples across 576-sample packets. In `libavformat/mp3enc.c`,
+`mp3_write_audio_packet` only takes the first nonzero delay and subtracts
+529, losing the next packet's 529 samples. Accumulate the leading skips
+before subtracting the decoder delay. Llmpalooza supplies the complete
+initial skip once for the Xing writer, preserving the trailing discard.
+Reproduce with `MediaDecode.SpeechRoundTrip`.

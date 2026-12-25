@@ -28,6 +28,14 @@ Environment / Repro or measurement / Observed / Expected / Impact / Links
 
 Newest first. RE-numbers are never reused.
 
+## RE-163: FFmpeg 9.1 drops part of MP3 delay in the Xing header (2026-12-25, status: worked-around)
+
+On workstation CPU with LAME 3.100, `MediaDecode.SpeechRoundTrip` decoded
+12,529 samples from a 12,000-sample mono tone at 24 kHz. The encoder
+spreads the initial skip across packets and the muxer reads only the
+first. Passing the complete delay once restored the duration within one
+sample. See [the upstream note](upstream/ffmpeg.md#mp3-xing-delay-at-mpeg-2-rates-91).
+
 ## RE-162: Universal CUDA payload split AArch64 relative tables from their targets (2026-12-25, status: worked-around)
 
 On both Sparks with SDK `aarch64-deb566c1b3e8c436`, all nine

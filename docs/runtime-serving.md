@@ -3927,9 +3927,18 @@ and name the printed composition in a `[models]` entry
   available to other requests. `response_format` is `wav` (16-bit PCM at
   the codec's rate, its `config.json` `output_sample_rate`: 24 kHz; a
   codec artifact without one is not served) or `pcm` (the same samples,
-  raw little-endian). The optional media module adds FLAC, Ogg Opus and
-  AAC in ADTS or M4A. A seekable memory buffer holds the complete file
-  until the muxer finalizes it, then the same I/O path sends the chunks.
+  raw little-endian). The optional media module adds MP3, FLAC, Ogg Opus and
+  AAC in ADTS or M4A. Streaming PCM, MP3, ADTS and chained Ogg Opus synthesize
+  one sentence per batch turn. Blank lines separate paragraphs. Wrapped
+  lines stay together, and punctuation or symbols alone do not start a
+  separate turn. The dispatcher keeps the same seed and voice settings
+  across sentences. The first dispatch ends the queue deadline. Each
+  subsequent sentence can join another batch once the I/O thread frames
+  the previous sentence's last block, immediately for empty audio. A failure
+  after headers closes the connection without a successful chunk terminator.
+  Streamed MP3 omits ID3 and Xing headers. AAC and MP3 can have encoder
+  padding between sentences. WAV, FLAC and M4A finalize the whole file before
+  sending the first block.
 
 Requests to one speech model batch, as decisions do: the dispatcher joins
 the queued requests to the request's model, up to the pipeline's batch

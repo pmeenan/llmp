@@ -625,13 +625,18 @@ def generate(build: pathlib.Path, sdk: sdklib.Sdk, out: pathlib.Path) -> dict:
                   "FFmpeg's libraries (libavformat, libavcodec, libswresample, libswscale, libavutil) are under the",
                   "GNU LGPL 2.1 or later and ship as separate shared libraries in /usr/lib/llmp, which you may replace",
                   "with your own build of the same sonames. Pursuant to LGPL-2.1 section 2(b), these libraries are",
-                  "modified from FFmpeg 9.0.2 by llmpalooza contributors (2026-11-14, third_party/patches/ffmpeg/",
+                  "modified from FFmpeg 9.1 by llmpalooza contributors (2026-12-25, third_party/patches/ffmpeg/",
                   "0001-llmp-build.patch): libavformat/mov.c hardens HEIF item parsing ('iloc'/'iinf' count bounds",
                   "before allocation, 'ipma' property re-parse bound by 'iprp' box size, and ff_check_interrupt",
                   "polling in box, item and tile loops), and libavutil/aarch64/Makefile removes aarch64/crc.o (whose",
                   "source states GPL-2.0-or-later terms). Their corresponding source is the archive named under",
                   "ffmpeg below (URL and SHA-256 in llmp.spdx.json) with the patches in third_party/patches/ffmpeg of",
                   "the llmpalooza source repository, which also holds the build files; the maintainers give it on request."]
+    if any(c["id"] == "lame" for c in products):
+        parts += ["", "libavcodec includes LAME 3.100 (https://lame.sourceforge.io/), GNU Library GPL 2 or later",
+                  "and GNU Lesser GPL 2.1 or later (gain_analysis.c and gain_analysis.h).",
+                  "The maintainers provide its corresponding source on request. See the lame archive in",
+                  "llmp.spdx.json and third_party/patches/lame in the llmpalooza source repository."]
     if any(c["id"] == "freetype" for c in products):
         parts += ["", FREETYPE_CREDIT]
     seen: set[str] = set()

@@ -646,8 +646,12 @@ streamed finish chunk and `message_delta`. OpenAI's `image_url.detail`
   The media module also supports `flac` (16-bit), `opus` and `ogg` (both Ogg
   Opus at 48 kHz), `aac` (ADTS) and `m4a` (AAC in MP4). AAC uses 48 kHz
   when the model rate is outside the MPEG-4 sample-rate table. Discovery lists
-  `capabilities.speech_formats`. Chunk delivery starts after synthesis and
-  encoding finish. MP3 encoding and SSE speech framing return 400.
+  `capabilities.speech_formats`. The media module also encodes `mp3`
+  (`audio/mpeg`, 64 kb/s mono, resampled to 48 kHz for unsupported rates).
+  Streaming PCM, MP3, ADTS AAC and Ogg Opus deliver each sentence as it
+  finishes. MP3 and AAC include codec padding at sentence boundaries. Ogg
+  players must support chained logical streams. WAV, FLAC and M4A deliver
+  chunks after the complete file is finalized. SSE speech framing returns 400.
   Extensions: `language`, `seed`, `temperature`, `top_k`, `top_p`,
   `repetition_penalty` (absent: the model's generation defaults; one
   setting applies to the talker and the code predictor alike), and voice

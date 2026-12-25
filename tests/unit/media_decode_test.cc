@@ -299,9 +299,22 @@ TEST(MediaDecode, SpeechRoundTrip) {
     return samples;
   };
   const auto input = tone(24000);
-  for (std::string_view format : {"flac", "opus", "ogg", "aac", "m4a"}) {
+  for (std::string_view format : {"mp3", "flac", "opus", "ogg", "aac", "m4a"}) {
     SCOPED_TRACE(format);
     auto encoded = media::EncodeAudio(input, 24000, format);
+    if (format == "mp3" && media::Available()) {
+      auto frames = media::EncodeAudio(input, 24000, format, {}, true);
+      ASSERT_TRUE(frames) << Why(frames);
+      ASSERT_GT(frames->size(), 2U);
+      EXPECT_EQ((*frames)[0], 0xff);
+      EXPECT_EQ((*frames)[1] & 0xfe, 0xf2);  // MPEG-2 Layer III
+      auto twice = *frames;
+      twice.insert(twice.end(), frames->begin(), frames->end());
+      auto joined = DecodeAudio(twice);
+      ASSERT_TRUE(joined) << Why(joined);
+      EXPECT_EQ(joined->header.rate, 24000U);
+      EXPECT_NEAR(static_cast<double>(joined->mono.size()), 24000, 2 * (1105 + 576));
+    }
     if (!media::Available()) {
       EXPECT_FALSE(encoded);
       continue;
@@ -322,7 +335,7 @@ TEST(MediaDecode, SpeechRoundTrip) {
 
 TEST(MediaDecode, SpeechEncodingEdges) {
   if (!media::Available()) GTEST_SKIP() << "requires the media module";
-  for (std::string_view format : {"flac", "opus", "ogg", "aac", "m4a"}) {
+  for (std::string_view format : {"mp3", "flac", "opus", "ogg", "aac", "m4a"}) {
     SCOPED_TRACE(format);
     EXPECT_FALSE(media::EncodeAudio({}, 24000, format));
     auto tiny = media::EncodeAudio(std::array{0.1F}, 24000, format);

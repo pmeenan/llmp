@@ -9,7 +9,7 @@ they came from, how its license was classified and how it builds. Nothing
 else enters the build. [source-dependencies.md](../docs/source-dependencies.md)
 explains the mechanism and why it was chosen.
 
-It holds fourteen core components and thirteen optional ones (module `media`: FFmpeg and dav1d; module `pdf`: PDFium and ten dependencies), twenty-seven in all. The core added in M5 OpenSSL (D-065), libcurl and zlib (`llmp install`, D-064), and XGrammar with DLPack (constrained output; [licensing.md](../docs/licensing.md)) to GoogleTest, toml++, stb_image (chat image decoding),
+It holds fourteen core components and fourteen optional ones (module `media`: FFmpeg, LAME and dav1d; module `pdf`: PDFium and ten dependencies), twenty-eight in all. The core added in M5 OpenSSL (D-065), libcurl and zlib (`llmp install`, D-064), and XGrammar with DLPack (constrained output; [licensing.md](../docs/licensing.md)) to GoogleTest, toml++, stb_image (chat image decoding),
 libjpeg-turbo (chat JPEG decoding through its libjpeg API, statically linked as `llmp_libjpeg`), GGML (D-077),
 ExLlamaV3's kernels for the native EXL3 linear, CUTLASS's headers for
 Qwen3.8's NVFP4 grouped GEMM, ds4's MIT D2R and token-tile HCA units, and
@@ -86,8 +86,8 @@ whose block size otherwise follows the token count (256 threads for one token,
 plan's launch (D-092's exact verify, joined owners) takes the one-token
 configuration at every token count, so each token's row equals its one-token
 step's bit for bit.
-FFmpeg 9.1 (LGPL-2.1-or-later) and dav1d 1.5.5 (BSD-2-Clause) form the
-optional module `media` (D-136), which is `"default": true`. Both are
+FFmpeg 9.1 (LGPL-2.1-or-later), LAME 3.100 (LGPL-2.0-or-later AND LGPL-2.1-or-later) and dav1d 1.5.5 (BSD-2-Clause) form the
+optional module `media` (D-136), which is `"default": true`. All three are
 unmodified archives plus one patch each that adds `llmp/CMakeLists.txt`.
 dav1d is compiled by CMake from the sources of upstream's `libdav1d` target
 into static library `llmp_dav1d` (aarch64 GNU-syntax assembly; no assembly on
@@ -98,7 +98,8 @@ shared libavformat, libavcodec, libswresample, libswscale and libavutil as
 interface target `llmp_ffmpeg`, with only LGPL parts (`--disable-gpl
 --disable-version3 --disable-nonfree --disable-autodetect`) and
 `--disable-everything` plus an allowlist of decoders, demuxers, parsers and
-bitstream filters. `libavutil/aarch64/crc.S`'s header states
+bitstream filters, speech encoders and muxers. The static PIC target
+`llmp_lame` supplies libavcodec's MP3 encoder. `libavutil/aarch64/crc.S`'s header states
 GPL-2.0-or-later, so `--disable-arm-crc --disable-pmull --disable-eor3` and
 the patch (which drops `crc.o` from that directory's Makefile) keep it out;
 x86-64 builds without NASM kernels. The patch also hardens
@@ -178,7 +179,7 @@ condition or `false` selects it in either build. The receipt records the
 actual CUDA setting, selected components and the full source-lock digest;
 the receipt and compile/link inventory checks must both agree with that
 selection. Dependencies on excluded components fail. DS4 and Humming are CUDA-only:
-all fourteen core components (and, by default, the two of `media` and the eleven of `pdf`) are prepared,
+all fourteen core components (and, by default, the three of `media` and the eleven of `pdf`) are prepared,
 while CPU builds select twelve core components and CUDA builds fourteen. The components' pins and license tier are unchanged.
 
 ## What the checks cannot see

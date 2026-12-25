@@ -1387,15 +1387,28 @@ Notable terms and caveats across the 37 newly audited checkpoints:
   (LGPL-2.1) and scipy are reference implementations only, run in the
   reference image, never linked or copied.
 
-## FFmpeg and dav1d: the media module (MediaIn, D-136)
+## FFmpeg, LAME and dav1d: the media module (MediaIn, D-136)
 
 Optional module `media` (`"default": true`, so llmpalooza's builds ship it,
 D-080; `--modules ''` is the core profile, which keeps stb_image and
-libjpeg-turbo for PNG and JPEG and refuses the other formats). Both
+libjpeg-turbo for PNG and JPEG and refuses the other formats). All three
 components are `category: implementation`, `tier: optional`, `use: product`.
 The audits are in the source lock (`license.scope`, `evidence`,
 `obligations`); PNG and JPEG never go through them.
 
+- **[LAME 3.100](https://lame.sourceforge.io/) (LGPL-2.0-or-later AND LGPL-2.1-or-later).**
+  The SourceForge release includes the [GNU Library GPL v2](../LICENSES/LGPL-2.0-or-later.txt)
+  in `COPYING` and grants the later-version option in the encoder sources.
+  `libmp3lame/gain_analysis.{c,h}` require LGPL-2.1-or-later. In
+  `libmp3lame/fft.c` Ron Mayer describes the FHT as a possible derivative of his
+  own GPL routine, mentions possible FSF restrictions, Stanford project rights
+  and employer claims on optimizations, and cites Stanford patents held by R.
+  Bracewell (FHT) and O. Buneman (trig generator). Approved by owner
+  (2026-12-25) for the optional `media` module under D-002/D-013.
+  The CMake patch builds the scalar encoder into replaceable libavcodec.
+  Ship its notices and acknowledgement, provide the corresponding sources
+  and build patch alongside FFmpeg, and permit user modifications and
+  reverse engineering for debugging them. Core builds omit LAME.
 - **dav1d 1.5.5: BSD-2-Clause.** `COPYING` is the 2-clause BSD text; all 129
   files its build compiles carry it. Compiled by the lock's own CMake into a
   static library inside libavcodec (aarch64 Neon, dotprod, i8mm and SVE
@@ -1408,7 +1421,7 @@ The audits are in the source lock (`license.scope`, `evidence`,
   (libavformat, libavcodec, libswresample, libswscale, libavutil), configured
   `--disable-gpl --disable-version3 --disable-nonfree --disable-everything`
   with an allowlist of decoders, demuxers, parsers, native FLAC, Opus and
-  AAC encoders and their muxers. No GPL or non-free
+  AAC encoders, libmp3lame and their muxers. No GPL or non-free
   part is built. `libavutil/aarch64/crc.S` states GPL-2.0-or-later in its own
   header (LICENSE.md's GPL list does not name it); patch 0001 drops it from the
   Makefile and `--disable-arm-crc` keeps it out, so CRCs use the C tables. The

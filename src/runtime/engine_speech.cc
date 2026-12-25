@@ -503,7 +503,7 @@ std::expected<FrameInput, api::Error> EngineSpeech::Prepare(const api::AudioSpee
       return std::unexpected(Refusal(british.error(), request.language ? "language" : "voice",
                                      "unsupported_parameter"));
     }
-    const std::string phonemes = chat::KokoroEnglishG2p(request.input, *british);
+    const std::string phonemes = chat::KokoroEnglishG2p(request.SpeechText(), *british);
     auto chunks = chat::KokoroChunkPhonemes(
         phonemes, *kokoro_,
         kokoro_->max_position_embeddings > 2 ? kokoro_->max_position_embeddings - 2 : 510);
@@ -514,7 +514,7 @@ std::expected<FrameInput, api::Error> EngineSpeech::Prepare(const api::AudioSpee
     in.kokoro_chunks = std::move(*chunks);
     in.kokoro_voice = std::move(voice);
     in.speed = request.speed;
-    in.choice.seed = request.seed.value_or(service_detail::RandomSeed());
+    in.choice.seed = request.seed ? *request.seed : service_detail::RandomSeed();
     return in;
   }
   if (breeze_) {
@@ -554,7 +554,7 @@ std::expected<FrameInput, api::Error> EngineSpeech::Prepare(const api::AudioSpee
       spans.push_back({rendered.size(), b.ins_eos.size()});
       rendered.append(b.ins_eos);
     }
-    rendered.append(request.input);
+    rendered.append(request.SpeechText());
     const auto* talker = token();
     std::vector<tokenizer::TokenId> encoded;
     if (auto ok = talker->tokenizer().EncodeMarked(rendered, spans, {}, encoded); !ok)
@@ -598,7 +598,7 @@ std::expected<FrameInput, api::Error> EngineSpeech::Prepare(const api::AudioSpee
     adjust(in.choice.code0, stated_code0_);
     adjust(in.choice.codes, stated_codes_);
     if (request.repetition_penalty) in.choice.repetition_penalty = *request.repetition_penalty;
-    in.choice.seed = request.seed.value_or(service_detail::RandomSeed());
+    in.choice.seed = request.seed ? *request.seed : service_detail::RandomSeed();
     return in;
   }
   if (!controls_)
@@ -715,10 +715,10 @@ std::expected<FrameInput, api::Error> EngineSpeech::Prepare(const api::AudioSpee
   {
     const std::string_view head = "<|im_start|>assistant\n";
     const std::string_view tail = "<|im_end|>\n<|im_start|>assistant\n";
-    const std::size_t at = head.size() + request.input.size();
+    const std::size_t at = head.size() + request.SpeechText().size();
     const std::array<std::size_t, 6> marks{0,           kStart.size(),        at,
                                            kEnd.size(), at + kEnd.size() + 1, kStart.size()};
-    if (auto done = encode(head, request.input, tail, marks, assistant); !done)
+    if (auto done = encode(head, request.SpeechText(), tail, marks, assistant); !done)
       return std::unexpected(done.error());
   }
   if (request.instructions && !request.instructions->empty()) {
@@ -784,7 +784,7 @@ std::expected<FrameInput, api::Error> EngineSpeech::Prepare(const api::AudioSpee
   adjust(in.choice.code0, stated_code0_);
   adjust(in.choice.codes, stated_codes_);
   if (request.repetition_penalty) in.choice.repetition_penalty = *request.repetition_penalty;
-  in.choice.seed = request.seed.value_or(service_detail::RandomSeed());
+  in.choice.seed = request.seed ? *request.seed : service_detail::RandomSeed();
   return in;
 }
 

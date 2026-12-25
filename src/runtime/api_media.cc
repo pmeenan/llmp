@@ -11,6 +11,7 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <random>
 #include <span>
 #include <string>
 #include <string_view>
@@ -22,8 +23,10 @@
 #include "chat/audio.h"
 #include "chat/media_decode.h"
 #include "chat/media_intake.h"
+#include "chat/pyjson.h"
 #include "model/image_pipeline.h"
 #include "runtime/api.h"
+#include "tokenizer/unicode.h"
 
 namespace llmp::runtime::api {
 namespace {
@@ -853,9 +856,6 @@ std::expected<AudioSpeechRequest, Error> ParseAudioSpeechRequest(std::string_vie
       if (!v.is_string()) {
         return Bad("response_format must be a string", "response_format");
       }
-      if (v.string() == "mp3")
-        return Bad("mp3 encoding requires an external MP3 encoder not yet bundled",
-                   "response_format");
       if (SpeechMime(v.string()).empty()) {
         return Bad("unsupported speech response_format for this build", "response_format");
       }
@@ -1014,8 +1014,81 @@ std::expected<std::vector<float>, Error> StretchSpeech(std::span<const float> sa
   return output;
 }
 
+namespace {
+bool SpeechAbbreviation(std::string_view prefix) {
+  const auto start =
+      prefix.find_last_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.");
+  const auto word = prefix.substr(start == std::string_view::npos ? 0 : start + 1);
+  if (word.empty()) return false;
+  if (word.size() == 1 || word.find_first_not_of("0123456789") == std::string_view::npos)
+    return true;
+  for (std::string_view abbreviation :
+       {"dr", "mr", "mrs", "ms", "prof", "st", "vs", "e.g", "i.e", "a.m", "p.m"}) {
+    if (std::ranges::equal(word, abbreviation, [](char a, char b) {
+          return (a >= 'A' && a <= 'Z' ? a + ('a' - 'A') : a) == b;
+        }))
+      return true;
+  }
+  return false;
+}
+}  // namespace
+
+void AudioSpeechRequest::NextSentence() {
+  if (!stream ||
+      (response_format != "pcm" && response_format != "mp3" && response_format != "aac" &&
+       response_format != "opus" && response_format != "ogg"))
+    return;
+  constexpr std::string_view spaces = " \t\r\n";
+  const std::string_view text(input);
+  if (MoreSpeech()) sentence_begin = text.find_first_not_of(spaces, sentence_end);
+  sentence_end = text.size();
+  const auto first = text.find_first_not_of(spaces, sentence_begin);
+  if (first == std::string_view::npos) return;
+  // Defer committing a boundary until both sides have speech. Symbols
+  // between boundaries travel with the next sentence, trailing ones with
+  // the last. Never drop bytes from a punctuation-only input.
+  bool spoken = false;
+  std::size_t boundary = std::string_view::npos;
+  constexpr std::u32string_view wide = U"。！？…";
+  constexpr std::u32string_view stops = U".!?。！？…";
+  constexpr std::u32string_view closing = U"」』）”’\"')]";
+  for (auto i = first; i < text.size();) {
+    std::size_t length = 0;
+    const auto cp = chat::DecodeUtf8At(text, i, length);
+    const auto at = i;
+    i += length;
+    if (tokenizer::unicode::IsLetter(cp) || tokenizer::unicode::IsNumber(cp)) {
+      if (boundary != std::string_view::npos) {
+        sentence_end = boundary;
+        // Choose once for the whole utterance, even across driver requeues.
+        if (!seed) seed = std::random_device{}();
+        return;
+      }
+      spoken = true;
+    }
+    if (!spoken || boundary != std::string_view::npos) continue;
+    if (cp == '\n') {
+      const auto next = text.find_first_not_of(" \t\r", i);
+      if (next < text.size() && text[next] == '\n')
+        boundary = text.find_last_not_of(spaces, at) + 1;
+      continue;
+    }
+    if (!stops.contains(cp)) continue;
+    bool unspaced = wide.contains(cp);
+    while (i < text.size()) {
+      const auto next = chat::DecodeUtf8At(text, i, length);
+      if (!stops.contains(next) && !closing.contains(next)) break;
+      unspaced |= wide.contains(next);
+      i += length;
+    }
+    if (!unspaced && i < text.size() && !spaces.contains(text[i])) continue;
+    if (cp == '.' && i == at + 1 && SpeechAbbreviation(text.substr(first, at - first))) continue;
+    boundary = i;
+  }
+}
+
 std::string_view SpeechFormatsJson() {
-  return chat::media::Available() ? R"(["pcm","wav","flac","opus","ogg","aac","m4a"])"
+  return chat::media::Available() ? R"(["pcm","wav","mp3","flac","opus","ogg","aac","m4a"])"
                                   : R"(["pcm","wav"])";
 }
 
@@ -1023,6 +1096,7 @@ std::string_view SpeechMime(std::string_view format) {
   if (format == "pcm") return "audio/pcm";
   if (format == "wav") return "audio/wav";
   if (chat::media::Available()) {
+    if (format == "mp3") return "audio/mpeg";
     if (format == "flac") return "audio/flac";
     if (format == "ogg" || format == "opus") return "audio/ogg";
     if (format == "aac") return "audio/aac";

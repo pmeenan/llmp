@@ -18,7 +18,7 @@ new file mode 100644
 index 0000000..0000001
 --- /dev/null
 +++ b/llmp/CMakeLists.txt
-@@ -0,0 +1,168 @@
+@@ -0,0 +1,175 @@
 +# SPDX-FileCopyrightText: 2026 llmpalooza contributors
 +# SPDX-License-Identifier: Apache-2.0
 +
@@ -70,6 +70,9 @@ index 0000000..0000001
 +endif()
 +if(NOT TARGET llmp_dav1d)
 +  message(FATAL_ERROR "llmp_ffmpeg needs the dav1d component added first")
++endif()
++if(NOT TARGET llmp_lame)
++  message(FATAL_ERROR "llmp_ffmpeg needs the lame component added first")
 +endif()
 +
 +cmake_path(GET CMAKE_CURRENT_SOURCE_DIR PARENT_PATH ff_src)
@@ -142,20 +145,24 @@ index 0000000..0000001
 +endif()
 +
 +cmake_host_system_information(RESULT jobs QUERY NUMBER_OF_LOGICAL_CORES)
++if(DEFINED ENV{CMAKE_BUILD_PARALLEL_LEVEL} AND "$ENV{CMAKE_BUILD_PARALLEL_LEVEL}" MATCHES "^[1-9][0-9]*$")
++  set(jobs "$ENV{CMAKE_BUILD_PARALLEL_LEVEL}")
++endif()
++get_target_property(lame_inc llmp_lame INTERFACE_INCLUDE_DIRECTORIES)
 +ExternalProject_Add(llmp_ffmpeg_build
 +  SOURCE_DIR "${ff_src}"
 +  BINARY_DIR "${ff_build}"
 +  INSTALL_DIR "${ff_prefix}"
 +  DOWNLOAD_COMMAND ""
 +  UPDATE_COMMAND ""
-+  DEPENDS llmp_dav1d
++  DEPENDS llmp_dav1d llmp_lame
 +  CONFIGURE_COMMAND
 +    ${CMAKE_COMMAND} -E env "PKG_CONFIG_LIBDIR=${ff_pc}" "PKG_CONFIG_PATH="
 +    "${ff_src}/configure" --prefix=<INSTALL_DIR> --libdir=<INSTALL_DIR>/lib
 +    --cc=${CMAKE_C_COMPILER} --ar=${CMAKE_AR} --nm=${CMAKE_NM} --ranlib=${CMAKE_RANLIB}
 +    --strip=${CMAKE_STRIP} --pkg-config=${LLMP_FFMPEG_PKG_CONFIG} --pkg-config-flags=--static
 +    --arch=${ff_arch} --target-os=linux ${cross_flags} ${sysroot_flags}
-+    "--extra-cflags=${cflags}" "--extra-ldflags=${ldflags}"
++    "--extra-cflags=${cflags} -I${lame_inc}" "--extra-ldflags=${ldflags} -L$<TARGET_FILE_DIR:llmp_lame>"
 +    --enable-shared --disable-static --enable-pic --disable-stripping
 +    --disable-gpl --disable-version3 --disable-nonfree
 +    --disable-autodetect --enable-pthreads --disable-everything
@@ -164,7 +171,7 @@ index 0000000..0000001
 +    --host-cc=${CMAKE_C_COMPILER}
 +    --enable-avformat --enable-avcodec --enable-swresample --enable-swscale --enable-libdav1d
 +    --enable-decoder=${decoders} --enable-demuxer=${demuxers} --enable-parser=${parsers}
-+    --enable-encoder=flac,opus,aac --enable-muxer=flac,ogg,ipod,mp4,adts
++    --enable-libmp3lame --enable-encoder=flac,opus,aac,libmp3lame --enable-muxer=flac,ogg,ipod,mp4,adts,mp3
 +    --enable-bsf=${bsfs} ${asm_flags}
 +  BUILD_COMMAND ${LLMP_FFMPEG_MAKE} -j${jobs}
 +  INSTALL_COMMAND ${LLMP_FFMPEG_MAKE} install

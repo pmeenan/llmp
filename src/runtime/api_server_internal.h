@@ -627,6 +627,7 @@ struct Server::Channel {
   std::int64_t created = 0;
   bool stream = false;  // SSE
   bool transcript_sent = false;
+  bool speech_sent = false;
   std::vector<std::uint8_t> audio;
   std::size_t audio_offset = 0;
   struct Candidates {
@@ -857,7 +858,7 @@ struct Server::Channel {
       }
       PutHead(error.status, server_detail::kJson, json.size(), std::move(extra));
       PutBody(json);
-    } else if (!audio.empty()) {
+    } else if (speech_sent) {
       keep_alive = false;
       ended = true;
       return;

@@ -1749,7 +1749,15 @@ void Server::Flush(Connection& c) {
             const auto n = std::min<std::size_t>(16384, ch.audio.size() - ch.audio_offset);
             ch.PutBody({reinterpret_cast<const char*>(ch.audio.data() + ch.audio_offset), n});
             ch.audio_offset += n;
-            if (ch.audio_offset == ch.audio.size()) ch.PutEnd();
+            if (ch.audio_offset == ch.audio.size()) {
+              if (ch.parked) {
+                std::vector<std::uint8_t>().swap(ch.audio);
+                ch.response.Reset();
+                UnparkLocked(ch);
+              } else {
+                ch.PutEnd();
+              }
+            }
             ch.unread.Force(*memory_, ch.out.capacity());
           }
           if (!c.channel->out.empty()) {

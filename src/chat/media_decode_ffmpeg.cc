@@ -28,6 +28,7 @@ extern "C" {
 #include <libavutil/dict.h>
 #include <libavutil/error.h>
 #include <libavutil/frame.h>
+#include <libavutil/intreadwrite.h>
 #include <libavutil/log.h>
 #include <libavutil/mem.h>
 #include <libavutil/pixdesc.h>
@@ -983,19 +984,24 @@ std::expected<std::vector<float>, std::string> ResampleSpeech(
 
 std::expected<std::vector<std::uint8_t>, std::string> EncodeAudio(
     std::span<const float> samples, std::uint32_t rate, std::string_view format,
-    const std::function<bool()>& keep_going) {
+    const std::function<bool()>& keep_going, bool streaming) {
   Quiet();
+  const bool mp3 = format == "mp3";
   const bool opus = format == "opus" || format == "ogg";
   const bool flac = format == "flac";
-  if ((!opus && !flac && format != "aac" && format != "m4a") || samples.empty() || rate < 7350 ||
-      rate > 192000)
+  if ((!mp3 && !opus && !flac && format != "aac" && format != "m4a") || samples.empty() ||
+      rate < 7350 || rate > 192000)
     return Refused("unsupported speech format or rate");
   AudioSink sink;
   sink.bytes.reserve(AudioOutputBound(samples.size(), rate));
   std::vector<float> converted;
   static constexpr auto kAacRates = std::to_array<std::uint32_t>(
       {96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350});
-  if (!flac && rate != 48000 && (opus || !std::ranges::contains(kAacRates, rate))) {
+  static constexpr auto kMp3Rates =
+      std::to_array<std::uint32_t>({48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000});
+  const bool supported =
+      mp3 ? std::ranges::contains(kMp3Rates, rate) : std::ranges::contains(kAacRates, rate);
+  if (!flac && rate != 48000 && (opus || !supported)) {
     auto result = ResampleSpeech(samples, rate, keep_going);
     if (!result) return Refused(result.error());
     converted = std::move(*result);
@@ -1004,7 +1010,10 @@ std::expected<std::vector<std::uint8_t>, std::string> EncodeAudio(
   }
   const char* container = format == "aac" ? "adts" : "ipod";
   const char* encoder = "aac";
-  if (opus) {
+  if (mp3) {
+    container = "mp3";
+    encoder = "libmp3lame";
+  } else if (opus) {
     container = "ogg";
     encoder = "opus";
   } else if (flac) {
@@ -1042,12 +1051,32 @@ std::expected<std::vector<std::uint8_t>, std::string> EncodeAudio(
   if (rc < 0) return Refused("opening speech encoder: " + AvError(rc));
   if (ctx->frame_size <= 0) return Refused("speech encoder has no fixed frame size");
   rc = avcodec_parameters_from_context(stream->codecpar, ctx.get());
-  if (rc >= 0) rc = avformat_write_header(mux, nullptr);
+  // A streamed sentence is a run of MPEG frames. An ID3 or per-file
+  // duration header in the middle would break concatenation.
+  AVDictionary* options = nullptr;
+  if (mp3 && streaming && rc >= 0) {
+    rc = av_dict_set(&options, "id3v2_version", "0", 0);
+    if (rc >= 0) rc = av_dict_set(&options, "write_xing", "0", 0);
+  }
+  if (rc >= 0) rc = avformat_write_header(mux, &options);
+  av_dict_free(&options);
   if (rc < 0) return Refused("speech header: " + AvError(rc));
+  bool first_packet = true;
   auto send = [&](AVFrame* input) -> int {
     int status = avcodec_send_frame(ctx.get(), input);
     if (status < 0) return status;
     while ((status = avcodec_receive_packet(ctx.get(), packet.get())) >= 0) {
+      // FFmpeg 9.1's audio frame queue splits encoder delay across packets
+      // at low MP3 rates. Its Xing writer reads only the first nonzero
+      // skip. Give it the full delay once, preserving end padding.
+      if (mp3 && !streaming && ctx->initial_padding > ctx->frame_size) {
+        std::size_t size = 0;
+        auto* skip = av_packet_get_side_data(packet.get(), AV_PKT_DATA_SKIP_SAMPLES, &size);
+        if (skip && size >= 10) {
+          AV_WL32(skip, first_packet ? static_cast<std::uint32_t>(ctx->initial_padding) : 0U);
+          first_packet = false;
+        }
+      }
       av_packet_rescale_ts(packet.get(), ctx->time_base, stream->time_base);
       status = av_write_frame(mux, packet.get());
       av_packet_unref(packet.get());

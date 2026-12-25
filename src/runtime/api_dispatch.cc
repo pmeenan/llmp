@@ -436,17 +436,30 @@ void Server::Respond(Pending& pending, int status, std::string_view content_type
     blocked_ = false;
     RemoveRunning(pending.channel);
     if (channel.gone || channel.ended) return;
-    if (channel.head_sent) {
+    if (status == 200 && pending.audio_speech && pending.audio_speech->stream) {
+      if (!channel.head_sent) channel.PutHead(status, content_type, std::nullopt);
+      channel.speech_sent = true;
+      channel.audio_offset = 0;
+      channel.audio = std::move(audio);
+      channel.response = std::move(resp_charge);
+      if (pending.audio_speech->MoreSpeech()) {
+        // Flush requeues when it frames the last 16 KiB block. With no
+        // bytes to frame, the next sentence is ready immediately.
+        channel.parked = true;
+        parked_.push_back(std::move(pending));
+        if (channel.audio.empty()) {
+          channel.response.Reset();
+          UnparkLocked(channel);
+        }
+      } else if (channel.audio.empty()) {
+        channel.PutEnd();
+      }
+    } else if (channel.head_sent) {
       if (status == 200)
         channel.PutEnd();
       else
         channel.PutError(failure ? *failure
                                  : server_detail::Refusal(status, "media stream interrupted"));
-    } else if (status == 200 && pending.audio_speech && pending.audio_speech->stream) {
-      channel.PutHead(status, content_type, std::nullopt);
-      channel.audio = std::move(audio);
-      channel.response = std::move(resp_charge);
-      if (channel.audio.empty()) channel.PutEnd();
     } else {
       channel.PutHead(status, content_type, body.size());
       channel.body = std::move(body);
@@ -828,7 +841,7 @@ void Server::Serve(Pending& pending, int wake_fd, const std::function<bool()>& o
               !at->channel->gone) {
             at->channel->queued = false;
             running_.push_back(at->channel);
-            at->started = Clock::now();
+            if (!at->started) at->started = Clock::now();
             peer_recovered.push_back(BeatLocked(Phase::kStarting, 0));
             peers.push_back(std::move(*at));
             at = queue_.erase(at);
@@ -863,8 +876,11 @@ void Server::Serve(Pending& pending, int wake_fd, const std::function<bool()>& o
     std::vector<Clock::time_point> starts;
     for (auto* member : members) {
       if (!member->audio_speech) continue;
-      starts.push_back(member->started.value_or(started));
+      // A requeued sentence has already cleared the queue deadline.
+      if (!member->started) member->started = started;
+      starts.push_back(*member->started);
       streams.emplace_back(*this, *member, wake_fd, on_wake, starts.back());
+      member->audio_speech->NextSentence();
       requests.push_back(&*member->audio_speech);
       exchanges.push_back(&streams.back());
     }
@@ -894,11 +910,11 @@ void Server::Serve(Pending& pending, int wake_fd, const std::function<bool()>& o
         content_type = server_detail::kJson;
         body = ErrorJson(result.error());
       }
-      Respond(member, status, content_type, std::move(body), std::move(audio), nullptr,
-              std::move(streams[i].speech_charge));
       Log(std::format("request {}: {} {} (audio, a batch of {}), {} bytes, {:.3f} s",
                       member.channel->id, member.audio_speech->model, status, members.size(),
                       speech_bytes, Seconds(Clock::now() - starts[i])));
+      Respond(member, status, content_type, std::move(body), std::move(audio), nullptr,
+              std::move(streams[i].speech_charge));
     }
     backend_.AfterResponse();
     Progress(Phase::kIdle, 0);

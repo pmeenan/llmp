@@ -849,8 +849,8 @@ explicit low-detail media input.
       LGPL-only FFmpeg 9.1 encoding for `flac`, Ogg `opus`, ADTS `aac`, and
       `m4a` plus compressed decode (`mp3`/`opus`/`flac`/`ogg`/`aac`/`m4a`/
       `wav`), chunked streaming output, and playback `speed` (`0.25–4.0`);
-      `mp3` encode returns honest HTTP 400 and incremental low-TTFA encode
-      is carried forward.
+      M4.1-H1 adds LAME MP3 output and sentence delivery for PCM, MP3,
+      ADTS and chained Ogg Opus. Real-model TTFA measurement remains open.
 - [x] **STT timestamps, streaming & translation (`/v1/audio/transcriptions`,
       `/v1/audio/translations`):** implemented `timestamp_granularities`,
       multi-cue `srt`/`vtt`, `stream: true`, and `POST /v1/audio/translations`.
