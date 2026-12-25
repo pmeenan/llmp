@@ -410,7 +410,10 @@ bool Llm::PromptSession::CanJoin(const PromptSession& peer) const {
     return false;
   const auto a = NextUnit();
   const auto b = peer.NextUnit();
+  using Labels = std::span<const std::int32_t>;
   return a && b && a->phase == Phase::kChunk && b->phase == Phase::kChunk &&
+         std::ranges::equal(a->want_head ? Labels{labels_} : Labels{},
+                            b->want_head ? Labels{peer.labels_} : Labels{}) &&
          model_.CompatiblePrefill(static_cast<std::uint32_t>(branch_.history_.size()), a->rows,
                                   static_cast<std::uint32_t>(peer.branch_.history_.size()), b->rows,
                                   a->want_head, b->want_head);
@@ -717,11 +720,12 @@ Status Llm::PromptSession::Advance(const PrefillGoOn& go_on, bool defer_capacity
   }
   if (next->phase == Phase::kReuse) {
     Status reused;
-    // Serial literal scoring historically starts from an already-empty healthy
-    // state. Preserve that completed boundary instead of clearing it twice.
-    const bool empty_scorer = scoring_ && fresh_ && branch_.history_.empty() &&
-                              !branch_.needs_clear_ && !model_.SpilledFor(branch_) &&
-                              model_.StateUsableFor(branch_) && model_.CursorFor(branch_) == 0;
+    // Literal and selected-label scoring both retire completed work with
+    // a clear. Preserve that healthy boundary instead of clearing twice.
+    const bool empty_scorer = (scoring_ || !labels_.empty()) && fresh_ &&
+                              branch_.history_.empty() && !branch_.needs_clear_ &&
+                              !model_.SpilledFor(branch_) && model_.StateUsableFor(branch_) &&
+                              model_.CursorFor(branch_) == 0;
     branch_.last_reuse_ = "nothing";
     if (!empty_scorer)
       reused =

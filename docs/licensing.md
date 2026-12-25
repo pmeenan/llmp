@@ -1765,3 +1765,11 @@ The weights are user-installed, never bundled with the runtime.
 Both templates are permissive core material under Apache-2.0. Retain the
 license and attribution on redistribution. Transformers and PyTorch run
 only in the reference container.
+
+## BGE reranker v2 M3
+
+The [pinned BAAI model card](https://huggingface.co/BAAI/bge-reranker-v2-m3/blob/953dc6f6f85a1b2dbfca4c34a2796e7dde08d41e/README.md)
+declares Apache-2.0. The NAS archive verified all 13 selected files at
+`953dc6f6f85a1b2dbfca4c34a2796e7dde08d41e`, including the 2,271,071,852-byte
+FP32 safetensors file and SentencePiece tokenizer. These are external model
+inputs under D-087. No upstream implementation code or weights are bundled.

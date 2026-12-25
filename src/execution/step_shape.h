@@ -77,7 +77,7 @@ struct Segment {
   // optional explicit positions, sparse output_rows, and 1D (owner_id, q_id)
   // tag pairs (q_tags [2, rows], cell_tags [2, read_cells]).
   bool decision = false;
-  // When decision && label_count > 0, head.linear gathers only these candidate
+  // When label_count > 0, head.linear gathers only these candidate
   // label rows (I32 [label_count]) instead of computing the full vocabulary.
   std::uint32_t label_count = 0;
 

@@ -710,7 +710,8 @@ TEST(DecisionLmHeadTest, HeadEmitRefusesDecisionLabelSelectionWithPrefixOrMultiP
   constexpr std::uint64_t kWidth = 64;
   constexpr std::uint64_t kVocab = 16;
 
-  auto run_head = [&](std::int64_t rows_prefix, const llmp::format::TensorFormat& wfmt) {
+  auto run_head = [&](std::int64_t rows_prefix, const llmp::format::TensorFormat& wfmt,
+                      bool joined = false) {
     std::vector<spec::Param> pvec{{"gather", true}};
     if (rows_prefix > 0) pvec.push_back({"rows", rows_prefix});
     spec::ComponentRef head_ref{
@@ -728,13 +729,17 @@ TEST(DecisionLmHeadTest, HeadEmitRefusesDecisionLabelSelectionWithPrefixOrMultiP
         builder.Input(ir::Dense(llmp::format::Encoding::kF32, ir::ShapeOf({kWidth, 4})), "x");
     const ir::TensorId w = builder.Weight(wfmt, ir::WeightRef{.role = 0}, "weight");
     EXPECT_TRUE(builder.ok()) << builder.error()->detail;
-    const std::vector<comp::SegmentRows> segs{{.first_row = 0,
-                                               .rows = 4,
-                                               .past = 0,
-                                               .read_cells = 16,
-                                               .outputs = 1,
-                                               .decision = true,
-                                               .label_count = 4}};
+    std::vector<comp::SegmentRows> segs{{.first_row = 0,
+                                         .rows = 4,
+                                         .past = 0,
+                                         .read_cells = 16,
+                                         .outputs = 1,
+                                         .decision = true,
+                                         .label_count = 4}};
+    if (joined) {
+      segs = {{.first_row = 0, .rows = 2, .read_cells = 16, .outputs = 1, .label_count = 2},
+              {.first_row = 2, .rows = 2, .read_cells = 16, .outputs = 1, .label_count = 2}};
+    }
     comp::StepContext step(builder, segs, false);
     comp::Fragment frag{
         .b = builder,
@@ -744,12 +749,19 @@ TEST(DecisionLmHeadTest, HeadEmitRefusesDecisionLabelSelectionWithPrefixOrMultiP
         .weight = [&](std::uint16_t) { return w; },
         .stream_needed = true,
     };
-    return def->emit(frag);
+    auto result = def->emit(frag);
+    if (result) {
+      EXPECT_TRUE(builder.ok());
+      EXPECT_EQ(builder.tensor(result->logits).ne(0), joined ? 2U : 4U);
+      EXPECT_EQ(builder.tensor(result->logits).ne(1), joined ? 2U : 1U);
+    }
+    return result;
   };
 
   // Single-part BF16 with prefix == 0 succeeds.
   const auto single_fmt = ir::Dense(llmp::format::Encoding::kBF16, ir::ShapeOf({kWidth, kVocab}));
   EXPECT_TRUE(run_head(0, single_fmt).has_value());
+  EXPECT_TRUE(run_head(0, single_fmt, true).has_value());
   // prefix != 0 must fail when label_count > 0.
   EXPECT_FALSE(run_head(8, single_fmt).has_value());
   // Valid multi-part split format (ir::UnitBytes == 0) must fail when label_count > 0.

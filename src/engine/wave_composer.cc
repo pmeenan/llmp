@@ -32,7 +32,7 @@ pl::Phase DispatchPhase(const model::Batching& caps, const PendingWork& p) {
 auto Kind(const model::Batching& caps, const PendingWork& p) {
   return std::make_tuple(p.stage, static_cast<int>(DispatchPhase(caps, p)), p.row_invariant,
                          caps.mixed_greedy ? false : p.greedy, caps.mixed_heads || p.want_head,
-                         p.hidden, p.hidden_logits);
+                         p.hidden, p.hidden_logits, p.label_count);
 }
 bool Join(const model::Batching& caps, const PendingWork& first, const PendingWork& next,
           std::size_t owners, std::uint32_t rows, std::uint32_t first_read,
@@ -263,6 +263,7 @@ Composition WaveComposer::Compose(std::span<const PendingWork> pending) const {
                                    .spans = p.spans,
                                    .packed = p.packed,
                                    .decision = p.decision,
+                                   .label_count = p.label_count,
                                    .origin_phase = DispatchPhase(caps_, p) != p.phase
                                                        ? std::optional(p.phase)
                                                        : std::nullopt});
@@ -339,6 +340,7 @@ std::expected<std::size_t, WaveComposer::PredictionError> WaveComposer::ComposeP
                               .spans = p.spans,
                               .packed = p.packed,
                               .decision = p.decision,
+                              .label_count = p.label_count,
                               .origin_phase = DispatchPhase(caps_, p) != p.phase
                                                   ? std::optional(p.phase)
                                                   : std::nullopt});
@@ -360,6 +362,7 @@ StepAuthorization WaveComposer::Authorize(const ModelRunner& runner, const Pendi
   permit.past_ = work.past;
   permit.rows_ = work.rows;
   permit.outputs_ = work.outputs;
+  permit.label_count_ = work.label_count;
   permit.want_head_ = work.want_head;
   permit.greedy_ = work.greedy;
   permit.sampled_ = work.sampled;

@@ -1031,6 +1031,48 @@ TEST_F(CompilerTransferTest, TwoPaidFuturesReleaseCompilerBeforeTheNextBuild) {
   EXPECT_TRUE(compiler_->Acquire(compiler_bytes_));
 }
 
+class LabelSelectionTest : public ModelRunnerTest {
+ protected:
+  ts::FakeSourceOptions SourceOptions() override {
+    auto options = ModelRunnerTest::SourceOptions();
+    options.head_rows = 8;
+    options.head_supports_label_gather = true;
+    return options;
+  }
+};
+
+TEST_F(LabelSelectionTest, OrdinarySegmentsRejectMismatchedAndOutOfRangeLabels) {
+  auto shape = Shape(pl::Phase::kPrefill, {Seg(0, 0, 1, 1), Seg(1, 0, 1, 1)});
+  for (auto& segment : shape.segments) segment.label_count = 2;
+  const std::array<std::int32_t, 1> tokens{1};
+  const std::array<std::int32_t, 2> labels{0, 7};
+  auto other = labels;
+  std::array<en::SegmentWork, 2> work{
+      {{.tokens = tokens, .label_ids = labels}, {.tokens = tokens, .label_ids = other}}};
+  const auto permit = [&](std::uint32_t slot, std::uint32_t count) {
+    return en::WaveComposer::Authorize(
+        *runner_, {.slot = slot, .phase = pl::Phase::kPrefill, .label_count = count});
+  };
+  std::array permits{permit(0, 1), permit(1, 2)};
+  const auto refused = [&](std::string_view reason) {
+    auto result =
+        runner_->RunStep({.shape = shape, .work = work, .ahead = {}, .authorization = permits});
+    ASSERT_FALSE(result);
+    EXPECT_EQ(result.error().what, reason);
+  };
+  refused("step differs from its exact execution permit");
+  permits[0] = permit(0, 2);
+  other = {7, 0};
+  refused("joined segments require identical label IDs and counts");
+  work[1].label_ids = std::span(other).first(1);
+  refused("joined segments require identical label IDs and counts");
+  work[0].label_ids = work[1].label_ids = other;
+  for (const auto invalid : {-1, 8}) {
+    other[1] = invalid;
+    refused("label_id is out of vocabulary range");
+  }
+}
+
 TEST_F(ModelRunnerTest, MeasuresTheWidestShapesAtSetup) {
   // The widest shape's inputs and outputs, a quarter's margin, and the
   // working-set plan floor summing setup shapes' host bytes + expected graph bytes.

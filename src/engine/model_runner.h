@@ -449,7 +449,7 @@ struct SegmentWork {
   // (2 * read_cells). Unused/padding cells carry owner_id = -1.
   std::span<const std::int32_t> q_tags{};
   std::span<const std::int32_t> cell_tags{};
-  // Optional selected candidate label token IDs for decision segments
+  // Optional output token IDs, shared by every segment in a joined step
   // (length == Segment::label_count), gathered before head.linear.
   std::span<const std::int32_t> label_ids{};
   // Device-native sampled drafting (Phase::kDraft): when >= 0, async D2D-stash
@@ -486,7 +486,7 @@ class StepAuthorization {
   std::uint32_t slot_ = 0;
   std::uint16_t stage_ = 0;
   planner::Phase phase_ = planner::Phase::kPrefill;
-  std::uint32_t past_ = 0, rows_ = 0, outputs_ = 0;
+  std::uint32_t past_ = 0, rows_ = 0, outputs_ = 0, label_count_ = 0;
   bool want_head_ = false, greedy_ = false, sampled_ = false, hidden_ = false, embeds_ = false,
        spans_ = false, hidden_logits_ = false;
   FeatureFrom feature_;

@@ -845,6 +845,31 @@ TEST_F(SlotLifecycleTest, KeptFilesAreAdoptedOnlyWhenTheLayoutAndFootprintMatch)
   EXPECT_EQ(p[2], 0x52);
 }
 
+TEST_F(SlotLifecycleTest, JoinedClearValidatesAllOwnersBeforeZeroing) {
+  Select({0, 1});
+  ASSERT_TRUE(node_.BeginRequest(0, slots().execution(), "joined clear"));
+  constexpr std::array owners{0U, 1U};
+  for (const auto index : owners) {
+    ASSERT_TRUE(slots().ReserveStateThrough(index, 300));
+    ASSERT_TRUE(slots().SetPositions(index, 300));
+    Fill(index, Used(index), 0xA1);
+  }
+  EXPECT_FALSE(slots().ClearMany(std::array{0U, 0U}));
+  auto borrow = slots().Borrow(1);
+  ASSERT_TRUE(borrow);
+  EXPECT_FALSE(slots().ClearMany(owners));
+  borrow->Return();
+  for (const auto index : owners) EXPECT_TRUE(All(index, Used(index), 0xA1));
+  ASSERT_TRUE(slots().ClearMany(owners));
+  for (const auto index : owners) {
+    EXPECT_EQ(slots().positions(index), 0U);
+    EXPECT_EQ(slots().used_bytes(index), 0U);
+    ASSERT_TRUE(slots().ReserveStateThrough(index, 300));
+    EXPECT_TRUE(All(index, Used(index), 0x00));
+  }
+  ASSERT_TRUE(node_.EndRequest(0));
+}
+
 TEST_F(SlotLifecycleTest, AClearKeepsItsHeldPeersAndResetsTheSlot) {
   Select({0, 1});
   ASSERT_TRUE(node_.BeginRequest(0, slots().execution(), "test request"));
@@ -2333,6 +2358,17 @@ TEST_F(ForkSlotTest, ARefusedMoveFallsBackToCopying) {
   EXPECT_EQ(Read(1), expected);
   auto grown = slots().ReserveStateThrough(0, kN);
   EXPECT_TRUE(grown) << llmp::test_support::Failed(grown).value_or("");
+
+  // Fork back from the surviving owner. Copying its blocks must not
+  // reacquire the second retiring owner's leases before its discard.
+  ASSERT_TRUE(slots().Fork(0, 1, settled));
+  refuse_move_ = true;
+  const auto copied = slots().release_stats().copied;
+  auto cleared = slots().ClearMany(std::array{1U, 0U});
+  ASSERT_TRUE(cleared) << llmp::test_support::Failed(cleared).value_or("");
+  EXPECT_GT(slots().release_stats().copied, copied);
+  EXPECT_EQ(slots().positions(0), 0U);
+  EXPECT_EQ(slots().positions(1), 0U);
   Drop();
   EXPECT_EQ(Residency(), "");
 }

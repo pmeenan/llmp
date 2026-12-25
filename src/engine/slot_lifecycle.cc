@@ -939,68 +939,82 @@ Status SlotLifecycle::SelectSlots(std::span<const std::uint32_t> slots) {
   return RefreshClosures();
 }
 
-Status SlotLifecycle::Clear(std::uint32_t index) {
-  auto found = Find(index);
-  if (!found) return std::unexpected(found.error());
-  Slot& slot = **found;
-  if (Borrowed(slot) || verify_pending(index)) {
-    return Refuse("state cannot clear while borrowed or while a verify awaits its Accept");
+Status SlotLifecycle::Clear(std::uint32_t index) { return ClearMany({&index, 1}); }
+
+Status SlotLifecycle::ClearMany(std::span<const std::uint32_t> indices) {
+  if (indices.empty()) return {};
+  SlotMask retiring = 0;
+  for (const auto index : indices) {
+    auto found = Find(index);
+    if (!found) return std::unexpected(found.error());
+    const auto bit = SlotMask{1} << index;
+    if (retiring & bit) return Refuse("duplicate slot in clear");
+    retiring |= bit;
+    if (Borrowed(**found) || verify_pending(index))
+      return Refuse("state cannot clear while borrowed or while a verify awaits its Accept");
+    if (!bound_ || cohort_.faulted()) return Refuse("cohort requires retirement");
+    if (auto active = cohort_.Check(node_, stream_, index); !active) return active;
   }
-  if (!bound_ || cohort_.faulted()) return Refuse("cohort requires retirement");
-  if (auto active = cohort_.Check(node_, stream_, index); !active) return active;
   if (options_.before_content_change) {
-    if (auto ok = options_.before_content_change(index, false); !ok) return ok;
+    for (const auto index : indices)
+      if (auto ok = options_.before_content_change(index, false); !ok) return ok;
   }
-  if (options_.invalidate) options_.invalidate(index);
-  if (options_.content_changed) options_.content_changed(index);
-  // Zeroed in place, the discard keeps the resident backing for the next
-  // conversation's growth (LiveState::ZeroForReuse). From the first zeroing
-  // on, whatever follows fails, no stage's file holds it.
-  for (Stage& stage : slot.stages) stage.track.Lost();
-  std::vector<bool> keep(slot.stages.size(), false);
-  if (!slot.spilled) {
+  // Keep every lease until the last zeroing job has completed. A failed
+  // job makes earlier zeroed owners unusable as well, even before discard.
+  std::vector<SlotMask> keep(options_.stages.size());
+  for (const auto index : indices) {
+    auto& slot = slots_[index];
+    if (options_.invalidate) options_.invalidate(index);
+    if (options_.content_changed) options_.content_changed(index);
+    for (Stage& stage : slot.stages) stage.track.Lost();
+    if (slot.spilled) continue;
     for (std::size_t s = 0; s < slot.stages.size(); ++s) {
       if (options_.stages[s].layout.bytes == 0) continue;
       auto zeroed = slot.stages[s].live->ZeroForReuse(node_, slot.fence, stream_);
       if (!zeroed) {
-        Quarantine(slot);
+        QuarantineOwners(indices);
         CheckFailedJob();
         return std::unexpected(zeroed.error());
       }
-      keep[s] = *zeroed;
+      if (*zeroed) keep[s] |= SlotMask{1} << index;
     }
   }
-  // Only this slot's state leaves the held request; the shared extents and
-  // every other active slot's state stay protected.
-  if (auto others = RefreshClosures(cohort_.active() & ~(SlotMask{1} << index)); !others) {
-    return others;
-  }
-  InvalidateReserved(slot);
-  const auto unmapped = CaptureMapped(slot);
-  Status cleared;
-  for (std::size_t s = 0; s < slot.stages.size(); ++s) {
-    if (options_.stages[s].layout.bytes == 0) continue;
-    auto discarded = slot.stages[s].live->DiscardGrowingState(node_, keep[s]);
-    if (!discarded && cleared) cleared = discarded;
-  }
-  // Blocks others hold stay where they are, in the old region (R3e2):
-  // this slot's next conversation grows in another, or (that cheaper, or
-  // the move refused) their sharers copy them. Best effort: a slot whose
-  // sharers' copies failed keeps them detached, and growth over them
-  // refuses until their holders end.
-  if (cleared) std::ignore = MoveOffHeld(slot);
-  if (cleared) cleared = ResetSlot(slot);
-  // M6 F79: best effort once reset; clean orphaned blocks only (no
-  // uncharged write-back on an active slot's Clear).
-  if (cleared && !unmapped.empty()) {
-    std::ignore = ReleaseOrphanedHomes(index, unmapped, /*may_write=*/false);
+  if (auto others = RefreshClosures(cohort_.active() & ~retiring); !others) return others;
+  Status result;
+  for (const auto index : indices) {
+    auto& slot = slots_[index];
+    InvalidateReserved(slot);
+    const auto unmapped = CaptureMapped(slot);
+    Status cleared;
+    for (std::size_t s = 0; s < slot.stages.size(); ++s) {
+      if (options_.stages[s].layout.bytes == 0) continue;
+      auto discarded =
+          slot.stages[s].live->DiscardGrowingState(node_, (keep[s] & (SlotMask{1} << index)) != 0);
+      if (!discarded && cleared) cleared = discarded;
+    }
+    // Blocks others hold stay where they are, in the old region (R3e2):
+    // this slot's next conversation grows in another, or (that cheaper, or
+    // the move refused) their sharers copy them. Best effort: a slot whose
+    // sharers' copies failed keeps them detached, and growth over them
+    // refuses until their holders end.
+    if (cleared) std::ignore = MoveOffHeld(slot, retiring);
+    if (cleared) cleared = ResetSlot(slot);
+    // M6 F79: best effort once reset; clean orphaned blocks only (no
+    // uncharged write-back on an active slot's Clear).
+    if (cleared && !unmapped.empty()) {
+      std::ignore = ReleaseOrphanedHomes(index, unmapped, /*may_write=*/false);
+    }
+    if (!cleared) {
+      Quarantine(slot);
+      if (result) result = std::move(cleared);
+    }
   }
   // What this slot held of retired regions may have been the last holder.
   for (std::size_t s = 0; s < pool_.size(); ++s) {
     if (!pool_[s].empty()) CollectRetired(s);
   }
   if (auto refreshed = RefreshClosures(); !refreshed) return refreshed;
-  return cleared;
+  return result;
 }
 
 Status SlotLifecycle::ClearIdle(std::uint32_t index, bool may_write) {
@@ -2018,7 +2032,7 @@ std::expected<LiveState*, std::string> SlotLifecycle::MoveOff(Slot& slot, std::s
   return free;
 }
 
-Status SlotLifecycle::MoveOffHeld(Slot& slot) {
+Status SlotLifecycle::MoveOffHeld(Slot& slot, SlotMask retiring) {
   Status moved;
   std::vector<std::size_t> held;
   for (std::size_t s = 0; s < slot.stages.size(); ++s) {
@@ -2047,12 +2061,12 @@ Status SlotLifecycle::MoveOffHeld(Slot& slot) {
   if (any && options_.region_moved) options_.region_moved(slot.index);
   // A stage that could not move: the slots mapping its blocks copy them
   // (R3e1), so its next growth is not refused while they live.
-  if (stayed) return ReleaseSharers(slot);
+  if (stayed) return ReleaseSharers(slot, retiring);
   ++release_stats_.moved;
   return moved;
 }
 
-Status SlotLifecycle::ReleaseSharers(Slot& slot) {
+Status SlotLifecycle::ReleaseSharers(Slot& slot, SlotMask retiring) {
   bool copied = false;
   bool held = false;
   Status failed;
@@ -2115,7 +2129,8 @@ Status SlotLifecycle::ReleaseSharers(Slot& slot) {
     }
   }
   if (!copied) return failed;
-  auto refreshed = RefreshClosures();
+  // ClearMany still has owners to discard. Keep their leases released.
+  auto refreshed = RefreshClosures(cohort_.active() & ~retiring);
   Reopen(held && refreshed.has_value(), "a cohort's request after its sharers' copies");
   if (failed && refreshed && copies != 0) ++release_stats_.copied;
   if (!refreshed) return refreshed;

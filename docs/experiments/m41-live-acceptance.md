@@ -117,3 +117,20 @@ signature checks. Wyoming reports ASR models and voices.
 | `m4a` | 49 | `10855` |
 | `comfy` | 1699 | `Paris` |
 | `wyoming` | 14 | `(1, 54)` |
+
+## M4.1-H2 GPU residency check
+
+On 2026-12-25, `spark` GB10, base `af03fadc4` plus H2, job
+`h2-42gpucheck` (`--gpu-functional --mem 48G`) passed
+`ClassificationGpu.Native` in 8,559 ms. Run
+`build/spark-local/tests/unit/rerank_moderate_gpu_test` with
+`LLMP_TEST_V1_STORE=$HOME/.local/share/llmp/selfart-v1-artifacts`.
+The test sets the connected model set through `SetRealtimePinnedModels`.
+It exercises the server policy directly, without a WebSocket or timer wait.
+
+A third running placement left both rank (connected) and guard (ordinary)
+eligible for reclaim. After dropping idle plans and empty state backing,
+a 746 MiB pressure request evicted 373 ordinary weight extents. Catalog
+reads confirmed rank's resident weight bytes were unchanged. Idle release
+then removed the remaining guard weights while retaining rank. Clearing
+the connected set and repeating idle release removed rank's weights too.

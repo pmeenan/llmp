@@ -131,11 +131,77 @@ of six calls per arm and the observed range in milliseconds.
 | Rerank | 90.420 (88.849–93.061) | 18.468 (17.390–19.056) | 0.204× |
 | Moderation | 77.465 (76.132–78.565) | 184.912 (183.656–186.317) | 2.387× |
 
-Reranking remains slower. Guard's whole-request measurement does not
-separate prefill and decode. Keep phase qualification open for both.
-BAAI/bge-reranker-v2-m3 remains open too. Its XLM-RoBERTa encoder and
-sequence-classification head need a separate mapping and independent
-validation beyond the current causal decoder.
+### M4.1-H2 short-pair rerank measurements on spark
+
+The three-pair request improved 5.72× from F2 to H2 (90.42 → 15.80 ms).
+On short pairs H2 measured 1.024–1.313× versus Transformers BF16.
+D-142 qualification remains unresolved pending longer documents including
+multi-chunk inputs and comparison with the fastest applicable reference,
+including vLLM where applicable.
+
+2026-12-25, base `af03fadc4` plus H2, GB10, spark-local, the same BF16
+reference and fixture as F2. The selected head gathers yes and no before
+projection. Three pairs return six FP32 scores to the caller (768 bytes
+of aligned staging instead of 1,820,160). The three native probabilities
+remained 0.995501, 0.0000115472 and 0.0530721 at the precision printed.
+The maximum absolute difference from Transformers was 0.005647 or less.
+
+A warm three-pair profile (median of three after two warmups) measured
+89.687 ms with the full head. Preparation took 0.198 ms, branch selection
+0.590 ms, prompt setup 0.973 ms, RunPromptWave 81.696 ms and clear
+5.391 ms. Selected projection and avoiding a redundant clear brought
+the total to 84.909 ms, with 77.845 ms still in RunPromptWave.
+GPU kernels accounted for about 10 ms per call in a separate 25-call
+Nsight trace. CPU samples showed repeated planning. Split attention
+needed 3,244,032 bytes of pool scratch, more than the 2 MiB measured
+at setup. Probing an unaligned first-bucket tail (127 rows at alignment
+256) brought this to 4 MiB and allowed shared plan hits. The aligned
+128-row probe still gave 2 MiB. Completed slots now retire together.
+
+Exclusive `spark` job `h2-42final`, two warmups per arm and three
+interleaved ABBA blocks per cell. Each arm used the median of ten calls.
+A ran the native in-process backend. B ran Transformers with left padding,
+`use_cache=False`, `logits_to_keep=1` and synchronized score readback.
+Both included rendering, tokenization and scoring with loaded models.
+The single request used all three F2 documents. C1/C2/C4 used one
+document per concurrent request in fixture order with “China is in Asia.”
+fourth. The only inference phase is prefill. Times below are medians of
+60 calls per engine. Ratios and 95% intervals use the paired blocks in
+`tools/parity_gate.py --equiv-bound 0.01`.
+
+| Workload | Native ms | Transformers ms | Ratio | 95% interval | Gate |
+| --- | ---: | ---: | ---: | ---: | --- |
+| One request, three pairs | 15.802 | 16.702 | 1.0521× | 0.9927–1.1150 | parity |
+| C1 | 9.854 | 11.945 | 1.1994× | 0.9982–1.4413 | parity |
+| C2 | 12.364 | 16.200 | 1.3131× | 1.2741–1.3533 | faster |
+| C4 | 19.008 | 19.524 | 1.0241× | 1.0015–1.0473 | faster |
+
+<details>
+<summary>Arm medians in milliseconds, in ABBA order</summary>
+
+| Workload | Block 1 | Block 2 | Block 3 |
+| --- | --- | --- | --- |
+| Three pairs | 15.53465, 16.88300, 16.51089, 15.74080 | 15.73965, 16.69368, 16.71212, 15.62660 | 15.80665, 17.05963, 17.06217, 17.55815 |
+| C1 | 10.74830, 11.96490, 11.94947, 10.73480 | 10.64115, 12.00839, 11.71849, 9.16646 | 9.18326, 12.00758, 11.78060, 9.24834 |
+| C2 | 12.43000, 16.31909, 16.19735, 12.63085 | 12.40160, 16.56873, 16.26695, 12.29735 | 12.35175, 16.12664, 16.15643, 12.24320 |
+| C4 | 19.08645, 19.39715, 19.25144, 18.96535 | 18.96040, 19.33070, 19.51208, 19.01485 | 18.90020, 19.71581, 19.85908, 19.37750 |
+
+</details>
+
+Guard's whole-request measurement does not separate prefill and decode.
+Its phase qualification remains open.
+
+### BGE reranker reference only
+
+`BAAI/bge-reranker-v2-m3@953dc6f6f85a1b2dbfca4c34a2796e7dde08d41e`
+is [archived](licensing.md#bge-reranker-v2-m3). On spark, the same
+Transformers image loaded AutoModelForSequenceClassification in FP32
+and applied sigmoid to the three F2 query/document pairs tokenized
+with AutoTokenizer and batch padding. Scores were 0.9998223186,
+0.0000162625 and 0.4141025841. Native support and timing remain open.
+The tokenizer needs Unigram with precompiled normalization and Metaspace.
+The sequence classifier needs absolute positions and post-residual
+LayerNorm in the XLM-RoBERTa encoder and a first-token dense/tanh head.
 
 ## Status and level
 

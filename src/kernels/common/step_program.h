@@ -165,7 +165,7 @@ enum class InputKind : std::uint8_t {
   // attention (owner_id, q_id) tag pairs (components/step.h kQueryTags / kCellTags).
   kQueryTags,
   kCellTags,
-  // I32 [label_count]: selected candidate label token IDs for decision head.linear.
+  // I32 [label_count]: selected candidate label token IDs for head.linear.
   kLabelIds,
 };
 

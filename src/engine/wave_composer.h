@@ -79,6 +79,7 @@ struct PendingWork {
   bool packed = false;
   // Structured decision attention segment (planner::Segment::decision).
   bool decision = false;
+  std::uint32_t label_count = 0;
 };
 
 // NOLINTBEGIN(readability-redundant-member-init)

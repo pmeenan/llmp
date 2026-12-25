@@ -495,8 +495,10 @@ StageExecutionFacts ComponentStepSource::StageFacts(std::uint16_t stage) const {
             if (t.name == b.tensor && t.part == format::PartRole::kData) {
               const std::uint64_t rows = prefix != 0 ? prefix : t.format.shape.ne[1];
               if (rows <= UINT32_MAX) head_rows = static_cast<std::uint32_t>(rows);
-              head_supports_label_gather =
-                  prefix == 0 && ir::UnitBytes(t.format) != 0 && head_rows != 0;
+              head_supports_label_gather = prefix == 0 &&
+                                           instances->output->params.Int("bias_width") == 0 &&
+                                           !instances->output->params.Flag("markov_rnn") &&
+                                           ir::UnitBytes(t.format) != 0 && head_rows != 0;
               break;
             }
           }

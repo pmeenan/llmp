@@ -3026,7 +3026,8 @@ constexpr std::array kQwen3GuardSources{
 };
 
 constexpr std::array kApprovals{
-    // M4.1-F2, docs/model-support.md. Serving checks only.
+    // M4.1-H2 short pairs improved 5.72× (90.42 → 15.80 ms), 1.024–1.313× vs Transformers BF16.
+    // D-142 still needs the fastest applicable reference and long, multi-chunk documents.
     Approval{.name = "qwen3-reranker-0.6b",
              .label = "Qwen3Rank",
              .architecture = "qwen3",
@@ -3038,7 +3039,7 @@ constexpr std::array kApprovals{
              .tied_output = true,
              .max_context = 8192,
              .max_slots = 4,
-             .performance = PerformanceStatus::kSlower},
+             .performance = PerformanceStatus::kUnresolved},
     Approval{.name = "qwen3guard-gen-0.6b",
              .label = "Qwen3Guard",
              .architecture = "qwen3",

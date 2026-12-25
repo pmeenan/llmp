@@ -3862,6 +3862,9 @@ Status Llm::RunPrefill(std::span<PreparedPrefill> prepared) {
                                  /*need_logits=*/false, /*device_top=*/0, /*forced=*/false,
                                  unit.branch->tool_sampling_, unit.branch->grammar_constraint_);
     }();
+    const auto labels = unit.want_head && unit.session
+                            ? std::span<const std::int32_t>(unit.session->labels_)
+                            : std::span<const std::int32_t>{};
     units.push_back(
         {.current = {.slot = Slot(*unit.branch),
                      .stage = 0,
@@ -3877,7 +3880,8 @@ Status Llm::RunPrefill(std::span<PreparedPrefill> prepared) {
                      .hidden = hidden && unit.want_head,
                      .hidden_logits = hidden_logits && unit.want_head,
                      .embeds = injected.size() != first_injected,
-                     .spans = spans.size() != first_span},
+                     .spans = spans.size() != first_span,
+                     .label_count = static_cast<std::uint32_t>(labels.size())},
          .work = {.tokens = media ? std::span<const std::int32_t>(unit.session->step_tokens_)
                                         .subspan(unit.past, unit.rows)
                                   : unit.all.subspan(unit.past, unit.rows),
@@ -3888,7 +3892,8 @@ Status Llm::RunPrefill(std::span<PreparedPrefill> prepared) {
                   .injected = std::span(injected).subspan(first_injected),
                   .spans = std::span(spans).subspan(first_span),
                   .rotary = unit.branch->rotary_,
-                  .sample = unit.sample},
+                  .sample = unit.sample,
+                  .label_ids = labels},
          .next = next,
          .prompt_end = unit.session ? std::optional(unit.session->prompt_rows()) : std::nullopt,
          .remaining = unit.session ? unit.session->continuation_rows() : std::nullopt,
@@ -4106,6 +4111,14 @@ Status Llm::RunPrefill(std::span<PreparedPrefill> prepared) {
                      .records = true};
       counts_.scored_rows += unit.rows;
       if (unit.logits) unit.logits->clear();
+    } else if (unit.want_head && unit.session && !unit.session->labels_.empty()) {
+      const auto count = unit.session->labels_.size();
+      if (!unit.logits || outcome.outputs.size() != count * sizeof(float)) {
+        unit.result = Error("unexpected selected logits size");
+        continue;
+      }
+      unit.logits->resize(count);
+      std::memcpy(unit.logits->data(), outcome.outputs.data(), outcome.outputs.size());
     } else if (unit.want_head) {
       const bool scoring = unit.session && unit.session->scoring();
       const auto expected_rows = scoring ? unit.rows : 1U;

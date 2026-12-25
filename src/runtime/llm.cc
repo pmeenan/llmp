@@ -1969,6 +1969,28 @@ void Llm::Forget(Branch& branch, const PromptSession* prompt) {
   branch.needs_clear_ = true;
 }
 
+Status Llm::ClearBranches(std::span<Branch* const> branches) {
+  if (auto built = Built(); !built) return built;
+  std::vector<std::uint32_t> indices;
+  indices.reserve(branches.size());
+  for (auto* branch : branches) {
+    CheckIdleGeneration(*branch, nullptr);
+    DropStoreEntry(*branch);
+    branch->turn_checkpoints_.clear();
+    SourceChanged(*branch, SourceChange::kLost);
+    indices.push_back(Slot(*branch));
+  }
+  auto result = runner_->slots().ClearMany(indices);
+  for (auto* branch : branches) {
+    ResetDecodingFor(*branch);
+    branch->score_rows_ = {};
+    ReleaseHistory(*branch);
+    branch->needs_clear_ = !result;
+    branch->history_used_ = Clock::now();
+  }
+  return result;
+}
+
 Status Llm::Clear(Branch& branch, const PromptSession* prompt, Conversation conversation) {
   CheckIdleGeneration(branch, prompt);
   DropStoreEntry(branch);

@@ -424,7 +424,7 @@ enum class InputKind : std::uint8_t {
   // attention (owner_id, q_id) tag pairs (MaskKind::kDecision).
   kQueryTags,
   kCellTags,
-  // I32 [label_count]: selected candidate label token IDs for decision head.linear.
+  // I32 [label_count]: selected candidate label token IDs for head.linear.
   kLabelIds,
 };
 // NOLINTBEGIN(readability-redundant-member-init)
@@ -634,7 +634,7 @@ class StepContext {
                                 std::uint64_t q_rows = 0) const;
   void CacheDecisionMask(std::size_t segment, std::uint64_t read, ir::TensorId mask,
                          std::uint64_t q_rows = 0);
-  // Optional candidate label token IDs for a decision segment, I32 [label_count].
+  // Optional candidate label token IDs for a segment, I32 [label_count].
   ir::TensorId LabelIds(std::size_t segment);
   // Request physical owner-column preservation for an ordinary product.
   // Finish proves its lineage; no caller supplies an expansion factor.

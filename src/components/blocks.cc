@@ -1192,15 +1192,14 @@ std::expected<FragmentOut, std::string> HeadEmit(Fragment& f) {
   // A prefix of the weight's rows.
   ir::TensorId weight = f.Weight(kHeadWeight);
   const auto prefix = static_cast<std::uint64_t>(f.instance.params.Int("rows"));
-  const bool decision_selected = f.step.segments().size() == 1 && f.step.segments()[0].decision &&
-                                 f.step.segments()[0].label_count > 0;
-  if (decision_selected) {
+  // Joined owners share one projection. StepTransaction validates the IDs.
+  if (!f.step.segments().empty() && f.step.segments()[0].label_count > 0) {
     if (prefix != 0) {
-      return std::unexpected("decision label selection cannot be combined with head rows prefix");
+      return std::unexpected("label selection cannot be combined with head rows prefix");
     }
     const ir::TensorDesc base_wd = Desc(b, weight);
     if (ir::UnitBytes(base_wd.format) == 0) {
-      return std::unexpected("decision label selection requires a single-part head weight");
+      return std::unexpected("label selection requires a single-part head weight");
     }
     weight = b.GetRows(weight, f.step.LabelIds(0));
   }

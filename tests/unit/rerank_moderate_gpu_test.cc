@@ -40,6 +40,7 @@ TEST(ClassificationGpu, Native) {
   };
   add("rank", "d3280c0959f7f1dd630302f219b35d2913b06ab117b82ba5dd4142dfb00c16aa");
   add("guard", "d9d5c33feb5d3423788aadcaa8063c09d40fecd69053e77fc60f5b91aa1cbf45");
+  add("running", config.models.front().artifact.value_or(""));
   for (const auto& m : config.models)
     if (!std::filesystem::exists(std::filesystem::path(roles.installed) /
                                  m.artifact.value_or("missing")))
@@ -78,7 +79,7 @@ TEST(ClassificationGpu, Native) {
   }
   for (const auto& info : backend.Models()) {
     EXPECT_FALSE(info.chat);
-    EXPECT_EQ(info.rerank, info.name == "rank");
+    EXPECT_EQ(info.rerank, info.name != "guard");
     EXPECT_EQ(info.moderation, info.name == "guard");
   }
   LocalExchange exchange;
@@ -131,6 +132,7 @@ TEST(ClassificationGpu, Native) {
   run(false);
   run(true);
   for (const auto& entry : config.models) {
+    if (entry.name == "running") continue;
     const auto& counts = static_cast<Llm*>(server.Find(entry.name))->counts();
     EXPECT_EQ(counts.joined_prefill_steps, 1U);
     EXPECT_EQ(counts.prefill_steps, 1U);
@@ -212,6 +214,55 @@ TEST(ClassificationGpu, Native) {
       EXPECT_TRUE((*branch)->history().empty());
     }
   }
+  // Keep a third placement running so both idle placements are eligible
+  // for pressure reclaim. Otherwise the current model is exempt either way.
+  auto* running = server.Find("running");
+  ASSERT_NE(running, nullptr);
+  backend.SetRealtimePinnedModels({"rank"});
+  const auto resident_bytes = [&](Served& model) {
+    std::uint64_t bytes = 0;
+    const auto weights = model.weights();
+    const auto read = server.node().Call(
+        [&]() -> Status {
+          for (const auto extent : weights) {
+            const auto view = server.node().catalog().Describe(extent);
+            if (!view) return std::unexpected("missing weight extent");
+            if (view->state == catalog::ExtentState::kResident)
+              bytes += view->descriptor.size.value();
+          }
+          return {};
+        },
+        "checking GPU weight residency");
+    EXPECT_TRUE(read);
+    return bytes;
+  };
+  const auto activate = [&](Served& model) {
+    SwapParts swap;
+    ASSERT_TRUE(server.Activate(model, swap));
+    ASSERT_TRUE(server.FinishSwap(swap));
+  };
+  activate(*rank);
+  activate(*guard);
+  activate(*running);
+  ASSERT_EQ(server.resident(), running);
+  const auto pinned = resident_bytes(*rank);
+  const auto ordinary = resident_bytes(*guard);
+  ASSERT_GT(pinned, 0U);
+  ASSERT_GT(ordinary, 0U);
+  rank->DropPlans();
+  guard->DropPlans();
+  // Empty state backing is cheaper than either set of weights.
+  (void)server.ReleaseKept(UINT64_MAX, running);
+  ASSERT_GT(server.Reclaim(ordinary / 2, false, "realtime pressure test"), 0U);
+  EXPECT_LT(resident_bytes(*guard), ordinary);
+  EXPECT_EQ(resident_bytes(*rank), pinned);
+  const auto released = server.ReleaseWorkingSet("idle timeout", server.RealtimeModels());
+  ASSERT_TRUE(released) << released.error();
+  EXPECT_EQ(resident_bytes(*guard), 0U);
+  EXPECT_EQ(resident_bytes(*rank), pinned);
+  backend.SetRealtimePinnedModels({});
+  ASSERT_TRUE(server.ReleaseWorkingSet("idle timeout", server.RealtimeModels()));
+  EXPECT_EQ(resident_bytes(*rank), 0U);
 }
 }  // namespace
 }  // namespace llmp::runtime

@@ -203,11 +203,12 @@ std::expected<void, StepRefusal> StepTransaction::ValidateAuthorization(
          permit->stage_ != shape.stage ||
          permit->phase_ != segment.origin_phase.value_or(shape.phase) ||
          permit->past_ != segment.past || permit->rows_ != segment.rows ||
-         permit->outputs_ != segment.outputs || permit->want_head_ != segment.want_head ||
-         permit->greedy_ != segment.greedy || permit->sampled_ != segment.sampled ||
-         permit->hidden_ != segment.hidden || permit->hidden_logits_ != segment.hidden_logits ||
-         permit->embeds_ != segment.embeds || permit->spans_ != segment.spans ||
-         permit->feature_.kind != feature.kind || permit->feature_.position != feature.position))
+         permit->label_count_ != segment.label_count || permit->outputs_ != segment.outputs ||
+         permit->want_head_ != segment.want_head || permit->greedy_ != segment.greedy ||
+         permit->sampled_ != segment.sampled || permit->hidden_ != segment.hidden ||
+         permit->hidden_logits_ != segment.hidden_logits || permit->embeds_ != segment.embeds ||
+         permit->spans_ != segment.spans || permit->feature_.kind != feature.kind ||
+         permit->feature_.position != feature.position))
       return Refused("step differs from its exact execution permit", true, segment.slot);
     // Injected rows and spans only where the shape takes them, as sorted
     // spans of the segment's rows (a value staged nowhere is never lost).
@@ -249,21 +250,20 @@ std::expected<void, StepRefusal> StepTransaction::ValidateAuthorization(
       if (w.cell_tags.size() != std::size_t{segment.read_cells} * 2U)
         return Refused("decision segment requires cell_tags of length 2 * read_cells", true,
                        segment.slot);
-      if (segment.label_count != 0 && w.label_ids.size() != segment.label_count)
-        return Refused("decision segment label_ids length disagrees with label_count", true,
-                       segment.slot);
-      if (segment.label_count == 0 && !w.label_ids.empty())
-        return Refused("decision label_ids provided without label_count", true, segment.slot);
-      if (!w.label_ids.empty()) {
-        const std::uint32_t vocab = runner_.head_rows(shape.stage);
-        for (const std::int32_t id : w.label_ids) {
-          if (id < 0 || (vocab != 0 && static_cast<std::uint32_t>(id) >= vocab))
-            return Refused("decision label_id is out of vocabulary range", true, segment.slot);
-        }
-      }
-    } else if (!w.q_tags.empty() || !w.cell_tags.empty() || segment.label_count != 0 ||
-               !w.label_ids.empty()) {
-      return Refused("decision tags or label_ids on a non-decision segment", true, segment.slot);
+    } else if (!w.q_tags.empty() || !w.cell_tags.empty()) {
+      return Refused("decision tags on a non-decision segment", true, segment.slot);
+    }
+    const auto labels = request.work[segment_index].label_ids;
+    if (labels.size() != segment.label_count ||
+        !std::ranges::equal(labels, request.work.front().label_ids))
+      return Refused("joined segments require identical label IDs and counts", true, segment.slot);
+    if (!labels.empty()) {
+      if (!segment.want_head || segment.greedy || segment.sampled || segment.hidden)
+        return Refused("label selection requires a logits head", true, segment.slot);
+      const auto vocab = runner_.head_rows(shape.stage);
+      for (const auto id : labels)
+        if (id < 0 || std::cmp_greater_equal(id, vocab))
+          return Refused("label_id is out of vocabulary range", true, segment.slot);
     }
     if (shape.stage != 0 && !runner_.slots_.layout(shape.stage).borrowed.empty() &&
         !runner_.slots_.borrowed(segment.slot, 0) &&
@@ -1931,8 +1931,8 @@ std::expected<void, StepRefusal> StepTransaction::Stage(Frame& frame) {
           return Error("decision cell tags of no decision segment");
         return step_inputs::WriteDecisionTags(request.work[segment].cell_tags, in.read, out);
       case kn::InputKind::kLabelIds:
-        if (joined || !shape.segments[segment].decision)
-          return Error("decision label ids of no decision segment");
+        if (joined || shape.segments[segment].label_count == 0)
+          return Error("label IDs require a selected head");
         return step_inputs::WriteLabelIds(request.work[segment].label_ids,
                                           shape.segments[segment].label_count, out);
       case kn::InputKind::kSequenceBounds: {

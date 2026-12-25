@@ -1556,6 +1556,7 @@ class Llm : public Served {
   const std::vector<std::int32_t>& history() const { return default_branch_.history(); }
   // The state zeroed and the conversation empty.
   Status Clear();
+  Status ClearBranches(std::span<Branch* const> branches);
   // The conversation dropped without a job: the state's contents are no
   // longer wanted (a swap out does not spill them), and the next use clears
   // it first.
@@ -1712,6 +1713,8 @@ class Llm : public Served {
     // Call BeginGeneration on this session to consume its result while it
     // still owns the branch. Finish alone discards a device token.
     void SetGenerationOutput(const GenerateOptions& options);
+    // Classification only, before the first chunk. last() follows label order.
+    void SelectLabels(std::span<const std::int32_t> ids) { labels_.assign(ids.begin(), ids.end()); }
     bool has_device_token() const { return chosen_.has_value(); }
     std::expected<std::unique_ptr<GenerationSession>, std::string> BeginGeneration(
         const GenerateOptions& options, Generation& out);
@@ -1792,6 +1795,7 @@ class Llm : public Served {
     bool HeadAt(std::uint32_t at, std::uint32_t rows) const;
     std::vector<float> last_;
     std::optional<std::int32_t> chosen_;
+    std::vector<std::int32_t> labels_;
     bool device_first_ = false;
     std::uint32_t reused_ = 0;
     PrefillRun run_;

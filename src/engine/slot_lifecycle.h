@@ -372,6 +372,8 @@ class SlotLifecycle {
   // and every pending restore, adoption and refusal reset. Clean orphaned
   // blocks mapped from a spilled source are released unwritten (best effort).
   Status Clear(std::uint32_t index);
+  // Completed owners can release and reacquire the request lease together.
+  Status ClearMany(std::span<const std::uint32_t> indices);
   // A slot not leased by the open request: its state discarded. Clean
   // orphaned blocks mapped from a spilled source are released unwritten;
   // unsaved ones are written back only when `may_write` is true (charged
@@ -824,11 +826,11 @@ class SlotLifecycle {
   // (detached, after collecting what its holders let go) moves off them;
   // where a move is refused the slots mapping them copy them instead
   // (ReleaseSharers), so the slot's next growth is never refused.
-  Status MoveOffHeld(Slot& slot);
+  Status MoveOffHeld(Slot& slot, SlotMask retiring = 0);
   // R3e1's release: the slots that map `slot`'s detached blocks copy them
   // on write, so its offsets grow again. Ends the held request if it
   // copies; a failed copy quarantines that sharer.
-  Status ReleaseSharers(Slot& slot);
+  Status ReleaseSharers(Slot& slot, SlotMask retiring);
   // A restore's move not yet final (R3e2b): the stage's old region, kept
   // whole by its holder `from` until the restore's growth is granted, and
   // the slot's spill place (a named file still under its temporary name).

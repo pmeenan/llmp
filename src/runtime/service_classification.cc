@@ -258,12 +258,13 @@ void NodeBackend::Classify(std::span<Classification> members) {
     return;
   }
   const auto& tok = model.tokenizer();
-  const auto yes = tok.Find("yes");
-  const auto no = tok.Find("no");
-  if (rank && (!yes || !no)) {
+  const auto yes = tok.Find("yes").value_or(-1);
+  const auto no = tok.Find("no").value_or(-1);
+  if (rank && (yes < 0 || no < 0)) {
     fail(Failed("missing classifier labels"));
     return;
   }
+  const bool selected_head = rank && model.runner().head_supports_label_gather();
   std::uint64_t swap = 0;
   if (server_.resident() != target) {
     swap = model.weight_read_bytes() + model.state_snapshot_bytes();
@@ -378,7 +379,9 @@ void NodeBackend::Classify(std::span<Classification> members) {
         continue;
       }
       slot.prompt = std::move(*prompt);
-      if (!rank) {
+      if (selected_head) {
+        slot.prompt->SelectLabels(std::array{yes, no});
+      } else if (!rank) {
         slot.options.max_tokens = kGuardTokens;
         slot.options.prepare_output = [&m](std::uint32_t) {
           return m.Live() && m.Live(m.exchange->Next(Phase::kDecode, 0));
@@ -446,8 +449,8 @@ void NodeBackend::Classify(std::span<Classification> members) {
         continue;
       }
       const auto& logits = slot.prompt->last();
-      const auto y = static_cast<std::size_t>(yes.value_or(-1));
-      const auto n = static_cast<std::size_t>(no.value_or(-1));
+      const auto y = selected_head ? 0U : static_cast<std::size_t>(yes);
+      const auto n = selected_head ? 1U : static_cast<std::size_t>(no);
       if (std::max(y, n) >= logits.size()) {
         slot.Fail("missing label logits");
         continue;
@@ -500,8 +503,7 @@ void NodeBackend::Classify(std::span<Classification> members) {
     if (!pending) break;
     auto result = run();
     // Sessions are settled before clearing, with the lease still held.
-    for (auto* branch : branches)
-      if (auto cleared = branch->Clear(); !cleared && result) result = cleared;
+    if (auto cleared = model.ClearBranches(branches); !cleared && result) result = cleared;
     hang = server_.node().TakeHangCancelled();
     if (hang) break;
     if (!result) {

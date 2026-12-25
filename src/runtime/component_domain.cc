@@ -104,8 +104,8 @@ std::expected<std::vector<planner::StepShape>, std::string> ComponentSetupShapes
   const auto short_widths =
       shifted_hc && ir::ShiftedHcCorridorRows(chunk) ? std::clamp(frontier, 1U, kShortRows) : 0U;
   std::size_t capacity =
-      (frontier > 1U ? std::size_t{2} * (frontier - 1U) : 0U) + 8 + 2U * short_widths +
-      (4U * verify_buckets) + (injected_prompts ? 4U : 0U) +
+      (frontier > 1U ? std::size_t{2} * (frontier - 1U) : 0U) + 9 +
+      (std::size_t{2} * short_widths) + (4U * verify_buckets) + (injected_prompts ? 4U : 0U) +
       (hidden_prompts && injected_prompts ? 2U : 0U) +
       (device_sampling ? (2U + (2U * verify_buckets)) : 0U) + (side_steps ? 4U : 0U) +
       (target_dense
@@ -203,6 +203,16 @@ std::expected<std::vector<planner::StepShape>, std::string> ComponentSetupShapes
     if (auto result = add(0, planner::Phase::kPrefill, 1U, chunk, max_out, false); !result)
       return Error(result.error());
     return shapes;
+  }
+  // A short first chunk can use split attention with a larger partial-result
+  // workspace than the widest chunk. Probe an unaligned tail in the first read bucket
+  // so this scratch is included in the reusable launch pool.
+  if (!layouts.front().items.empty() && chunk > read_align / 2) {
+    const auto rows = (read_align / 2) - 1;
+    if (auto result = add(0, planner::Phase::kPrefill, 1U, rows, all_outputs ? rows : 1U, false,
+                          false, false, false, false, false, true);
+        !result)
+      return Error(result.error());
   }
   // Probe both head modes at the largest equal per-owner length below fusion.
   for (std::uint32_t width = 1; width <= short_widths; ++width) {
