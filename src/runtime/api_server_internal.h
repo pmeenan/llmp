@@ -500,7 +500,8 @@ inline std::optional<Route> ClassifyPostRoute(std::string_view path) {
   if (path == "/sdapi/v1/txt2img") return Route::kSdTxt2Img;
   if (path == "/sdapi/v1/img2img") return Route::kSdImg2Img;
   if (path == "/v1/audio/speech") return Route::kAudioSpeech;
-  if (path == "/v1/audio/transcriptions") return Route::kAudioTranscription;
+  if (path == "/v1/audio/transcriptions" || path == "/v1/audio/translations")
+    return Route::kAudioTranscription;
   if (path == "/v1/videos") return Route::kVideoJob;
   if (path == "/v1/moderations") return Route::kModeration;
   if (path == "/rerank" || path == "/v1/rerank" || path == "/v2/rerank") return Route::kRerank;
@@ -552,6 +553,9 @@ struct Server::Channel {
   std::string continuation;
   std::int64_t created = 0;
   bool stream = false;  // SSE
+  bool transcript_sent = false;
+  std::vector<std::uint8_t> audio;
+  std::size_t audio_offset = 0;
   struct Candidates {
     std::vector<StreamEncoder> encoders;
     std::vector<std::string> choices;
@@ -777,6 +781,12 @@ struct Server::Channel {
       }
       PutHead(error.status, server_detail::kJson, json.size(), std::move(extra));
       PutBody(json);
+    } else if (!audio.empty()) {
+      keep_alive = false;
+      ended = true;
+      return;
+    } else if (transcript_sent) {
+      PutBody("event: error\ndata: " + ErrorJson(error) + "\n\n");
     } else if (stream) {
       if (ollama != Ollama::kNone)
         PutBody(OllamaErrorJson(error.message) + "\n");
@@ -1040,6 +1050,7 @@ struct Server::Parse {
   void ResolveRequest();
   std::string ResolveModel(std::string_view name, ChatRequest* request = nullptr) const;
   std::string gemini_model;
+  bool translate = false;
   std::string content_type;
   std::string principal_scope;
   bool background_priority = false;
@@ -1145,6 +1156,14 @@ struct Server::Parse {
       case Route::kAudioTranscription: {
         auto raw = ParseAudioTranscriptionRequest(body, &memory, content_type);
         if (raw) {
+          if (translate && raw->language) {
+            auto error = server_detail::Refusal(400, "translations do not accept language",
+                                                "unsupported_parameter");
+            error.param = "language";
+            parsed = std::unexpected(std::move(error));
+            break;
+          }
+          raw->translate = translate;
           audio_transcription = std::move(*raw);
           // Its chat turn (sharing the clip's bytes), which the cohort runs
           // with other requests (slice P4b: every model batches).
@@ -1376,6 +1395,11 @@ class Server::Stream final : public Exchange {
   void ImageWave(std::uint32_t completed, std::uint32_t width) override;
   std::uint32_t wave_width_ = 1;
   bool Reasoning(std::string_view text) override;
+
+  bool TranscriptDelta(std::string_view text) override;
+  bool MediaWrite(std::string_view type, std::string_view bytes);
+  bool FinishTranscript(std::string_view text);
+  void ChargeUnreadLocked();
   bool Content(std::string_view text) override;
   bool Content(std::string_view text, std::vector<TokenLogprob>&& scores) override;
   bool ToolCall(const chat::ToolUsePart& call) override;

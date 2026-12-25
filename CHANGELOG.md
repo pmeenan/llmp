@@ -11,6 +11,10 @@ stays at 0.x, where a minor release may break compatibility, until 1.0
 
 ## [Unreleased]
 
+Inference v1 adds chunked WAV/PCM speech, playback speed, transcription SSE,
+backend-supplied timestamps and a capability-gated multipart route for English translation at
+`POST /v1/audio/translations` (minor release).
+
 Inference v1 accepts OpenAI `service_tier` and Anthropic `speed` and reports
 the effective mode. Fast requests keep standard behavior and no companion
 alias appears until a backend registers a verified profile.

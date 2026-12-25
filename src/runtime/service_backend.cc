@@ -110,6 +110,7 @@ std::vector<api::ModelInfo> NodeBackend::Models() const {
       const auto* audio = vision != nullptr ? vision->audio() : nullptr;
       info.vision = vision != nullptr && vision->image() != nullptr;
       info.audio = audio != nullptr;
+      info.translation = false;  // Audio chat translation has no verified model yet.
       info.transcription = audio != nullptr && !audio->audio_input.transcribe.empty();
       info.fim = chat::DetectFimTokens(l.tokenizer()).has_value();
       models.push_back(std::move(info));
@@ -167,6 +168,9 @@ std::vector<api::ModelInfo> NodeBackend::Models() const {
             static_cast<std::uint32_t>(std::max<std::size_t>(emb->batch_capacity(), 1));
       }
       info.transcription = speech != nullptr && speech->serves_transcription();
+      info.segment_times = info.transcription;
+      // Whisper large-v3-turbo has a translation token but lacks translation training.
+      info.translation = false;
       if (m != nullptr) {
         info.size_bytes = m->weight_read_bytes();
       }
@@ -240,13 +244,13 @@ class DummyExchange final : public api::Exchange {
 // completion's content, its reasoning dropped.
 class TranscriptExchange final : public api::Exchange {
  public:
-  explicit TranscriptExchange(api::Exchange& inner) : inner_(inner) {}
+  TranscriptExchange(api::Exchange& inner, bool stream) : inner_(inner), stream_(stream) {}
   bool Admit(const Admission& admission) override { return inner_.Admit(admission); }
   bool Next(Phase phase, std::uint64_t size) override { return inner_.Next(phase, size); }
   bool Reasoning(std::string_view /*piece*/) override { return inner_.Continue(); }
   bool Content(std::string_view piece) override {
     text.append(piece);
-    return inner_.Continue();
+    return stream_ ? inner_.TranscriptDelta(piece) : inner_.Continue();
   }
   bool Continue() override { return inner_.Continue(); }
   void Generated() override { inner_.Generated(); }
@@ -259,6 +263,7 @@ class TranscriptExchange final : public api::Exchange {
 
  private:
   api::Exchange& inner_;
+  bool stream_;
 };
 }  // namespace
 
@@ -2114,31 +2119,38 @@ NodeBackend::SynthesizeSpeechBatch(std::span<const api::AudioSpeechRequest* cons
     // waveforms exist before the charge, and the encoding outlives it into
     // the answer's body: owed, a charge of the batch's waveform bound
     // before it runs, held until the answer is written.
-    const std::uint64_t held = (samples.size() * sizeof(float)) + (samples.size() * 2) + 64;
+    const float speed = speech->is_kokoro() ? 1.F : requests[i]->speed;
+    if (!std::ranges::all_of(samples, [](float x) { return std::isfinite(x); })) {
+      out[i] = std::unexpected(
+          Failure(500, "speech synthesis produced non-finite audio samples", "server_error"));
+      continue;
+    }
+    const auto count = std::max<std::size_t>(
+        1, static_cast<std::size_t>(std::llround(static_cast<double>(samples.size()) / speed)));
+    const std::uint64_t held = samples.size() * sizeof(float) + count * (speed == 1.F ? 2 : 6) + 64;
     if (!charges[k].Add(*memory_, held)) {
       out[i] = std::unexpected(api::MemoryRefusal(*memory_, held, "the speech waveform"));
       continue;
     }
+    if (speed != 1.F) {
+      auto stretched = api::StretchSpeech(samples, speech->sample_rate(), speed,
+                                          [&] { return exchanges[i]->Continue(); });
+      if (!stretched) {
+        out[i] = std::unexpected(std::move(stretched.error()));
+        continue;
+      }
+      samples = std::move(*stretched);
+    }
     if (requests[i]->response_format == "pcm") {
-      // 16-bit signed little-endian at the model's rate (OpenAI's pcm).
       std::vector<std::uint8_t> pcm(samples.size() * 2);
-      bool finite = true;
       for (std::size_t s = 0; s < samples.size(); ++s) {
-        if (!std::isfinite(samples[s])) {
-          finite = false;
-          break;
-        }
         const float x = std::clamp(samples[s], -1.0F, 1.0F);
         const auto v = static_cast<std::int16_t>(std::lrint(x * 32767.0F));
-        pcm[2 * s] = static_cast<std::uint8_t>(static_cast<std::uint16_t>(v) & 0xFFU);
-        pcm[(2 * s) + 1] = static_cast<std::uint8_t>(static_cast<std::uint16_t>(v) >> 8U);
+        const auto offset = 2 * s;
+        pcm[offset] = static_cast<std::uint8_t>(static_cast<std::uint16_t>(v) & 0xFFU);
+        pcm[offset + 1] = static_cast<std::uint8_t>(static_cast<std::uint16_t>(v) >> 8U);
       }
-      if (!finite) {
-        out[i] = std::unexpected(
-            Failure(500, "speech synthesis produced non-finite audio samples", "server_error"));
-      } else {
-        out[i] = std::move(pcm);
-      }
+      out[i] = std::move(pcm);
     } else {
       out[i] = api::EncodeAudioSpeechWav(samples, speech->sample_rate());
     }
@@ -2214,7 +2226,10 @@ NodeBackend::TranscribeAudioBatch(std::span<const api::AudioTranscriptionRequest
       batch_reqs.push_back(requests[i]);
       go_ons.emplace_back([ex = exchanges[i]] { return base::Pulse() && ex->Continue(); });
     }
-    auto res = speech->TranscribeBatch(batch_reqs, go_ons, memory_.get());
+    auto res = speech->TranscribeBatch(batch_reqs, go_ons, memory_.get(),
+                                       [&](std::size_t r, std::string_view piece) {
+                                         return exchanges[live[r]]->TranscriptDelta(piece);
+                                       });
     std::optional<api::Error> hung;
     if (server_.node().TakeHangCancelled())
       hung = RecoverFromHang(*model, std::format("{}'s transcription request", model->name()));
@@ -2275,7 +2290,7 @@ std::expected<api::AudioTranscriptionResult, api::Error> NodeBackend::Transcribe
   if (!header) return std::unexpected(Failure(400, header.error(), "invalid_media", "file"));
   // The serial route (a backend whose cohort cannot take it); the
   // dispatcher's cohort runs the same chat turn (api::TranscriptionChat).
-  TranscriptExchange transcript(exchange);
+  TranscriptExchange transcript(exchange, request.stream);
   auto done = Complete(api::TranscriptionChat(request), transcript);
   if (!done) {
     api::Error error = done.error();

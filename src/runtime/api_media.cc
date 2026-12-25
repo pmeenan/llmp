@@ -32,6 +32,9 @@ using detail::ChargeParser;
 using detail::Ignored;
 
 std::string FormatSrtTimestamp(double seconds) {
+  if (!std::isfinite(seconds) || seconds < 0 ||
+      seconds > static_cast<double>(std::numeric_limits<int>::max()) * 3600)
+    seconds = 0;
   const auto total_ms =
       std::max<std::int64_t>(static_cast<std::int64_t>(std::round(seconds * 1000.0)), 0);
   int ms = static_cast<int>(total_ms % 1000);
@@ -44,6 +47,9 @@ std::string FormatSrtTimestamp(double seconds) {
 }
 
 std::string FormatVttTimestamp(double seconds) {
+  if (!std::isfinite(seconds) || seconds < 0 ||
+      seconds > static_cast<double>(std::numeric_limits<int>::max()) * 3600)
+    seconds = 0;
   const auto total_ms =
       std::max<std::int64_t>(static_cast<std::int64_t>(std::round(seconds * 1000.0)), 0);
   int ms = static_cast<int>(total_ms % 1000);
@@ -851,15 +857,20 @@ std::expected<AudioSpeechRequest, Error> ParseAudioSpeechRequest(std::string_vie
       }
       request.response_format = std::string(v.string());
     } else if (key == "speed") {
+      if (v.is_null()) continue;
       auto val = v.float64();
-      if (!val || *val < 0.25 || *val > 4.0) {
+      if (!v.is_number() || !val || !std::isfinite(*val) || *val < 0.25 || *val > 4.0) {
         return Bad("speed must be between 0.25 and 4.0", "speed");
       }
       request.speed = static_cast<float>(*val);
     } else if (key == "stream") {
-      if (v.is_bool()) {
-        request.stream = v.boolean();
-      }
+      if (v.is_null()) continue;
+      if (!v.is_bool()) return Bad("stream must be a boolean", "stream");
+      request.stream = v.boolean();
+    } else if (key == "stream_format") {
+      if (v.is_null()) continue;
+      if (!v.is_string() || v.string() != "audio")
+        return Bad("only audio streaming is supported", "stream_format", "unsupported_parameter");
     } else if (key == "language") {
       if (v.is_null()) continue;
       if (!v.is_string() || v.string().empty() || v.string().size() > kMaxModelBytes) {
@@ -932,6 +943,74 @@ std::expected<AudioSpeechRequest, Error> ParseAudioSpeechRequest(std::string_vie
   return request;
 }
 
+std::expected<std::vector<float>, Error> StretchSpeech(std::span<const float> samples,
+                                                       std::uint32_t rate, float speed,
+                                                       const std::function<bool()>& live) {
+  if (samples.empty()) return std::vector<float>{};
+  if (!rate || !(speed >= 0.25F && speed <= 4.F) ||
+      !std::ranges::all_of(samples, [](float x) { return std::isfinite(x); }))
+    return std::unexpected(Error{.status = 500,
+                                 .type = "server_error",
+                                 .message = "invalid speech waveform",
+                                 .param = {},
+                                 .code = "invalid_audio"});
+  const auto cancelled = [] {
+    return std::unexpected(Error{.status = 499,
+                                 .type = "cancelled",
+                                 .message = "speech cancelled during stretching",
+                                 .param = {},
+                                 .code = "cancelled"});
+  };
+  const auto count = std::max<std::size_t>(
+      1, static_cast<std::size_t>(std::llround(static_cast<double>(samples.size()) / speed)));
+  std::vector<float> output(count);
+  // A clip shorter than a grain has no alignment search. Interpolate
+  // between its endpoints so that the final partial grain is preserved.
+  if (samples.size() < std::max<std::size_t>(2, rate * 30ULL / 1000)) {
+    if (live && !live()) return cancelled();
+    for (std::size_t i = 0; i < count; ++i) {
+      const double x = static_cast<double>(i) * static_cast<double>(samples.size() - 1) /
+                       static_cast<double>(std::max<std::size_t>(1, count - 1));
+      const auto j = static_cast<std::size_t>(x);
+      output[i] = std::lerp(samples[j], samples[std::min(j + 1, samples.size() - 1)],
+                            static_cast<float>(x - static_cast<double>(j)));
+    }
+    return output;
+  }
+  // Two 15 ms halves per grain. Search near the absolute analysis position
+  // (never accumulate alignment drift), matching the already copied tail.
+  const std::size_t hop =
+      std::max<std::size_t>(1, std::min<std::size_t>(samples.size() / 2, rate * 15ULL / 1000));
+  const auto last = samples.size() > 2 * hop ? samples.size() - 2 * hop : 0;
+  for (std::size_t pos = 0; pos < count; pos += hop) {
+    if (live && !live()) return cancelled();
+    const auto target = std::min(last, static_cast<std::size_t>(static_cast<double>(pos) * speed));
+    auto best = target;
+    if (pos && last) {
+      double score = std::numeric_limits<double>::infinity();
+      const auto radius = hop / 2;
+      for (auto j = target > radius ? target - radius : 0; j <= std::min(last, target + radius);
+           ++j) {
+        double error = 0;
+        for (std::size_t k = 0; k < std::min(hop, count - pos); k += 4) {
+          const double d = samples[j + k] - output[pos + k];
+          error += d * d;
+        }
+        if (error < score) {
+          best = j;
+          score = error;
+        }
+      }
+    }
+    for (std::size_t k = 0; k < std::min(2 * hop, count - pos); ++k) {
+      const float mix = pos && k < hop ? static_cast<float>(k) / static_cast<float>(hop) : 1.F;
+      output[pos + k] =
+          std::lerp(output[pos + k], samples[std::min(best + k, samples.size() - 1)], mix);
+    }
+  }
+  return output;
+}
+
 std::expected<std::vector<std::uint8_t>, Error> EncodeAudioSpeechWav(
     std::span<const float> samples_24khz, std::uint32_t sample_rate) {
   auto encoded = base::EncodeWavPcm16(samples_24khz, sample_rate, 1);
@@ -953,7 +1032,7 @@ ChatRequest TranscriptionChat(const AudioTranscriptionRequest& request) {
   chat.temperature = request.temperature;
   chat.sent = ChatRequest::kSentTemperature;
   chat.enable_thinking = false;
-  chat.transcribe = true;
+  chat.transcribe = !request.translate;
   chat.principal_scope = request.principal_scope;
   std::vector<chat::MessagePart> parts;
   // The client's prompt (a vocabulary or style hint) as its own text,
@@ -962,6 +1041,9 @@ ChatRequest TranscriptionChat(const AudioTranscriptionRequest& request) {
     parts.emplace_back(chat::TextPart{.text = *request.prompt});
   parts.emplace_back(chat::AudioPart{
       .media_type = "audio/wav", .source = {}, .format = "wav", .bytes = request.audio});
+  if (request.translate)
+    parts.emplace_back(
+        chat::TextPart{.text = "Translate the speech into English. Return only the translation."});
   chat.messages.push_back(
       {.role = Role::kUser, .content = chat::Content(std::move(parts)), .reasoning = {}});
   return chat;
@@ -985,13 +1067,14 @@ std::pair<std::string, std::string> FormatAudioTranscriptionResponse(
   }
   if (req.response_format == "srt") {
     std::string srt;
-    if (!res.segments.empty()) {
-      for (std::size_t i = 0; i < res.segments.size(); ++i) {
-        const auto& seg = res.segments[i];
-        srt += std::format("{}\n{} --> {}\n{}\n\n", i + 1, FormatSrtTimestamp(seg.start),
-                           FormatSrtTimestamp(seg.end), seg.text);
-      }
-    } else if (!res.text.empty()) {
+    std::size_t cue = 0;
+    for (const auto& seg : res.segments) {
+      auto text = TranscriptText(seg.text);
+      if (text.empty()) continue;
+      srt += std::format("{}\n{} --> {}\n{}\n\n", ++cue, FormatSrtTimestamp(seg.start),
+                         FormatSrtTimestamp(seg.end), text);
+    }
+    if (!cue && !TranscriptText(res.text).empty()) {
       const double duration = res.duration > 0.0 ? res.duration : req.duration_seconds;
       srt = std::format("1\n00:00:00,000 --> {}\n{}\n\n", FormatSrtTimestamp(duration), res.text);
     }
@@ -999,41 +1082,56 @@ std::pair<std::string, std::string> FormatAudioTranscriptionResponse(
   }
   if (req.response_format == "vtt") {
     std::string vtt = "WEBVTT\n\n";
-    if (!res.segments.empty()) {
-      for (const auto& seg : res.segments) {
-        vtt += std::format("{} --> {}\n{}\n\n", FormatVttTimestamp(seg.start),
-                           FormatVttTimestamp(seg.end), seg.text);
-      }
-    } else if (!res.text.empty()) {
+    for (const auto& seg : res.segments) {
+      auto text = TranscriptText(seg.text);
+      if (text.empty()) continue;
+      vtt += std::format("{} --> {}\n{}\n\n", FormatVttTimestamp(seg.start),
+                         FormatVttTimestamp(seg.end), text);
+    }
+    if (vtt == "WEBVTT\n\n" && !TranscriptText(res.text).empty()) {
       const double duration = res.duration > 0.0 ? res.duration : req.duration_seconds;
       vtt += std::format("00:00:00.000 --> {}\n{}\n\n", FormatVttTimestamp(duration), res.text);
     }
     return {"text/vtt", vtt};
   }
   if (req.response_format == "verbose_json") {
-    // The language only as the client stated it: the model reports none.
-    std::string body = R"({"task":"transcribe","language":)";
+    std::string body = req.translate ? R"({"task":"translate","language":)"
+                                     : R"({"task":"transcribe","language":)";
     if (res.language.empty()) {
       body += "null";
     } else {
       json::AppendQuoted(res.language, body);
     }
     const double duration = res.duration > 0.0 ? res.duration : req.duration_seconds;
-    body += std::format(R"(,"duration":{:.2f},"text":)", duration);
+    body += std::format(R"(,"duration":{},"text":)", duration);
     json::AppendQuoted(res.text, body);
-    body += R"(,"segments":[)";
-    for (std::size_t i = 0; i < res.segments.size(); ++i) {
-      if (i != 0) body += ',';
-      const auto& seg = res.segments[i];
-      body += std::format(R"({{"id":{},"seek":{},"start":{:.2f},"end":{:.2f},"text":)", seg.id,
-                          seg.seek, seg.start, seg.end);
-      json::AppendQuoted(seg.text, body);
-      body += std::format(
-          ",\"tokens\":[],\"temperature\":{:.1f},\"avg_logprob\":{:.4f},\"compression_ratio\":{:."
-          "2f},\"no_speech_prob\":{:.4f}}}",
-          seg.temperature, seg.avg_logprob, seg.compression_ratio, seg.no_speech_prob);
+    if (req.segment_times || !req.word_times) {
+      body += R"(,"segments":[)";
+      for (std::size_t i = 0; i < res.segments.size(); ++i) {
+        if (i != 0) body += ',';
+        const auto& seg = res.segments[i];
+        body += std::format(R"({{"id":{},"start":{},"end":{},"text":)", seg.id, seg.start, seg.end);
+        json::AppendQuoted(seg.text, body);
+        body += R"(,"tokens":[)";
+        for (std::size_t j = 0; j < seg.tokens.size(); ++j) {
+          if (j) body += ',';
+          body += std::to_string(seg.tokens[j]);
+        }
+        body += std::format(R"(],"temperature":{}}})", seg.temperature);
+      }
+      body += "]";
     }
-    body += "]";
+    if (req.word_times) {
+      body += R"(,"words":[)";
+      for (std::size_t i = 0; i < res.words.size(); ++i) {
+        const auto& w = res.words[i];
+        if (i) body += ',';
+        body += R"({"word":)";
+        json::AppendQuoted(w.word, body);
+        body += std::format(R"(,"start":{},"end":{}}})", w.start, w.end);
+      }
+      body += ']';
+    }
     if (!res.llmp.empty()) body += ",\"llmp\":{" + res.llmp + "}";
     body += "}";
     return {"application/json", body};
@@ -1060,6 +1158,16 @@ std::expected<AudioTranscriptionRequest, Error> ParseAudioTranscriptionRequest(
   std::string response_format = "json";
   double temperature = 0.0;
   bool stream = false;
+  bool words = false, segments = false;
+  auto granularity = [&](std::string_view value) {
+    if (value == "word")
+      words = true;
+    else if (value == "segment")
+      segments = true;
+    else
+      return false;
+    return true;
+  };
   std::vector<std::string> ignored_fields;
 
   const auto trim = [](std::string_view s) -> std::string_view {
@@ -1298,6 +1406,7 @@ std::expected<AudioTranscriptionRequest, Error> ParseAudioTranscriptionRequest(
       if (next_delim_crlf == std::string_view::npos) break;
 
       std::string_view part = body.substr(part_start, next_delim_crlf - part_start);
+      part_start = next_is_close ? std::string_view::npos : next_part_start;
 
       std::string_view headers_part;
       std::string_view payload_part;
@@ -1310,7 +1419,6 @@ std::expected<AudioTranscriptionRequest, Error> ParseAudioTranscriptionRequest(
       } else if (!trim(part).empty()) {
         return Bad("malformed multipart part: missing header terminator", "file");
       } else {
-        part_start = next_is_close ? std::string_view::npos : next_part_start;
         continue;
       }
 
@@ -1356,17 +1464,18 @@ std::expected<AudioTranscriptionRequest, Error> ParseAudioTranscriptionRequest(
         temperature = val;
       } else if (name == "stream") {
         auto val = trim(payload_part);
+        if (val == "null") continue;
+        if (val != "true" && val != "false" && val != "1" && val != "0")
+          return Bad("invalid boolean", "stream");
         stream = (val == "true" || val == "1");
+      } else if (name == "stream_format" && trim(payload_part) == "null") {
+        continue;
       } else if (name == "timestamp_granularities[]" || name == "timestamp_granularities") {
-        return Bad(
-            "timestamp_granularities is not supported: the transcription has no word or "
-            "segment timings",
-            "timestamp_granularities", "unsupported_parameter");
+        if (!granularity(trim(payload_part)))
+          return Bad("expected word or segment", "timestamp_granularities");
       } else if (!name.empty()) {
         ignored_fields.push_back(std::move(name));
       }
-
-      part_start = next_is_close ? std::string_view::npos : next_part_start;
     }
   } else {
     // application/json
@@ -1436,14 +1545,17 @@ std::expected<AudioTranscriptionRequest, Error> ParseAudioTranscriptionRequest(
           temperature = *val;
         }
       } else if (key == "stream") {
-        if (v.is_bool()) {
-          stream = v.boolean();
-        }
+        if (v.is_null()) continue;
+        if (!v.is_bool()) return Bad("invalid boolean", "stream");
+        stream = v.boolean();
+      } else if (key == "stream_format" && v.is_null()) {
+        continue;
       } else if (key == "timestamp_granularities") {
-        return Bad(
-            "timestamp_granularities is not supported: the transcription has no word or "
-            "segment timings",
-            "timestamp_granularities", "unsupported_parameter");
+        if (!v.is_array() || !v.size())
+          return Bad("expected a nonempty array", "timestamp_granularities");
+        for (std::size_t j = 0; j < v.size(); ++j)
+          if (!v.at(j).is_string() || !granularity(v.at(j).string()))
+            return Bad("expected word or segment", "timestamp_granularities");
       } else {
         if (auto err =
                 ChargeParser(memory, req_charge, sizeof(std::string) + key.size(), "ignored")) {
@@ -1482,8 +1594,10 @@ std::expected<AudioTranscriptionRequest, Error> ParseAudioTranscriptionRequest(
     return Bad("audio file payload is missing or empty", "file");
   }
 
-  if (stream)
-    return Bad("stream is not supported for transcriptions: the text is returned whole", "stream",
+  if (stream && response_format != "json")
+    return Bad("stream requires json", "stream", "unsupported_parameter");
+  if ((words || segments) && response_format != "verbose_json")
+    return Bad("timestamps require verbose_json", "timestamp_granularities",
                "unsupported_parameter");
   if (response_format != "json" && response_format != "text" && response_format != "srt" &&
       response_format != "verbose_json" && response_format != "vtt") {
@@ -1513,6 +1627,8 @@ std::expected<AudioTranscriptionRequest, Error> ParseAudioTranscriptionRequest(
   req.response_format = std::move(response_format);
   req.temperature = temperature;
   req.stream = stream;
+  req.word_times = words;
+  req.segment_times = segments;
   req.duration_seconds = inspect_res->duration_seconds();
   req.ignored = std::move(ignored_fields);
 

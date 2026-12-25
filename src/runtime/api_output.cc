@@ -624,6 +624,9 @@ std::string ModelJson(const ModelInfo& model, std::int64_t created) {
   } else if (model.speech) {
     inputs.push_back("text");
     outputs.push_back("audio");
+  } else if (model.transcription) {
+    inputs.push_back("audio");
+    outputs.push_back("text");
   } else if (model.image) {
     inputs.push_back("text");
     outputs.push_back("image");
@@ -697,8 +700,13 @@ std::string ModelJson(const ModelInfo& model, std::int64_t created) {
       supported_params.push_back("include_reasoning");
     }
   } else if (model.speech) {
-    supported_params = {"voice", "instructions", "response_format", "speed", "language",
-                        "seed",  "temperature",  "top_k",           "top_p"};
+    supported_params = {
+        "voice",    "instructions", "response_format", "speed", "stream", "stream_format",
+        "language", "seed",         "temperature",     "top_k", "top_p"};
+  } else if (model.transcription) {
+    supported_params = {"file", "language", "prompt", "temperature", "response_format", "stream"};
+    if (model.word_times || model.segment_times)
+      supported_params.push_back("timestamp_granularities");
   } else if (model.embedding) {
     supported_params = {
         "encoding_format", "dimensions",           "inputs",           "normalize",      "truncate",
@@ -728,6 +736,7 @@ std::string ModelJson(const ModelInfo& model, std::int64_t created) {
     }
     if (model.transcription) {
       endpoints.push_back("/v1/audio/transcriptions");
+      if (model.translation) endpoints.push_back("/v1/audio/translations");
     }
   }
   if (model.embedding) {
@@ -755,7 +764,10 @@ std::string ModelJson(const ModelInfo& model, std::int64_t created) {
     endpoints.push_back("/sdapi/v1/img2img");
   }
   if (model.speech) endpoints.push_back("/v1/audio/speech");
-  if (model.transcription && !model.chat) endpoints.push_back("/v1/audio/transcriptions");
+  if (model.transcription && !model.chat) {
+    endpoints.push_back("/v1/audio/transcriptions");
+    if (model.translation) endpoints.push_back("/v1/audio/translations");
+  }
   if (model.video) endpoints.push_back("/v1/videos");
 
   std::vector<std::string_view> alias_views;
@@ -808,7 +820,7 @@ std::string ModelJson(const ModelInfo& model, std::int64_t created) {
       R"("supported_parameters":{},"default_parameters":{},"per_request_limits":null)",
       context_json, Quoted(modality), JsonStringArray(inputs), JsonStringArray(outputs),
       tokenizer_json, instruct_json, JsonStringArray(inputs), JsonStringArray(outputs),
-      (model.chat || model.speech) ? "true" : "false",
+      (model.chat || model.speech || model.transcription) ? "true" : "false",
       (model.chat && model.tools) ? "true" : "false",
       (model.chat && model.thinking) ? "true" : "false", model.chat ? "true" : "false",
       model.vision ? "true" : "false", model.audio ? "true" : "false", model.fim ? "true" : "false",
@@ -833,6 +845,9 @@ std::string ModelJson(const ModelInfo& model, std::int64_t created) {
     if (!llmp_members.empty()) llmp_members += ',';
     llmp_members += member;
   };
+  if (model.translation) add_llmp(R"("translation":true)");
+  if (model.word_times) add_llmp(R"("word_times":true)");
+  if (model.segment_times) add_llmp(R"("segment_times":true)");
   if (model.transcription) add_llmp(R"("transcription":true)");
   if (model.speech) add_llmp(R"("speech":true)");
   if (!model.artifact_id.empty()) {
@@ -1005,7 +1020,7 @@ std::string DiscoveryJson(const DiscoveryInfo& info, const std::vector<ModelInfo
   bool any_vision = false;
   bool any_audio = false;
   bool any_speech = false;
-  bool any_transcription = false;
+  bool any_transcription = false, any_translation = false;
   bool any_image = false;
   bool any_video = false;
   bool any_rerank = false, any_moderation = false;
@@ -1018,6 +1033,7 @@ std::string DiscoveryJson(const DiscoveryInfo& info, const std::vector<ModelInfo
     any_audio |= m.audio;
     any_speech |= m.speech;
     any_transcription |= m.transcription;
+    any_translation |= m.translation;
     any_image |= m.image;
     any_video |= m.video;
     any_rerank |= m.rerank;
@@ -1029,7 +1045,7 @@ std::string DiscoveryJson(const DiscoveryInfo& info, const std::vector<ModelInfo
   }
   static constexpr std::array<std::string_view, 7> kProtocols = {
       "openai", "anthropic", "ollama_discovery", "ollama", "llmp", "tei", "cohere"};
-  static constexpr std::array<std::string_view, 53> kRoutes = {
+  std::vector<std::string_view> routes = {
       "GET /",
       "HEAD /",
       "GET /healthz",
@@ -1084,6 +1100,7 @@ std::string DiscoveryJson(const DiscoveryInfo& info, const std::vector<ModelInfo
       "POST /sdapi/v1/interrogate",
       "GET /sdapi/v1/sd-models",
   };
+  if (any_translation) routes.emplace_back("POST /v1/audio/translations");
   const std::string max_queued_json =
       info.max_queued ? std::to_string(*info.max_queued) : std::string("null");
   const std::string write_inactivity_json = info.write_inactivity_seconds
@@ -1096,15 +1113,15 @@ std::string DiscoveryJson(const DiscoveryInfo& info, const std::vector<ModelInfo
       R"("max_queued":{},"request_inactivity_seconds":{},"write_inactivity_seconds":{},)"
       R"("idle_timeout_seconds":{},"keepalive_ms":{}}},)"
       R"("capabilities":{{"streaming":true,"tools":true,"thinking":{},"vision":{},"audio":{},)"
-      R"("speech":{},"transcription":{},"image_generation":{},"video_generation":{},)"
+      R"("speech":{},"transcription":{},"translation":{},"image_generation":{},"video_generation":{},)"
       R"("embeddings":{},"rerank":{},"moderation":{},"decision":{},"fast_mode":{}}},"model_count":{}}})",
       Quoted(info.product_version), info.inference_version, info.reasoning_signature_version,
-      info.auth_required ? "true" : "false", JsonStringArray(kProtocols), JsonStringArray(kRoutes),
+      info.auth_required ? "true" : "false", JsonStringArray(kProtocols), JsonStringArray(routes),
       info.max_body_bytes, info.max_header_bytes, info.max_connections, max_queued_json,
       info.request_inactivity_seconds, write_inactivity_json, info.idle_timeout_seconds,
       info.keepalive_ms, any_thinking ? "true" : "false", any_vision ? "true" : "false",
       any_audio ? "true" : "false", any_speech ? "true" : "false",
-      any_transcription ? "true" : "false", any_image ? "true" : "false",
+      any_transcription ? "true" : "false", any_translation, any_image ? "true" : "false",
       any_video ? "true" : "false", any_embedding ? "true" : "false", any_rerank, any_moderation,
       any_decision ? "true" : "false", any_fast,
       std::ranges::count_if(models, [](const ModelInfo& m) { return m.fast_base.empty(); }));

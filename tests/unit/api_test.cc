@@ -3401,7 +3401,10 @@ class FakeBackend final : public api::Backend {
              .description = {},
              .image = false,
              .audio = true,
-             .transcription = true},
+             .transcription = true,
+             .translation = true,
+             .word_times = true,
+             .segment_times = true},
             {.name = "canvas",
              .chat = false,
              .context = 0,
@@ -3976,6 +3979,7 @@ class FakeBackend final : public api::Backend {
   std::expected<api::AudioTranscriptionResult, api::Error> TranscribeAudio(
       const api::AudioTranscriptionRequest& request, api::Exchange& exchange) override {
     (void)exchange;
+    translated.store(request.translate);
     ++transcribe_audio_calls;
     last_transcription_duration = request.duration_seconds;
     if (request.model == "fail") {
@@ -4003,6 +4007,20 @@ class FakeBackend final : public api::Backend {
     last_transcription_windows = windows->size();
     api::AudioTranscriptionResult res;
     res.text = "Hello world transcribing audio";
+    if (request.word_times) res.words.push_back({.word = "Hello", .start = 0.025, .end = 0.2});
+    if (request.stream) {
+      if (request.prompt == "fail after delta") {
+        (void)exchange.TranscriptDelta("partial");
+        return std::unexpected(api::Error{.status = 500,
+                                          .type = "server_error",
+                                          .message = "decoder interrupted",
+                                          .param = {},
+                                          .code = "decode_failed"});
+      }
+      if (!exchange.TranscriptDelta("Hello ") ||
+          !exchange.TranscriptDelta("world transcribing audio"))
+        cancelled.store(true);
+    }
     res.language = request.language.value_or("english");
     res.duration = request.duration_seconds;
     if (windows->empty()) {
@@ -4055,10 +4073,13 @@ class FakeBackend final : public api::Backend {
                                         .param = {},
                                         .code = {}});
     }
-    std::vector<std::uint8_t> dummy(64, 0x42);
-    return dummy;
+    return std::vector<std::uint8_t>(request.input == "pour"     ? 16U * 1024 * 1024
+                                     : request.input == "blocks" ? 32774U
+                                                                 : 64U,
+                                     0x42);
   }
 
+  std::atomic<bool> translated = false;
   std::size_t speech_batch_capacity = 1;
   std::mutex speech_batches_mutex;
   std::vector<std::size_t> speech_batch_sizes;
@@ -9499,6 +9520,212 @@ TEST_F(ServerTest, ServesImageGenerationsAndEdits) {
   EXPECT_EQ(backend_.generate_images_calls.load(), 2U);
 }
 
+TEST(ApiMediaRoutes, StretchMaintainsToneAndChangesDuration) {
+  std::vector<float> tone(16000);
+  for (std::size_t i = 0; i < tone.size(); ++i)
+    tone[i] = std::sin(6.2831853F * 440.F * static_cast<float>(i) / 16000.F);
+  for (float speed : {0.25F, 0.75F, 1.5F, 4.F}) {
+    auto result = api::StretchSpeech(tone, 16000, speed);
+    ASSERT_TRUE(result);
+    const auto& samples = *result;
+    ASSERT_NEAR(static_cast<double>(samples.size()), 16000. / speed, 1.);
+    int cycles = 0;
+    for (std::size_t i = 1; i < samples.size(); ++i)
+      if (samples[i - 1] < 0 && samples[i] >= 0) ++cycles;
+    EXPECT_NEAR(cycles * 16000. / static_cast<double>(samples.size()), 440., 8.);
+  }
+  auto cancelled = api::StretchSpeech(tone, 16000, 2.F, [] { return false; });
+  ASSERT_FALSE(cancelled);
+  EXPECT_EQ(cancelled.error().status, 499);
+}
+TEST(ApiMediaRoutes, ShortAndInvalidSpeech) {
+  auto empty = api::StretchSpeech({}, 16000, 4.F);
+  ASSERT_TRUE(empty);
+  EXPECT_TRUE(empty->empty());
+  std::vector<float> clip{0.5F};
+  auto one = api::StretchSpeech(clip, 16000, 4.F);
+  ASSERT_TRUE(one);
+  EXPECT_EQ(*one, clip);
+  clip = {0, 0.25F, 0.5F, 0.75F, 1};
+  for (float speed : {0.5F, 2.F}) {
+    auto result = api::StretchSpeech(clip, 16000, speed);
+    ASSERT_TRUE(result);
+    EXPECT_EQ(result->front(), 0);
+    EXPECT_EQ(result->back(), 1);
+  }
+  clip.back() = std::numeric_limits<float>::quiet_NaN();
+  auto bad = api::StretchSpeech(clip, 16000, 4.F);
+  ASSERT_FALSE(bad);
+  EXPECT_EQ(bad.error().status, 500);
+}
+TEST_F(ServerTest, SpeechSpeedAndStreaming) {
+  EXPECT_THAT(
+      Exchange(PostPath("/v1/audio/speech",
+                        R"({"model":"alpha","input":"test","stream":null,"stream_format":null})")),
+      StartsWith("HTTP/1.1 200"));
+  auto blocks =
+      Exchange(PostPath("/v1/audio/speech", R"({"model":"alpha","input":"blocks","stream":true})"));
+  EXPECT_THAT(blocks, HasSubstr("Transfer-Encoding: chunked"));
+  EXPECT_EQ(BodyOf(blocks), std::string(32774, 'B'));
+  for (auto value : {"null", "0.25", "4.0", "1.5"}) {
+    auto body = std::format(
+        R"({{"model":"alpha","input":"test","speed":{},"stream":true,"stream_format":"audio","response_format":"pcm"}})",
+        value);
+    auto parsed = api::ParseAudioSpeechRequest(body);
+    ASSERT_TRUE(parsed);
+    if (std::string_view(value) == "null") EXPECT_EQ(parsed->speed, 1.F);
+    auto raw = Exchange(PostPath("/v1/audio/speech", body));
+    EXPECT_THAT(raw, AllOf(StartsWith("HTTP/1.1 200"), HasSubstr("Transfer-Encoding: chunked"),
+                           HasSubstr("audio/pcm")));
+    EXPECT_EQ(BodyOf(raw), std::string(64, 'B'));
+  }
+  for (auto value : {"0.249", "4.01", "true", R"("1")", "[]"}) {
+    EXPECT_THAT(
+        Exchange(PostPath("/v1/audio/speech",
+                          std::format(R"({{"model":"alpha","input":"test","speed":{}}})", value))),
+        StartsWith("HTTP/1.1 400"));
+  }
+}
+TEST_F(ServerTest, StalledSpeechReaderDoesNotBlockQueuedInference) {
+  const int fd =
+      Connect(PostPath("/v1/audio/speech", R"({"model":"alpha","input":"pour","stream":true})"));
+  std::string buf;
+  EXPECT_THAT(ReadUntil(fd, buf, "BBBB"), HasSubstr("audio/wav"));
+  EXPECT_GE(server_->request_memory().used(), 16U * 1024 * 1024);
+  EXPECT_THAT(Exchange(Post(Chat("next"))), StartsWith("HTTP/1.1 200"));
+  (void)::close(fd);
+  EXPECT_TRUE(WaitFor([&] { return server_->request_memory().used() == 0; }));
+}
+TEST(ApiMediaRoutes, TimedCuesAndNoInventedWords) {
+  api::AudioTranscriptionRequest req;
+  api::AudioTranscriptionResult res;
+  res.segments.resize(2);
+  res.segments[0].text = "first";
+  res.segments[0].end = 0.125;
+  res.segments[1].text = "second";
+  res.segments[1].start = 3661.234;
+  res.segments[1].end = 3662.9996;
+  req.response_format = "srt";
+  EXPECT_EQ(
+      api::FormatAudioTranscriptionResponse(req, res).second,
+      "1\n00:00:00,000 --> 00:00:00,125\nfirst\n\n2\n01:01:01,234 --> 01:01:03,000\nsecond\n\n");
+  req.response_format = "vtt";
+  EXPECT_EQ(api::FormatAudioTranscriptionResponse(req, res).second,
+            "WEBVTT\n\n00:00:00.000 --> 00:00:00.125\nfirst\n\n01:01:01.234 --> "
+            "01:01:03.000\nsecond\n\n");
+  res.segments[0].text = "  \t";
+  res.segments[1].start = std::numeric_limits<double>::infinity();
+  res.segments[1].end = std::numeric_limits<double>::quiet_NaN();
+  EXPECT_EQ(api::FormatAudioTranscriptionResponse(req, res).second,
+            "WEBVTT\n\n00:00:00.000 --> 00:00:00.000\nsecond\n\n");
+  req.response_format = "srt";
+  EXPECT_EQ(api::FormatAudioTranscriptionResponse(req, res).second,
+            "1\n00:00:00,000 --> 00:00:00,000\nsecond\n\n");
+  res.segments[1].text = "";
+  res.text = "fallback";
+  for (auto format : {"srt", "vtt"}) {
+    req.response_format = format;
+    EXPECT_THAT(api::FormatAudioTranscriptionResponse(req, res).second, HasSubstr("fallback"));
+  }
+  req.response_format = "verbose_json";
+  req.word_times = true;
+  EXPECT_THAT(api::FormatAudioTranscriptionResponse(req, res).second,
+              AllOf(HasSubstr(R"("words":[])"), Not(HasSubstr("segments"))));
+}
+TEST_F(ServerTest, TranscriptionCapabilitiesGateRoutesAndDiscovery) {
+  Stop();
+  backend_.custom_models = {{.name = "whisper-large-v3-turbo",
+                             .chat = false,
+                             .transcription = true,
+                             .segment_times = true},
+                            {.name = "audio-chat", .audio = true, .transcription = true}};
+  Start({});
+  auto wav = llmp::base::EncodeWavPcm16(std::vector<float>(1600, 0.1F), 16000, 1);
+  ASSERT_TRUE(wav);
+  auto body = std::string(
+                  "--xx\r\nContent-Disposition: form-data; "
+                  "name=\"model\"\r\n\r\nwhisper-large-v3-turbo\r\n--xx\r\nContent-Disposition: "
+                  "form-data; name=\"file\"; filename=\"sample.wav\"\r\n\r\n") +
+              std::string(reinterpret_cast<const char*>(wav->data()), wav->size()) +
+              "\r\n--xx--\r\n";
+  EXPECT_THAT(Exchange(PostMultipart("/v1/audio/translations", "xx", body)),
+              AllOf(StartsWith("HTTP/1.1 400"), HasSubstr("invalid_model_type")));
+  for (auto path : {"/openapi.json", "/v1/models", "/llmp/v1/discovery"})
+    EXPECT_THAT(Get(path), Not(HasSubstr("/v1/audio/translations")));
+  for (auto granularity : {"word", "segment"}) {
+    auto request = std::format(
+        R"({{"model":"{}","file":"data:audio/wav;base64,{}","response_format":"verbose_json","timestamp_granularities":["{}"]}})",
+        std::string_view(granularity) == "word" ? "whisper-large-v3-turbo" : "audio-chat",
+        api::Base64Encode(*wav), granularity);
+    EXPECT_THAT(Exchange(PostPath("/v1/audio/transcriptions", request)),
+                AllOf(StartsWith("HTTP/1.1 400"), HasSubstr("unsupported_parameter"),
+                      HasSubstr("timestamp_granularities")));
+  }
+  EXPECT_EQ(backend_.transcribe_audio_calls.load(), 0U);
+}
+TEST_F(ServerTest, AudioTranslationAndTranscriptionStreams) {
+  auto wav = llmp::base::EncodeWavPcm16(std::vector<float>(16000, 0.1F), 16000, 1);
+  ASSERT_TRUE(wav);
+  auto field = [](std::string_view key, std::string_view value) {
+    return std::format("--xx\r\nContent-Disposition: form-data; name=\"{}\"\r\n\r\n{}\r\n", key,
+                       value);
+  };
+  auto post = [&](std::string_view path, std::string_view format, std::string extra = "") {
+    return PostMultipart(path, "xx",
+                         field("model", "whisper") + field("response_format", format) + extra +
+                             "--xx\r\nContent-Disposition: form-data; name=\"file\"; "
+                             "filename=\"sample.wav\"\r\n\r\n" +
+                             std::string(reinterpret_cast<const char*>(wav->data()), wav->size()) +
+                             "\r\n--xx--\r\n");
+  };
+  const std::string tr = "/v1/audio/translations", stt = "/v1/audio/transcriptions";
+  for (auto format : {"json", "text", "srt", "vtt", "verbose_json"}) {
+    auto raw = Exchange(post(tr, format));
+    EXPECT_THAT(raw, AllOf(StartsWith("HTTP/1.1 200"), HasSubstr("Hello world")));
+    EXPECT_TRUE(backend_.translated.load());
+    if (std::string_view(format) == "verbose_json")
+      EXPECT_THAT(raw, HasSubstr(R"("task":"translate")"));
+  }
+  EXPECT_THAT(Exchange(post(tr, "json", field("language", "fr"))),
+              AllOf(StartsWith("HTTP/1.1 400"), HasSubstr(R"("param":"language")")));
+  auto timed = Exchange(post(
+      stt, "verbose_json",
+      field("timestamp_granularities[]", "word") + field("timestamp_granularities", "segment")));
+  EXPECT_FALSE(backend_.translated.load());
+  EXPECT_THAT(timed, AllOf(HasSubstr(R"("segments":[{)"),
+                           HasSubstr(R"("words":[{"word":"Hello","start":0.025)")));
+  EXPECT_THAT(Exchange(post(stt, "verbose_json", field("timestamp_granularities[]", "letter"))),
+              StartsWith("HTTP/1.1 400"));
+  EXPECT_THAT(Exchange(post(tr, "json", field("stream", "null") + field("stream_format", "null"))),
+              StartsWith("HTTP/1.1 200"));
+  auto failed =
+      Exchange(post(stt, "json", field("stream", "true") + field("prompt", "fail after delta")));
+  EXPECT_THAT(failed, AllOf(HasSubstr("partial"), HasSubstr("event: error"),
+                            HasSubstr("decoder interrupted"), HasSubstr("decode_failed"),
+                            Not(HasSubstr("transcript.text.done"))));
+  auto events = Exchange(post(stt, "json", field("stream", "true")));
+  EXPECT_THAT(
+      events,
+      AllOf(HasSubstr("text/event-stream"),
+            HasSubstr(R"("type":"transcript.text.delta","delta":"Hello ")"),
+            HasSubstr(R"("delta":"world transcribing audio")"),
+            HasSubstr(R"("type":"transcript.text.done","text":"Hello world transcribing audio")")));
+  EXPECT_THAT(Get("/llmp/v1/discovery"), HasSubstr("POST /v1/audio/translations"));
+  auto spec = BodyOf(Get("/openapi.json"));
+  ASSERT_TRUE(json::Parse(spec));
+  EXPECT_THAT(spec, HasSubstr("/v1/audio/translations"));
+  auto origin = post(tr, "json");
+  origin.insert(origin.find("Host:"), "Origin: https://evil.example\r\n");
+  EXPECT_THAT(Exchange(origin), StartsWith("HTTP/1.1 403"));
+  auto bad = post(tr, "json");
+  bad.replace(bad.find("127.0.0.1"), 9, "evil.example");
+  EXPECT_THAT(Exchange(bad), StartsWith("HTTP/1.1 403"));
+  Stop();
+  api::ServerOptions opts;
+  opts.api_keys = {"secret"};
+  Start(opts);
+  EXPECT_THAT(Exchange(post(tr, "json")), StartsWith("HTTP/1.1 401"));
+}
 TEST_F(ServerTest, ServesAudioSpeechSynthesis) {
   const std::string speech_body =
       R"({"model":"alpha","input":"Good morning","voice":"alloy","response_format":"wav"})";
@@ -11543,11 +11770,12 @@ TEST(FitMemo, KeepsEachKeysFitChargedToTheRequestMemory) {
 // /v1/audio/transcriptions (slice P4b): what it cannot do is refused, not
 // ignored; verbose_json states a language only as the client sent it; and
 // the request becomes one chat turn sharing the clip's bytes.
-TEST(AudioTranscriptionRouteTest, RefusesStreamingAndTimestampsAndStatesNoLanguageOfItsOwn) {
+TEST(AudioTranscriptionRouteTest, ValidatesStreamFormatAndTimestampsAndStatesNoLanguageOfItsOwn) {
   auto wav = llmp::base::EncodeWavPcm16(std::vector<float>(1600, 0.1F), 16000, 1);
   ASSERT_TRUE(wav.has_value()) << wav.error();
   const std::string uri = "data:audio/wav;base64," + api::Base64Encode(*wav);
-  for (const std::string extra : {R"("stream":true)", R"("timestamp_granularities":["word"])"}) {
+  for (const std::string extra :
+       {R"("stream":true,"response_format":"text")", R"("timestamp_granularities":["word"])"}) {
     SCOPED_TRACE(extra);
     auto refused = api::ParseAudioTranscriptionRequest(
         std::format(R"({{"model":"m","file":"{}",{}}})", uri, extra));
@@ -11555,8 +11783,9 @@ TEST(AudioTranscriptionRouteTest, RefusesStreamingAndTimestampsAndStatesNoLangua
     EXPECT_EQ(refused.error().status, 400);
     EXPECT_EQ(refused.error().code, "unsupported_parameter");
   }
-  auto parsed = api::ParseAudioTranscriptionRequest(
-      std::format(R"({{"model":"m","file":"{}","prompt":"names: Ada","temperature":0.5}})", uri));
+  auto parsed = api::ParseAudioTranscriptionRequest(std::format(
+      R"({{"model":"m","file":"{}","prompt":"names: Ada","temperature":0.5,"stream":null,"stream_format":null}})",
+      uri));
   ASSERT_TRUE(parsed.has_value()) << parsed.error().message;
   ASSERT_NE(parsed->audio, nullptr);
   EXPECT_EQ(*parsed->audio, *wav);

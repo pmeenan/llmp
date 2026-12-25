@@ -521,7 +521,7 @@ std::string ResolveConfiguredModelAlias(std::string_view name,
   return current;
 }
 
-bool ModelCompatibleWithRoute(const ModelInfo& m, Route route) {
+bool ModelCompatibleWithRoute(const ModelInfo& m, Route route, bool translate = false) {
   switch (route) {
     case Route::kChat:
     case Route::kChatImage:
@@ -554,14 +554,15 @@ bool ModelCompatibleWithRoute(const ModelInfo& m, Route route) {
     case Route::kAudioSpeech:
       return m.speech;
     case Route::kAudioTranscription:
-      return m.transcription;
+      return m.transcription && (!translate || m.translation);
     case Route::kVideoJob:
       return m.video;
   }
   return false;
 }
 
-std::string_view DefaultModelForRoute(std::span<const ModelInfo> models, Route route) {
+std::string_view DefaultModelForRoute(std::span<const ModelInfo> models, Route route,
+                                      bool translate = false) {
   // Generated companions follow all registered models.
   while (!models.empty() && !models.back().fast_base.empty())
     models = models.first(models.size() - 1);
@@ -625,7 +626,7 @@ std::string_view DefaultModelForRoute(std::span<const ModelInfo> models, Route r
       return {};
     case Route::kAudioTranscription:
       for (const ModelInfo& m : models) {
-        if (m.transcription) return m.name;
+        if (ModelCompatibleWithRoute(m, route, translate)) return m.name;
       }
       return {};
     case Route::kVideoJob:
@@ -1568,6 +1569,7 @@ void Server::CancelChannelLocked(const std::shared_ptr<Channel>& channel) {
     std::erase_if(queue_, [&](const Pending& p) { return p.channel == channel; });
     std::erase_if(parked_, [&](const Pending& p) { return p.channel == channel; });
     Release(channel->body);
+    std::vector<std::uint8_t>().swap(channel->audio);
     std::vector<std::byte>().swap(channel->raw_body);
     channel->shared_raw_body.reset();
     channel->response.Reset();
@@ -1699,6 +1701,16 @@ void Server::Flush(Connection& c) {
         c.response.Reset();
         c.shared_response.reset();
         if (c.channel) {
+          // Frame one block only after the previous socket write drains.
+          // The channel retains the waveform and its charge until disconnect or completion.
+          auto& ch = *c.channel;
+          if (ch.out.empty() && !ch.ended && ch.audio_offset < ch.audio.size()) {
+            const auto n = std::min<std::size_t>(16384, ch.audio.size() - ch.audio_offset);
+            ch.PutBody({reinterpret_cast<const char*>(ch.audio.data() + ch.audio_offset), n});
+            ch.audio_offset += n;
+            if (ch.audio_offset == ch.audio.size()) ch.PutEnd();
+            ch.unread.Force(*memory_, ch.out.capacity());
+          }
           if (!c.channel->out.empty()) {
             // Its allocation's charge follows it to the socket.
             c.wchunks.Swap(c.channel->out);
@@ -2501,15 +2513,16 @@ std::optional<Server::HeadRefusal> Server::Screen(const Connection& c,
       request.path != "/v1/rerank" && request.path != "/v2/rerank" &&
       request.path != "/v1/moderations" && request.path != "/v1/images/generations" &&
       request.path != "/v1/images/edits" && request.path != "/v1/audio/speech" &&
-      request.path != "/v1/audio/transcriptions" && request.path != "/sdapi/v1/txt2img" &&
-      request.path != "/sdapi/v1/img2img" && request.path != "/v1/videos") {
+      request.path != "/v1/audio/transcriptions" && request.path != "/v1/audio/translations" &&
+      request.path != "/sdapi/v1/txt2img" && request.path != "/sdapi/v1/img2img" &&
+      request.path != "/v1/videos") {
     return refuse(Refusal(
         404,
         "no such route; this runtime serves /v1/chat/completions, "
         "/tokenize, /detokenize, /v1/completions, /v1/messages, /v1/responses, /v1/systemone, "
         "/v1/embeddings, /embed, /v2/embed, /rerank, /v1/rerank, /v2/rerank, /v1/moderations, "
         "/v1/images/generations, "
-        "/v1/images/edits, /v1/audio/speech, /v1/audio/transcriptions, "
+        "/v1/images/edits, /v1/audio/speech, /v1/audio/transcriptions, /v1/audio/translations, "
         "/sdapi/v1/txt2img, /sdapi/v1/img2img, /v1/videos and /v1/models"));
   }
   if (request.method != "POST") {
@@ -2527,7 +2540,9 @@ std::optional<Server::HeadRefusal> Server::Screen(const Connection& c,
       }
     }
   }
-  if (request.path == "/v1/audio/transcriptions") {
+  if (request.path == "/v1/audio/translations" && media != "multipart/form-data")
+    return refuse(Refusal(415, "translation requires multipart/form-data"));
+  if (request.path == "/v1/audio/transcriptions" || request.path == "/v1/audio/translations") {
     if (media != kJson && media != "multipart/form-data") {
       return refuse(
           Refusal(415, "the body must be Content-Type: application/json or multipart/form-data"));
@@ -2618,7 +2633,8 @@ void Server::OnRequest(Connection& c, http::Request request) {
     std::string_view content_type = "text/markdown; charset=utf-8";
     if (fmt == RootFormat::kJson) {
       content_type = kJson;
-      body = RootDiscoveryJson(base_url, version, auth_required, eff_default, models_.size());
+      body = RootDiscoveryJson(base_url, version, auth_required, eff_default, models_.size(),
+                               std::ranges::any_of(models_, &ModelInfo::translation));
     } else if (fmt == RootFormat::kHtml) {
       content_type = "text/html; charset=utf-8";
       body = RootDiscoveryHtml(base_url, version, auth_required, eff_default, models_.size());
@@ -2660,7 +2676,8 @@ void Server::OnRequest(Connection& c, http::Request request) {
   }
   if (request.path == "/openapi.json" || request.path == "/llmp/v1/openapi.json") {
     const std::string base_url = BaseUrlForRequest(c, request);
-    const std::string body = OpenApiJson(base_url, base::GetBuildInfo().version, AuthConfigured());
+    const std::string body = OpenApiJson(base_url, base::GetBuildInfo().version, AuthConfigured(),
+                                         std::ranges::any_of(models_, &ModelInfo::translation));
     {
       const std::scoped_lock lock(mutex_);
       channel->PutHead(200, kJson, body.size(), {"Cache-Control: no-store"});
@@ -3445,6 +3462,7 @@ void Server::OnRequest(Connection& c, http::Request request) {
   parse->connection = c.id;
   parse->channel = channel;
   parse->route = route;
+  parse->translate = request.path == "/v1/audio/translations";
   channel->sd_request = server_detail::DescribeRoute(route).is_sd_webui;
   if (channel->interrogate) {
     auto preferred = ResolveConfiguredModelAlias(options_.default_model, options_.model_aliases);
@@ -3472,13 +3490,15 @@ void Server::OnRequest(Connection& c, http::Request request) {
     const std::string resolved_default =
         ResolveConfiguredModelAlias(options_.default_model, options_.model_aliases);
     const auto it = std::ranges::find(catalog, resolved_default, &ModelInfo::name);
-    if (it != catalog.end() && !ModelCompatibleWithRoute(*it, route)) {
-      parse->client_default_model = std::string(DefaultModelForRoute(catalog, route));
+    if (it != catalog.end() && !ModelCompatibleWithRoute(*it, route, parse->translate)) {
+      parse->client_default_model =
+          std::string(DefaultModelForRoute(catalog, route, parse->translate));
     } else {
       parse->client_default_model = options_.default_model;
     }
   } else {
-    parse->client_default_model = std::string(DefaultModelForRoute(catalog, route));
+    parse->client_default_model =
+        std::string(DefaultModelForRoute(catalog, route, parse->translate));
   }
   if (request.path == "/embed" || request.path == "/rerank") parse->protocol = TextProtocol::kTei;
   if (request.path.starts_with("/v2/")) parse->protocol = TextProtocol::kCohere;
@@ -4085,6 +4105,23 @@ void Server::OnParsed(Connection& c, Parse& parse) {
     error.param = "model";
     Refuse(c, error);
     return;
+  }
+  if (audio_transcription) {
+    const auto& req = *audio_transcription;
+    if (req.translate && !model->translation) {
+      auto error =
+          Refusal(400, "The requested model does not support translation", "invalid_model_type");
+      error.param = "model";
+      Refuse(c, error);
+      return;
+    }
+    if ((req.word_times && !model->word_times) || (req.segment_times && !model->segment_times)) {
+      auto error = Refusal(400, "The requested model does not support this timestamp granularity",
+                           "unsupported_parameter");
+      error.param = "timestamp_granularities";
+      Refuse(c, error);
+      return;
+    }
   }
   if (desc.requires_text_model && (!model->vision || !model->audio)) {
     // Media a model does not take: images without a vision encoder, audio
@@ -4758,7 +4795,8 @@ Clock::time_point Server::Sweep(Clock::time_point now) {
       output += c->pending_output_bytes();
       const std::scoped_lock lock(mutex_);
       if (c->channel) {
-        output += c->channel->out.size() + c->channel->body.size() + c->channel->raw_body.size();
+        output += c->channel->out.size() + c->channel->body.size() + c->channel->raw_body.size() +
+                  c->channel->audio.size();
       }
     }
   }

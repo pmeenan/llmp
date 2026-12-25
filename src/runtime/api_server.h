@@ -197,6 +197,9 @@ class Exchange {
   // Generated text, in order. Reasoning with empty text: the reasoning
   // block ended having said nothing.
   virtual bool Reasoning(std::string_view text) = 0;
+  // Transcription producers emit UTF-8 deltas and return the full transcript.
+  // Speech returns the entire encoded waveform for delivery by the I/O thread.
+  virtual bool TranscriptDelta(std::string_view) { return false; }
   virtual bool Content(std::string_view text) = 0;
   // The answer's text with the scored tokens that made it (a chat request's
   // `logprobs`, T6a-4; null rows are never sent): by default only the text.
@@ -1211,7 +1214,8 @@ class Server {
   // stops or its backend stopped moving); their connections in `ended`.
   void RefusePendingClosesLocked(const Error& error, std::vector<std::string>& lines,
                                  std::vector<std::uint64_t>* ended);
-  void Respond(Pending& pending, int status, std::string_view content_type, std::string body);
+  void Respond(Pending& pending, int status, std::string_view content_type, std::string body,
+               std::vector<std::uint8_t> audio = {}, const Error* failure = nullptr);
   void Serve(Pending& pending, int wake_fd, const std::function<bool()>& on_wake);
   // A cohort from `first`; `substitute_for`, a substitute cohort's: the
   // class of the original cohort set aside for it.

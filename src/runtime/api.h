@@ -854,6 +854,9 @@ struct AudioTranscriptionRequest {
   std::string response_format = "json";
   double temperature = 0.0;
   bool stream = false;
+  bool translate = false;
+  bool word_times = false;
+  bool segment_times = false;
   double duration_seconds = 0.0;
   std::vector<std::string> ignored;
   // Keyed HMAC-SHA256 principal scope derived from the HTTP request's bearer
@@ -901,6 +904,10 @@ std::string TranscriptText(std::string_view completion);
 
 std::expected<AudioSpeechRequest, Error> ParseAudioSpeechRequest(std::string_view body,
                                                                  RequestMemory* memory = nullptr);
+// WSOLA over mono PCM. Empty input yields empty audio. Cancellation is a separate error.
+std::expected<std::vector<float>, Error> StretchSpeech(std::span<const float> samples,
+                                                       std::uint32_t rate, float speed,
+                                                       const std::function<bool()>& live = {});
 std::expected<std::vector<std::uint8_t>, Error> EncodeAudioSpeechWav(
     std::span<const float> samples_24khz, std::uint32_t sample_rate = 24000);
 
@@ -1134,6 +1141,9 @@ struct ModelInfo {
   bool audio = false;          // true: a chat model that takes audio (P4)
   bool speech = false;         // true: a speech synthesis pipeline
   bool transcription = false;  // true: an audio transcription pipeline
+  bool translation = false;
+  bool word_times = false;
+  bool segment_times = false;
   bool video = false;          // true: a video generation pipeline
   bool decision = false;       // true: a schema decision (/v1/systemone) pipeline
   bool rerank = false;

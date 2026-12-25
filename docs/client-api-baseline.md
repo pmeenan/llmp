@@ -522,12 +522,23 @@ streamed finish chunk and `message_delta`. OpenAI's `image_url.detail`
   `multipart/form-data` with `file`, `model`, `language`, `prompt`,
   `response_format` (`json`, `text`, `srt`, `vtt`, `verbose_json`) and
   `temperature`. The `json` and `verbose_json` bodies add `llmp.audio`;
-  `verbose_json`'s `language` is the one sent, else `null`. `stream=true`
-  and `timestamp_granularities` are a 400 (`unsupported_parameter`): the
-  text is returned whole and has no timings (`srt` and `vtt` hold one cue
-  over the clip). A model that does not transcribe is a 400
+  `verbose_json` reports the detected or supplied language when available.
+  Request `segment` and/or `word` with repeated `timestamp_granularities[]`
+  or `timestamp_granularities` fields (JSON uses an array). Segments are the
+  default. Explicit granularities that the model cannot provide receive
+  `400 unsupported_parameter`. Whisper segments cover the
+  actual decoded windows and do not locate individual words. Subtitles use
+  one cue per timed segment or one over the clip for whole-utterance text.
+  With the default JSON format, `stream=true` sends SSE
+  `transcript.text.delta` events followed by `transcript.text.done` with
+  the full text. Whisper emits per completed window and chat models emit
+  as text becomes available. A model that does not transcribe is a 400
   (`invalid_model_type`), and audio that cannot be decoded is a 400
   (`invalid_media`).
+- **`/v1/audio/translations`.** Multipart upload with the same response
+  formats and no `language` field. The target is English. Only models with
+  `llmp.translation` accept this route. Whisper large-v3-turbo and current
+  audio chat models refuse it with `400 invalid_model_type`.
 - **Discovery.** `/v1/models` entries carry D-046's
   `architecture.input_modalities` (`"audio"` on an audio model) and
   `output_modalities`, and `llmp.transcription` on a model that
@@ -538,8 +549,12 @@ streamed finish chunk and `message_delta`. OpenAI's `image_url.detail`
 - **`/v1/audio/speech`.** OpenAI's request shape: `model`, `input`,
   `voice` (the model's own speakers; OpenAI's voice names are a 400 that
   lists them, never mapped to a speaker), `instructions`,
-  `response_format` (`wav` or `pcm`, 24 kHz 16-bit mono), `speed` (1 only)
-  and `stream` (`false` only; other values a 400, `unsupported_parameter`).
+  `response_format` (`wav` or `pcm`, signed 16-bit mono at the model rate),
+  `speed` (0.25–4, omitted or null means 1) and `stream` (boolean).
+  Kokoro controls duration directly. Other engines use waveform similarity
+  overlap-add. Streaming uses chunked HTTP/1.1 with `stream_format: "audio"`.
+  The current engines finish synthesis before encoding begins. Other codecs
+  including FLAC and SSE speech framing return 400.
   Extensions: `language`, `seed`, `temperature`, `top_k`, `top_p`,
   `repetition_penalty` (absent: the model's generation defaults; one
   setting applies to the talker and the code predictor alike), and voice

@@ -419,22 +419,35 @@ void Server::RefusePendingClosesLocked(const Error& error, std::vector<std::stri
   pending_closes_.clear();
 }
 
-void Server::Respond(Pending& pending, int status, std::string_view content_type,
-                     std::string body) {
+void Server::Respond(Pending& pending, int status, std::string_view content_type, std::string body,
+                     std::vector<std::uint8_t> audio, const Error* failure) {
   Channel& channel = *pending.channel;
   MemoryCharge resp_charge;
-  if (memory_ != nullptr && !body.empty()) {
-    resp_charge.Force(*memory_, body.capacity());
+  if (memory_ != nullptr && (!body.empty() || !audio.empty())) {
+    resp_charge.Force(*memory_, audio.empty() ? body.capacity() : audio.capacity());
   }
   {
     const std::scoped_lock lock(mutex_);
     blocked_ = false;
     RemoveRunning(pending.channel);
-    if (channel.ended) return;
-    channel.PutHead(status, content_type, body.size());
-    channel.body = std::move(body);
-    channel.response = std::move(resp_charge);
-    channel.PutEnd();
+    if (channel.gone || channel.ended) return;
+    if (channel.head_sent) {
+      if (status == 200)
+        channel.PutEnd();
+      else
+        channel.PutError(failure ? *failure
+                                 : server_detail::Refusal(status, "media stream interrupted"));
+    } else if (status == 200 && pending.audio_speech && pending.audio_speech->stream) {
+      channel.PutHead(status, content_type, std::nullopt);
+      channel.audio = std::move(audio);
+      channel.response = std::move(resp_charge);
+      if (channel.audio.empty()) channel.PutEnd();
+    } else {
+      channel.PutHead(status, content_type, body.size());
+      channel.body = std::move(body);
+      channel.response = std::move(resp_charge);
+      channel.PutEnd();
+    }
     if (!channel.dirty) {
       channel.dirty = true;
       dirty_.push_back(channel.connection);
@@ -854,10 +867,14 @@ void Server::Serve(Pending& pending, int wake_fd, const std::function<bool()>& o
       std::string content_type =
           member.audio_speech->response_format == "pcm" ? "audio/pcm" : "audio/wav";
       std::string body;
+      std::vector<std::uint8_t> audio;
       std::size_t speech_bytes = 0;
       if (result) {
         speech_bytes = result->size();
-        body.assign(reinterpret_cast<const char*>(result->data()), speech_bytes);
+        if (member.audio_speech->stream) {
+          audio = std::move(*result);
+        } else
+          body.assign(reinterpret_cast<const char*>(result->data()), speech_bytes);
         result->clear();
         result->shrink_to_fit();
       } else {
@@ -865,7 +882,7 @@ void Server::Serve(Pending& pending, int wake_fd, const std::function<bool()>& o
         content_type = server_detail::kJson;
         body = ErrorJson(result.error());
       }
-      Respond(member, status, content_type, std::move(body));
+      Respond(member, status, content_type, std::move(body), std::move(audio));
       Log(std::format("request {}: {} {} (audio, a batch of {}), {} bytes, {:.3f} s",
                       member.channel->id, member.audio_speech->model, status, members.size(),
                       speech_bytes, Seconds(Clock::now() - starts[i])));
@@ -923,16 +940,21 @@ void Server::Serve(Pending& pending, int wake_fd, const std::function<bool()>& o
       std::string content_type;
       std::string body;
       if (result) {
-        auto [type, payload] =
-            FormatAudioTranscriptionResponse(*member.audio_transcription, *result);
-        content_type = std::move(type);
-        body = std::move(payload);
+        if (member.audio_transcription->stream) {
+          if (!streams[i].FinishTranscript(result->text)) status = 499;
+        } else {
+          auto [type, payload] =
+              FormatAudioTranscriptionResponse(*member.audio_transcription, *result);
+          content_type = std::move(type);
+          body = std::move(payload);
+        }
       } else {
         status = result.error().status;
         content_type = server_detail::kJson;
         body = ErrorJson(result.error());
       }
-      Respond(member, status, content_type, std::move(body));
+      Respond(member, status, content_type, std::move(body), {},
+              result ? nullptr : &result.error());
       Log(std::format("request {}: {} {} (transcription, a batch of {}), {} characters, {:.3f} s",
                       member.channel->id, member.audio_transcription->model, status, members.size(),
                       result ? result->text.size() : 0, Seconds(Clock::now() - starts[i])));

@@ -404,6 +404,8 @@ std::string ModelCapabilitiesJson(const ModelInfo& m) {
     if (m.audio) inputs.emplace_back("audio");
   } else if (m.speech) {
     outputs = {"audio"};
+  } else if (m.transcription) {
+    inputs = {"audio"};
   } else if (m.image) {
     outputs = {"image"};
   } else if (m.video) {
@@ -428,7 +430,10 @@ std::string ModelCapabilitiesJson(const ModelInfo& m) {
       endpoints.emplace_back("/v1/fim/completions");
       endpoints.emplace_back("/infill");
     }
-    if (m.transcription) endpoints.emplace_back("/v1/audio/transcriptions");
+    if (m.transcription) {
+      endpoints.emplace_back("/v1/audio/transcriptions");
+      if (m.translation) endpoints.emplace_back("/v1/audio/translations");
+    }
   }
   if (m.embedding) {
     endpoints.emplace_back("/v1/embeddings");
@@ -449,12 +454,16 @@ std::string ModelCapabilitiesJson(const ModelInfo& m) {
       endpoints.emplace_back(path);
   }
   if (m.speech) endpoints.emplace_back("/v1/audio/speech");
-  if (m.transcription && !m.chat) endpoints.emplace_back("/v1/audio/transcriptions");
+  if (m.transcription && !m.chat) {
+    endpoints.emplace_back("/v1/audio/transcriptions");
+    if (m.translation) endpoints.emplace_back("/v1/audio/translations");
+  }
   if (m.video) endpoints.emplace_back("/v1/videos");
   return std::format(
       R"({{"modalities":{{"input":{},"output":{}}},"streaming":{},"tools":{},"reasoning":{},)"
       R"("fast_mode":{},"json_schema":{},"vision":{},"audio":{},"fim":{},"rerank":{},"moderation":{},"endpoints":{}}})",
-      JsonStringArray(inputs), JsonStringArray(outputs), (m.chat || m.speech) ? "true" : "false",
+      JsonStringArray(inputs), JsonStringArray(outputs),
+      (m.chat || m.speech || m.transcription) ? "true" : "false",
       (m.chat && m.tools) ? "true" : "false", (m.chat && m.thinking) ? "true" : "false",
       m.chat && m.verified_fast_profile, m.chat ? "true" : "false", m.vision ? "true" : "false",
       m.audio ? "true" : "false", m.fim ? "true" : "false", m.rerank, m.moderation,
@@ -1188,7 +1197,7 @@ RootFormat NegotiateRootFormat(std::string_view target, std::string_view accept_
 
 std::string RootDiscoveryJson(std::string_view base_url, std::string_view version,
                               bool auth_required, std::string_view default_model,
-                              std::size_t installed_models_count) {
+                              std::size_t installed_models_count, bool translation) {
   std::string extra;
   if (!auth_required) {
     const std::string dm =
@@ -1211,9 +1220,10 @@ std::string RootDiscoveryJson(std::string_view base_url, std::string_view versio
       R"json("rerank":"/v1/rerank","moderations":"/v1/moderations","tei_embed":"/embed","tei_rerank":"/rerank","cohere_embed":"/v2/embed","cohere_rerank":"/v2/rerank",)json"
       R"json("messages":"/v1/messages","embeddings":"/v1/embeddings","systemone":"/v1/systemone",)json"
       R"json("images_generations":"/v1/images/generations","audio_speech":"/v1/audio/speech",)json"
-      R"json("audio_transcriptions":"/v1/audio/transcriptions","videos":"/v1/videos",)json"
+      R"json("audio_transcriptions":"/v1/audio/transcriptions",{}"videos":"/v1/videos",)json"
       R"json("healthz":"/healthz","readyz":"/readyz","metrics":"/metrics"}}}})json",
-      Quoted(version), Quoted(base_url), auth_required ? "true" : "false", extra);
+      Quoted(version), Quoted(base_url), auth_required ? "true" : "false", extra,
+      translation ? R"("audio_translations":"/v1/audio/translations",)" : "");
 }
 
 std::string RootDiscoveryHtml(std::string_view base_url, std::string_view version,
@@ -1340,7 +1350,8 @@ std::string LlmsTxtMarkdown(std::string_view base_url, std::string_view version,
   return out;
 }
 
-std::string OpenApiJson(std::string_view base_url, std::string_view version, bool auth_required) {
+std::string OpenApiJson(std::string_view base_url, std::string_view version, bool auth_required,
+                        bool translation) {
   std::string out;
   out.reserve(20480);
   const std::string sec_clause = auth_required ? R"json(,"security":[{"bearerAuth":[]}])json" : "";
@@ -1366,7 +1377,7 @@ std::string OpenApiJson(std::string_view base_url, std::string_view version, boo
       R"json("EmbeddingRequest":{{"type":"object","required":["input"],"properties":{{"model":{{"$ref":"#/components/schemas/ModelRef"}},"input":{{"type":["string","array"]}},"encoding_format":{{"type":"string","enum":["float","base64"]}},"dimensions":{{"type":"integer"}}}}}},)json"
       R"json("SystemOneRequest":{{"type":"object","required":["state","questions"],"properties":{{"model":{{"$ref":"#/components/schemas/ModelRef"}},"state":{{"type":["string","object","array"]}},"questions":{{"oneOf":[{{"type":"array","items":{{"type":"object"}}}},{{"type":"object"}}]}},"decision_attention_layout":{{"type":"string","enum":["state_sees_own_question","state_sees_no_questions","state_sees_all_questions"]}}}}}},)json"
       R"json("ImageGenerationRequest":{{"type":"object","required":["prompt"],"properties":{{"model":{{"$ref":"#/components/schemas/ModelRef"}},"prompt":{{"type":"string"}},"size":{{"type":"string"}},"n":{{"type":"integer"}},"response_format":{{"type":"string"}}}}}},)json"
-      R"json("AudioSpeechRequest":{{"type":"object","required":["input"],"properties":{{"model":{{"$ref":"#/components/schemas/ModelRef"}},"input":{{"type":"string"}},"voice":{{"type":"string"}},"response_format":{{"type":"string"}}}}}},)json"
+      R"json("AudioSpeechRequest":{{"type":"object","required":["input"],"properties":{{"model":{{"$ref":"#/components/schemas/ModelRef"}},"input":{{"type":"string"}},"voice":{{"type":"string"}},"response_format":{{"enum":["pcm","wav"]}},"speed":{{"type":["number","null"],"minimum":0.25,"maximum":4,"default":1}},"stream":{{"type":["boolean","null"]}},"stream_format":{{"enum":["audio",null]}}}}}},)json"
       R"json("VideoJobRequest":{{"type":"object","required":["prompt"],"properties":{{"model":{{"$ref":"#/components/schemas/ModelRef"}},"prompt":{{"type":"string"}},"size":{{"type":"string"}},"seconds":{{"type":"integer"}}}}}},)json"
       R"json("CatalogEntry":{{"type":"object","properties":{{"short_name":{{"type":"string"}},"repo":{{"type":"string"}},"huggingface_url":{{"type":"string","format":"uri"}},"format":{{"type":"string"}},"modality":{{"type":"string"}},"approx_gib":{{"type":"number"}},"context_length":{{"type":"integer"}},"recommended_drafter":{{"type":"string"}},"installed":{{"type":"boolean"}},"archived":{{"type":"boolean"}}}}}})json"
       R"json(}}}},)json"
@@ -1612,8 +1623,14 @@ std::string OpenApiJson(std::string_view base_url, std::string_view version, boo
   add_op(
       first, "/v1/audio/transcriptions",
       std::format(
-          R"json({{"post":{{"summary":"Speech-to-text transcription"{},"requestBody":{{"required":true,"content":{{"multipart/form-data":{{"schema":{{"type":"object"}}}},"application/json":{{"schema":{{"type":"object"}}}}}}}},"responses":{{"200":{{"description":"Transcript"}}}}}}}})json",
+          R"json({{"post":{{"summary":"Speech-to-text transcription","description":"Set stream=true for transcript.text.delta and transcript.text.done SSE with JSON output. For verbose_json, timestamp_granularities accepts word and segment as an array or repeated multipart fields."{},"requestBody":{{"required":true,"content":{{"multipart/form-data":{{"schema":{{"type":"object"}}}},"application/json":{{"schema":{{"type":"object"}}}}}}}},"responses":{{"200":{{"description":"Transcript"}}}}}}}})json",
           sec_clause));
+  if (translation)
+    add_op(
+        first, "/v1/audio/translations",
+        std::format(
+            R"json({{"post":{{"summary":"Translate speech to English"{},"requestBody":{{"required":true,"content":{{"multipart/form-data":{{"schema":{{"type":"object","required":["file"],"properties":{{"file":{{"type":"string","format":"binary"}},"model":{{"type":"string"}},"prompt":{{"type":"string"}},"temperature":{{"type":"number","minimum":0,"maximum":2}},"stream":{{"type":["boolean","null"]}},"timestamp_granularities":{{"type":"array","items":{{"enum":["word","segment"]}}}},"response_format":{{"enum":["json","text","srt","vtt","verbose_json"]}}}}}}}}}}}},"responses":{{"200":{{"description":"Translation"}}}}}}}})json",
+            sec_clause));
   add_op(
       first, "/v1/videos",
       std::format(

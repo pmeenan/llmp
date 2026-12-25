@@ -788,7 +788,8 @@ class EngineSpeech final : public EnginePipeline {
   // with per-request error/cancel isolation and RequestMemory accounting.
   std::vector<std::expected<api::AudioTranscriptionResult, api::Error>> TranscribeBatch(
       std::span<const api::AudioTranscriptionRequest* const> requests,
-      std::span<const std::function<bool()>> go_ons = {}, RequestMemory* memory = nullptr);
+      std::span<const std::function<bool()>> go_ons = {}, RequestMemory* memory = nullptr,
+      const std::function<bool(std::size_t, std::string_view)>& emit = {});
   std::expected<api::AudioTranscriptionResult, api::Error> Transcribe(
       const api::AudioTranscriptionRequest& request, const std::function<bool()>& go_on = {},
       RequestMemory* memory = nullptr);
@@ -802,6 +803,7 @@ class EngineSpeech final : public EnginePipeline {
     std::int32_t no_timestamps_token_id = 50364;
     std::int32_t prev_sot_token_id = 50362;
     std::int32_t transcribe_token_id = 50360;
+    std::optional<std::int32_t> translate_token_id;
     std::uint32_t max_source_positions = 1500;
     std::uint32_t max_target_positions = 448;
     std::uint32_t d_model = 1280;

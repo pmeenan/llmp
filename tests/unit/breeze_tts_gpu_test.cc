@@ -215,26 +215,20 @@ TEST_F(BreezeTtsGpuTest, ColdStartSynthesisInstructionsRefusalsAndBatchIsolation
   ASSERT_TRUE(dec_ins.has_value()) << dec_ins.error();
   EXPECT_GT(dec_ins->mono.size(), 1920U * 3);
 
+  // Non-native speed control is applied before streaming the PCM.
+  auto fast = req1;
+  fast.speed = 2.F;
+  fast.stream = true;
+  fast.response_format = "pcm";
+  TestExchange sink;
+  auto tail = backend.SynthesizeSpeech(fast, sink);
+  ASSERT_TRUE(tail.has_value());
+  EXPECT_GT(tail->size(), 0U);
+  EXPECT_LT(tail->size(), dec1->mono.size() * 2);
   // 3. Honest 400 refusals.
   {
     rt::api::AudioSpeechRequest bad = req1;
     bad.voice = "nonexistent_voice";
-    TestExchange ex(true);
-    auto r = backend.SynthesizeSpeech(bad, ex);
-    ASSERT_FALSE(r.has_value());
-    EXPECT_EQ(r.error().status, 400);
-  }
-  {
-    rt::api::AudioSpeechRequest bad = req1;
-    bad.speed = 1.5F;
-    TestExchange ex(true);
-    auto r = backend.SynthesizeSpeech(bad, ex);
-    ASSERT_FALSE(r.has_value());
-    EXPECT_EQ(r.error().status, 400);
-  }
-  {
-    rt::api::AudioSpeechRequest bad = req1;
-    bad.stream = true;
     TestExchange ex(true);
     auto r = backend.SynthesizeSpeech(bad, ex);
     ASSERT_FALSE(r.has_value());

@@ -50,7 +50,9 @@ Server::Stream::Stream(Server& server, Pending& pending, int wake_fd,
       cooperative_(cooperative) {
   usage_.tier = channel_.tier;
   pending.text.reset();
-  if (!pending_.request.stream && server_.options_.deadline_cap) {
+  if (!pending_.request.stream && !(pending_.audio_speech && pending_.audio_speech->stream) &&
+      !(pending_.audio_transcription && pending_.audio_transcription->stream) &&
+      server_.options_.deadline_cap) {
     // Set before any work, so a configured deadline ends a long rendering
     // too; Admit then scales it to the request's work, within the cap.
     deadline_ = started_ + *server_.options_.deadline_cap;
@@ -62,7 +64,9 @@ bool Server::Stream::Admit(const Admission& admission) {
   if (!cooperative_) server_.PublishMetrics();
   usage_.prompt_tokens = admission.prompt_tokens;
   floors_ = admission.floors;
-  if (!pending_.request.stream && server_.options_.deadline_cap) {
+  if (!pending_.request.stream && !(pending_.audio_speech && pending_.audio_speech->stream) &&
+      !(pending_.audio_transcription && pending_.audio_transcription->stream) &&
+      server_.options_.deadline_cap) {
     // A stream has no deadline, nor by default a non-streaming request
     // (D-102); with a cap configured, its work's, at most the cap.
     deadline_ = started_ + ScaledDeadline(server_.options_.stall, *server_.options_.deadline_cap,
@@ -374,6 +378,23 @@ int Server::Stream::End(const std::expected<Completion, Error>& result) {
     if (channel_.stalled || channel_.gone || channel_.ended) {
       return channel_.stalled ? 504 : 499;
     }
+  }
+  if (pending_.audio_transcription && pending_.audio_transcription->stream && result &&
+      !timed_out_ && !stopping_) {
+    Emit(text_.Finish());
+    usage_.completion_tokens = result->completion_tokens;
+    usage_.cached_tokens = result->cached_tokens;
+    usage_.cache_write_tokens = result->cache_write_tokens;
+    const bool ok = FinishTranscript(TranscriptText(content_));
+    {
+      const std::scoped_lock lock(server_.mutex_);
+      if (!channel_.ended) {
+        channel_.PutEnd();
+        Dirty();
+      }
+    }
+    server_.WakeIo();
+    return ok ? 200 : 499;
   }
   // A non-streaming body (large literal score arrays among them) is the
   // driver's: made without the shared I/O lock, so another connection can
@@ -890,6 +911,11 @@ bool Server::Stream::EmitLocked(const OutputText::Out& out, bool digested, bool 
       }
     }
   }
+  ChargeUnreadLocked();
+  return false;
+}
+
+void Server::Stream::ChargeUnreadLocked() {
   // The unread output, charged as it grows (within the grant: this is
   // the middle of a unit, where the driver does not reclaim). What the
   // request memory cannot take now is still held, charged past the grant
@@ -915,7 +941,36 @@ bool Server::Stream::EmitLocked(const OutputText::Out& out, bool digested, bool 
     }
   }
   Dirty();
-  return false;
+}
+
+bool Server::Stream::MediaWrite(std::string_view type, std::string_view bytes) {
+  {
+    const std::scoped_lock lock(server_.mutex_);
+    if (channel_.gone || channel_.ended || channel_.stalled) return false;
+    if (!channel_.head_sent) {
+      channel_.transcript_sent = true;
+      channel_.PutHead(200, type, std::nullopt);
+    }
+    channel_.PutBody(bytes);
+    ChargeUnreadLocked();
+  }
+  server_.WakeIo();
+  return Continue();
+}
+
+bool Server::Stream::TranscriptDelta(std::string_view text) {
+  if (!pending_.audio_transcription || !pending_.audio_transcription->stream) return false;
+  return MediaWrite(
+      "text/event-stream",
+      "event: transcript.text.delta\ndata: {\"type\":\"transcript.text.delta\",\"delta\":" +
+          detail::Quoted(text) + "}\n\n");
+}
+bool Server::Stream::FinishTranscript(std::string_view text) {
+  if (!channel_.transcript_sent && !text.empty() && !TranscriptDelta(text)) return false;
+  return MediaWrite(
+      "text/event-stream",
+      "event: transcript.text.done\ndata: {\"type\":\"transcript.text.done\",\"text\":" +
+          detail::Quoted(text) + "}\n\n");
 }
 
 bool Server::Stream::PausedLocked() const {
@@ -926,7 +981,8 @@ bool Server::Stream::Backpressure() {
   if (yielding_) {
     return false;
   }
-  if (cooperative_ || !pending_.request.stream) {
+  if (cooperative_ || (!pending_.request.stream &&
+                       !(pending_.audio_transcription && pending_.audio_transcription->stream))) {
     return true;
   }
   {
@@ -953,6 +1009,9 @@ bool Server::Stream::Backpressure() {
 void Server::Stream::Emit(const OutputText::Out& out) {
   if (!pending_.request.stream) {
     (void)EmitLocked(out);  // local text only
+    if (pending_.audio_transcription && pending_.audio_transcription->stream &&
+        !out.content.empty())
+      (void)TranscriptDelta(out.content);
     return;
   }
   for (int attempt = 0; attempt < 2; ++attempt) {

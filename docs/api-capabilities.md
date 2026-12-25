@@ -189,7 +189,11 @@ encoders behind native operation contracts; no interpreter enters serving.
 
 Images need encoder/projector import and numerical tests. Audio files need
 explicit tasks (transcription versus audio reasoning), formats and limits.
-Streaming audio additionally needs input framing, timestamps, backpressure,
+The file APIs support chunked WAV/PCM output, playback speed, transcription
+SSE and timed subtitles. `POST /v1/audio/translations` requires a model
+that explicitly advertises English translation. No current engine does.
+See [the audio contract](client-api-baseline.md) for limits. Live
+streaming audio additionally needs input framing, timestamps, backpressure,
 interruption/cancellation and bounded live state. Video needs timestamps,
 sampling/ordering policy and audio/video synchronization. Extracting frames or
 transcribing audio is an explicit lossy transformation, never silently called

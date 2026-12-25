@@ -47,7 +47,7 @@ RootFormat NegotiateRootFormat(std::string_view target, std::string_view accept_
 // Content-negotiated root discovery bodies (unauthenticated; never leak keys).
 std::string RootDiscoveryJson(std::string_view base_url, std::string_view version,
                               bool auth_required, std::string_view default_model,
-                              std::size_t installed_models_count);
+                              std::size_t installed_models_count, bool translation);
 std::string RootDiscoveryHtml(std::string_view base_url, std::string_view version,
                               bool auth_required, std::string_view default_model,
                               std::size_t installed_models_count);
@@ -60,7 +60,8 @@ std::string LlmsTxtMarkdown(std::string_view base_url, std::string_view version,
                             std::string_view default_model, std::span<const ModelInfo> models);
 
 // Complete OpenAPI 3.1.0 specification (GET /llmp/v1/openapi.json).
-std::string OpenApiJson(std::string_view base_url, std::string_view version, bool auth_required);
+std::string OpenApiJson(std::string_view base_url, std::string_view version, bool auth_required,
+                        bool translation);
 
 // Curated available model catalog cross-referenced against installed models
 // and (optionally) the configured checkpoint archive (GET /llmp/v1/catalog,

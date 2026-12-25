@@ -365,13 +365,8 @@ TEST_F(Qwen3TtsSpeechGpu, WhatItCannotDoIsRefused) {
   refused(r, "voice");
   r = Request(clips_[0], true, 0);
   r.speed = 1.5F;
-  refused(r, "speed");
-  // OpenAI's shape: the reason is the code, the type invalid_request_error.
-  EXPECT_EQ(speech_->Prepare(r).error().code, "unsupported_parameter");
-  EXPECT_EQ(speech_->Prepare(r).error().type, "invalid_request_error");
-  r = Request(clips_[0], true, 0);
   r.stream = true;
-  refused(r, "stream");
+  EXPECT_TRUE(speech_->Prepare(r).has_value());
   r = Request(clips_[0], true, 0);
   r.instructions = "Speak slowly.";
   refused(r, "instructions");

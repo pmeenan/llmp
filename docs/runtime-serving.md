@@ -585,9 +585,11 @@ does not claim `vision`). Image and video parts are refused (`400`).
   clip). The turn runs in the cohort like any chat request, and its answer
   is the transcript (`api::TranscriptText`); the JSON formats carry
   `llmp.audio`. `language` is echoed in `verbose_json` when sent (`null`
-  otherwise) and does not change the instruction. `stream=true` and
-  `timestamp_granularities` are refused (`400`, `unsupported_parameter`);
-  `srt` and `vtt` hold one cue over the whole clip.
+  otherwise) and does not change the instruction. With JSON output,
+  `stream=true` sends transcript deltas and a final trimmed transcript over SSE.
+  These chat models lack timed segments and words, so explicit timestamp
+  requests receive `400 unsupported_parameter`. Their `srt` and `vtt` output
+  uses one cue over the whole clip for nonempty text.
 - **Batching.** Audio prompts, chat or transcription, take the cohort like
   images do: each window is encoded before the prompt's first unit, and
   its rows are injected. Each prompt logs which reuse it took (its live
@@ -3884,9 +3886,11 @@ and name the printed composition in a `[models]` entry
   predictor's or codec's geometry is not relieved yet (it answers `500`;
   owed). A control token's text inside `input` stays text (no turn opens
   or closes).
-- `speed` other than 1 and `stream: true` are a `400`
-  (`unsupported_parameter`): the model has no rate control and the
-  waveform is returned whole. `response_format` is `wav` (16-bit PCM at
+- `speed` from 0.25 through 4 uses pitch-preserving overlap-add after
+  synthesis when the engine lacks native duration control. `stream: true`
+  hands the completed, memory-charged waveform to the I/O thread. It
+  frames one chunk at a time as the socket drains, leaving the driver
+  available to other requests. `response_format` is `wav` (16-bit PCM at
   the codec's rate, its `config.json` `output_sample_rate`: 24 kHz; a
   codec artifact without one is not served) or `pcm` (the same samples,
   raw little-endian).

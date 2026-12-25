@@ -470,20 +470,15 @@ std::expected<FrameInput, api::Error> EngineSpeech::Prepare(const api::AudioSpee
     return std::unexpected(
         Refusal(std::format("model '{}' does not serve speech synthesis: {}", name(), why_not_),
                 "model", "invalid_model_type"));
+  if (!(request.speed >= 0.25F && request.speed <= 4.F))
+    return std::unexpected(Refusal("speed must be between 0.25 and 4", "speed"));
   if (kokoro_) {
-    if (request.stream)
-      return std::unexpected(
-          Refusal(std::format("model '{}' returns its waveform whole (stream false)", name()),
-                  "stream", "unsupported_parameter"));
     if (request.instructions && !request.instructions->empty())
       return std::unexpected(
           Refusal(std::format("model '{}' does not support style instructions", name()),
                   "instructions", "unsupported_parameter"));
     if (auto refused = RefuseCloning(request, name(), &voices_))
       return std::unexpected(std::move(*refused));
-    if (!std::isfinite(request.speed) || request.speed < 0.25F || request.speed > 4.0F)
-      return std::unexpected(
-          Refusal("speed must be a finite number between 0.25 and 4.0", "speed"));
     std::string voice = Lower(request.voice);
     if (voice.empty()) {
       if (std::ranges::binary_search(kokoro_voices_, "af_heart")) {
@@ -524,14 +519,6 @@ std::expected<FrameInput, api::Error> EngineSpeech::Prepare(const api::AudioSpee
   }
   if (breeze_) {
     const auto& b = *breeze_;
-    if (request.speed != 1.0F)
-      return std::unexpected(
-          Refusal(std::format("model '{}' synthesizes at its own rate only (speed 1)", name()),
-                  "speed", "unsupported_parameter"));
-    if (request.stream)
-      return std::unexpected(
-          Refusal(std::format("model '{}' returns its waveform whole (stream false)", name()),
-                  "stream", "unsupported_parameter"));
     if (auto refused = RefuseCloning(request, name(), &voices_))
       return std::unexpected(std::move(*refused));
     if (request.language && !request.language->empty() && Lower(*request.language) != "auto")
@@ -619,16 +606,6 @@ std::expected<FrameInput, api::Error> EngineSpeech::Prepare(const api::AudioSpee
         Refusal(std::format("model '{}' does not serve speech synthesis: {}", name(), why_not_),
                 "model", "invalid_model_type"));
   const auto& c = *controls_;
-  // upstream has no rate control and generates whole waveforms: refused,
-  // never ignored.
-  if (request.speed != 1.0F)
-    return std::unexpected(
-        Refusal(std::format("model '{}' synthesizes at its own rate only (speed 1)", name()),
-                "speed", "unsupported_parameter"));
-  if (request.stream)
-    return std::unexpected(
-        Refusal(std::format("model '{}' returns its waveform whole (stream false)", name()),
-                "stream", "unsupported_parameter"));
   if (auto refused = RefuseCloning(request, name(), &voices_))
     return std::unexpected(std::move(*refused));
 
@@ -1024,6 +1001,10 @@ Status EngineSpeech::SetupWhisper() {
     i32("no_timestamps_token_id", ctrl.no_timestamps_token_id);
     i32("prev_sot_token_id", ctrl.prev_sot_token_id);
     if (const auto tasks = root.find("task_to_id"); tasks && tasks->is_object()) {
+      if (const auto tr = tasks->find("translate")) {
+        if (auto v = tr->int64(); v && *v >= 0 && *v <= std::numeric_limits<std::int32_t>::max())
+          ctrl.translate_token_id = static_cast<std::int32_t>(*v);
+      }
       if (const auto tr = tasks->find("transcribe")) {
         if (const auto v = tr->int64(); v && *v >= 0) {
           ctrl.transcribe_token_id = static_cast<std::int32_t>(*v);
@@ -1063,6 +1044,10 @@ Status EngineSpeech::SetupWhisper() {
   }
   auto tok = tokenizer::Tokenizer::Create(std::move(*spec));
   if (!tok) return refuse("whisper tokenizer create: " + tok.error().ToString());
+  if (ctrl.translate_token_id &&
+      (std::cmp_greater_equal(*ctrl.translate_token_id, ctrl.vocab_size) ||
+       *ctrl.translate_token_id == ctrl.transcribe_token_id))
+    ctrl.translate_token_id.reset();
   whisper_ = std::move(ctrl);
   whisper_tokenizer_ = std::make_unique<tokenizer::Tokenizer>(std::move(*tok));
   whisper_tokenizer_fingerprint_ = base::ToHex(base::Sha256().Update(decoder_tokenizer_).Finish());
@@ -1117,7 +1102,8 @@ std::expected<api::AudioTranscriptionResult, api::Error> EngineSpeech::Transcrib
 
 std::vector<std::expected<api::AudioTranscriptionResult, api::Error>> EngineSpeech::TranscribeBatch(
     std::span<const api::AudioTranscriptionRequest* const> requests,
-    std::span<const std::function<bool()>> go_ons, RequestMemory* memory) {
+    std::span<const std::function<bool()>> go_ons, RequestMemory* memory,
+    const std::function<bool(std::size_t, std::string_view)>& emit) {
   std::vector<std::expected<api::AudioTranscriptionResult, api::Error>> out;
   out.reserve(requests.size());
   if (requests.empty()) return out;
@@ -1169,6 +1155,11 @@ std::vector<std::expected<api::AudioTranscriptionResult, api::Error>> EngineSpee
       continue;
     }
     const auto& req = *requests[r];
+    if (req.translate && !ctrl.translate_token_id) {
+      out[r] = std::unexpected(
+          Refusal("model declares no translation task", "model", "unsupported_parameter"));
+      continue;
+    }
     if (req.audio == nullptr || req.audio->empty()) {
       out[r] = std::unexpected(Refusal("the audio file is missing", "file", "invalid_media"));
       continue;
@@ -1412,6 +1403,7 @@ std::vector<std::expected<api::AudioTranscriptionResult, api::Error>> EngineSpee
   for (std::size_t first = 0; first < window_descs.size(); first += max_owners) {
     const std::size_t end = std::min(window_descs.size(), first + max_owners);
     struct ChunkWindow {
+      WindowDesc window;
       std::size_t req_index = 0;
       std::vector<std::vector<std::byte>> port_bytes;
       WhisperMaskCache one_row_mask_cache;
@@ -1477,6 +1469,7 @@ std::vector<std::expected<api::AudioTranscriptionResult, api::Error>> EngineSpee
         continue;
       }
       ChunkWindow cw;
+      cw.window = window_descs[pm.wi];
       cw.req_index = r;
       cw.port_bytes.resize(ports_per_owner);
       const auto mel_raw = std::as_bytes(std::span<const float>(*pm.result));
@@ -1521,12 +1514,14 @@ std::vector<std::expected<api::AudioTranscriptionResult, api::Error>> EngineSpee
       cw.pending_prefix.push_back(ctrl.decoder_start_token_id);
       if (cw.forced_lang) {
         cw.pending_prefix.push_back(*cw.forced_lang);
-        cw.pending_prefix.push_back(ctrl.transcribe_token_id);
+        cw.pending_prefix.push_back(requests[r]->translate ? *ctrl.translate_token_id
+                                                           : ctrl.transcribe_token_id);
         cw.pending_prefix.push_back(ctrl.no_timestamps_token_id);
       } else if (!ctrl.lang_to_id.empty()) {
         cw.needs_lang_detect = true;
       } else {
-        cw.pending_prefix.push_back(ctrl.transcribe_token_id);
+        cw.pending_prefix.push_back(requests[r]->translate ? *ctrl.translate_token_id
+                                                           : ctrl.transcribe_token_id);
         cw.pending_prefix.push_back(ctrl.no_timestamps_token_id);
       }
       cw.next_token = cw.pending_prefix.front();
@@ -1724,7 +1719,8 @@ std::vector<std::expected<api::AudioTranscriptionResult, api::Error>> EngineSpee
                     out[r]->language = best_code.substr(2, best_code.size() - 4);
                   }
                   cw.pending_prefix.push_back(best_lang);
-                  cw.pending_prefix.push_back(ctrl.transcribe_token_id);
+                  cw.pending_prefix.push_back(requests[r]->translate ? *ctrl.translate_token_id
+                                                                     : ctrl.transcribe_token_id);
                   cw.pending_prefix.push_back(ctrl.no_timestamps_token_id);
                   any_live = true;
                   continue;
@@ -1855,8 +1851,20 @@ std::vector<std::expected<api::AudioTranscriptionResult, api::Error>> EngineSpee
         piece = TrimAscii(decoded);
       }
       if (!piece.empty()) {
-        if (!out[r]->text.empty()) out[r]->text.push_back(' ');
-        out[r]->text.append(piece);
+        auto& result = *out[r];
+        // These are the actual input window boundaries, not word alignments.
+        api::AudioSegment segment;
+        segment.id = static_cast<std::uint32_t>(result.segments.size());
+        segment.start = static_cast<double>(cw.window.start) / mel.rate;
+        segment.end = std::min(result.duration, static_cast<double>(cw.window.end) / mel.rate);
+        segment.tokens.assign(gen.begin(), gen.end());
+        segment.text = piece;
+        segment.temperature = requests[r]->temperature;
+        result.segments.push_back(std::move(segment));
+        if (!result.text.empty()) piece.insert(piece.begin(), ' ');
+        result.text.append(piece);
+        if (requests[r]->stream && emit && !emit(r, piece))
+          fail_request(r, CancelledError("transcription stream closed"));
       }
     }
   }
