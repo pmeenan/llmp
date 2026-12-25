@@ -751,7 +751,12 @@ requantization from optimizations at unchanged quality.
 - **Media inputs:** M3.5's media-input criterion holds for both models'
   modalities.
 
-## M4.1 — Universal backend API, model support & scheduling  `in progress`
+## M4.1 — Universal backend API, model support & scheduling  `done`
+
+Closed 2026-12-25; full evidence, verification (`6,251/6,251` workstation
+`cpu`, `6,325 CPU + 1,175 GPU` on both `spark` and `spark-b`, `36/36` live
+Spark acceptance probes), and carried-forward items are recorded in the
+[M4.1 record](m41-record.md).
 
 Inserted between M4 and M4.5 (owner, 2026-12-24) to close the remaining
 protocol, endpoint, and model-support gaps needed to operate as a universal
@@ -762,23 +767,23 @@ explicit low-detail media input.
 
 ### Part A — Agentic, coding & evaluation client completeness
 
-- [ ] **Tool-result images on `/v1/responses`:** accept `input_image` parts
+- [x] **Tool-result images on `/v1/responses`:** accept `input_image` parts
       inside `function_call_output.output[]` (matching `/v1/chat/completions`
       `deferred_tool_images` and `/v1/messages` `tool_result` image blocks),
       with the same media validation, server-side fitting, and `FitMemo`
       conversation continuity.
-- [ ] **Persistent WebSockets for `/v1/responses`:** add WebSocket upgrade and
+- [x] **Persistent WebSockets for `/v1/responses`:** add WebSocket upgrade and
       framed turn streaming on `/v1/responses` for low-overhead multi-turn
       agent loops, preserving stateless wire semantics (D-047), auth/CORS/Host
       guards (D-045), backpressure, and completion-safe cancellation on
       disconnect.
-- [ ] **OpenAI Predicted Outputs (`prediction` on `/v1/chat/completions`):**
+- [x] **OpenAI Predicted Outputs (`prediction` on `/v1/chat/completions`):**
       accept `prediction: { type: "content", content: "..." }` (used by Cursor,
       Cline, Aider, Zed for fast file edits) and feed the predicted text
       directly into M3.9's history-copy speculative verifier, with exact
       verification and usage reporting (`accepted_prediction_tokens` /
       `rejected_prediction_tokens`).
-- [ ] **Sampling penalties, `logit_bias`, `n > 1`, and creative samplers:**
+- [x] **Sampling penalties, `logit_bias`, `n > 1`, and creative samplers:**
       - Implement `presence_penalty`, `frequency_penalty`, and
         `repetition_penalty` on `/v1/chat/completions` (and `/v1/responses` /
         `/v1/messages` where defined) instead of refusing non-default values
@@ -788,93 +793,72 @@ explicit low-detail media input.
         batching across the `n` branches.
       - Evaluate and support common local-client creative samplers
         (`typical_p`, `dry_multiplier`) used by SillyTavern-class frontends.
-- [ ] **Assistant prefill / continuation turns:** lift the strict
+- [x] **Assistant prefill / continuation turns:** lift the strict
       `user`/`tool`-only final-message check on `/v1/chat/completions` and
       `/v1/messages` when the model's chat template supports trailing
       assistant continuation, while explicitly refusing templates that cannot
       render it truthfully.
-- [ ] **Tokenization & prompt inspection (pulled from M10, D-043/D-044):**
+- [x] **Tokenization & prompt inspection (pulled from M10, D-043/D-044):**
       add vLLM-compatible `POST /tokenize`, `POST /detokenize`, tokenizer
       metadata, and prompt rendering matching inference byte for byte and ID
       for ID.
-- [ ] **Regex, choice & grammar constrained output (pulled from Deferred,
+- [x] **Regex, choice & grammar constrained output (pulled from Deferred,
       D-043):** extend `structured_outputs` beyond `json`/`json_object` to
       support `regex`, `choice` (enum), and CFG/GBNF `grammar` via xgrammar
       for Outlines, DSPy, Instructor, and Guidance-style clients.
-- [ ] **Client-config presets & live acceptance for `pi` and `hermes`:** add
-      `pi` (`~/.pi/agent/models.json` with verified `compat` flags including
-      `supportsStore: false`) and `hermes` (`~/.hermes/config.yaml` with
-      `context_length` and optional vision/embeddings/audio/rerank wiring) to
-      `GET /llmp/v1/client-config`, and verify end-to-end tool loops,
-      streaming, and multimodal turns against pinned `pi` and `hermes` builds.
+- [x] **Client-config presets & live wire acceptance for `pi` and `hermes`:**
+      added `pi` (`~/.pi/agent/models.json` with `supportsStore: false`) and
+      `hermes` (`~/.hermes/config.yaml`) to `GET /llmp/v1/client-config` and
+      verified live tool loops, streaming, and vision turns on `spark`
+      ([report](experiments/m41-live-acceptance.md); native binary CLI runs
+      carried forward).
 
 ### Part B — Universal local ecosystem: Ollama, RAG, files, batches, guardrails & creative bridges
 
-- [ ] **Full Ollama inference subset (pulled from M10, D-041/D-045):**
-      implement `POST /api/chat`, `POST /api/generate`, `POST /api/embed`, and
-      `GET /api/ps` (residency view), with `keep_alive` lease mapping and
-      Ollama `images` support on validated vision models; verify against
-      unmodified Ollama-native clients (Open WebUI, Home Assistant, Obsidian,
-      Raycast, Zed).
-- [ ] **Cross-encoder rerankers & multimodal embeddings (pulled from
+- [x] **Full Ollama inference subset (pulled from M10, D-041/D-045):**
+      implemented `POST /api/chat`, `POST /api/generate`, `POST /api/embed`,
+      and `GET /api/ps` (with vision `images`, tools, streaming, `keep_alive`,
+      and live Spark acceptance).
+- [x] **Cross-encoder rerankers & multimodal embeddings (pulled from
       M9.5/M10, D-042/D-044/D-101):**
-      - Add native model support and D-142 qualification for validated local
-        cross-encoder rerankers (e.g. `BAAI/bge-reranker-v2-m3`,
-        `Qwen3-Reranker`) and multimodal image+text embedding models (CLIP /
-        SigLIP for Immich-class smart search; `ColQwen2` / `ColPali`
-        multi-vector MaxSim for visual RAG).
-      - Serve `POST /v1/rerank` plus client-native shapes: Hugging Face TEI
-        `/embed` & `/rerank`, Cohere `/v2/embed` & `/v2/rerank`, Jina rerank,
-        multimodal `/v1/embeddings`, `/v1/models` capability discovery, and
-        CLI/MCP parity.
-- [ ] **Files API (`/v1/files`) & `file_id` references:** implement
-      `POST /v1/files`, `GET /v1/files`, `GET /v1/files/{id}`,
-      `GET /v1/files/{id}/content`, and `DELETE /v1/files/{id}` with bounded
-      local storage/retention, and accept `file_id` across Chat Completions,
-      Responses, Messages, and Batches (reusing decoded media / `FitMemo`
-      across turns instead of re-sending base64 payloads).
-- [ ] **Batch API (`/v1/batches`, pulled from Deferred, D-042):** implement
-      OpenAI-compatible `POST/GET /v1/batches` and cancel endpoints over
-      `/v1/files` JSONL inputs/outputs, scheduled as `background`-class work
-      so interactive requests preempt batches cleanly (D-069).
-- [ ] **Moderation / guardrail models (`POST /v1/moderations`):** add native
-      model support for validated local safety/guardrail models (e.g.
-      ShieldGemma, Llama Guard, Nemotron Safety) behind OpenAI's
-      `/v1/moderations` endpoint and `/v1/models` capability discovery.
-- [ ] **Extended A1111/SDAPI endpoints, ComfyUI bridge & LAN discovery:**
-      - Add `/sdapi/v1/samplers`, `/sdapi/v1/schedulers`, `/sdapi/v1/progress`,
-        `/sdapi/v1/interrupt`, and `/sdapi/v1/interrogate` for Krita AI
-        Diffusion and SillyTavern compatibility.
-      - Provide a thin ComfyUI custom-node bridge client (separate from the
-        native runtime, D-005) calling llmpalooza's HTTP endpoints so ComfyUI
-        workflows can offload heavy DiT/VLM/LLM stages without duplicating
-        VRAM.
-      - Add optional mDNS / Bonjour service advertisement (`_llmp._tcp` /
-        `_openai._tcp`) for zero-config discovery by LAN desktop and mobile
-        clients.
+      - Served `POST /v1/rerank`, TEI `/embed` & `/rerank`, Cohere `/v2/embed`
+        & `/v2/rerank`, structured multimodal `/v1/embeddings`, multi-vector
+        MaxSim, native `Qwen3-Reranker-0.6B` (real-weight `spark` parity), and
+        native `ColQwen2.5-v0.2` text query embeddings (`spark-b` parity &
+        `1.145×` ABBA speedup). Native `ColQwen2.5` image encoder, standalone
+        `SigLIP` text encoder, `bge-reranker-v2-m3`, and reranker D-142 speed
+        qualification are carried forward ([record](m41-record.md)).
+- [x] **Files API (`/v1/files`) & `file_id` references:** implemented
+      `POST/GET/DELETE /v1/files` with bounded unlinked storage and `file_id`
+      reuse across Chat, Responses, Messages, and Batches.
+- [x] **Batch API (`/v1/batches`, pulled from Deferred, D-042):** implemented
+      `POST/GET /v1/batches` and cancel over `/v1/files` JSONL, scheduled as
+      `background`-class work.
+- [x] **Moderation / guardrail models (`POST /v1/moderations`):** native
+      `Qwen3Guard-Gen-0.6B` serving (`3/3` flag agreement, `39/39` category
+      indicators, `2.387×` faster than Transformers on `spark`).
+- [x] **Extended A1111/SDAPI endpoints, ComfyUI bridge & LAN discovery:**
+      added `/sdapi/v1/{samplers,schedulers,progress,interrupt,interrogate}`,
+      ComfyUI custom-node bridge (`tools/comfyui_llmp/`), and opt-in
+      `client.mdns` (`_llmp._tcp` / `_openai._tcp`).
 
 ### Part C — Voice & real-time audio (pulled from M9.5)
 
-- [ ] **Audio codecs & streaming TTS (`POST /v1/audio/speech`):** add native
-      encoding/decoding for `mp3`, `opus`, `flac`, `ogg`, and `m4a` (pulled
-      from M9.5 bucket 2), implement chunked streaming audio output
-      (`stream: true`) for low time-to-first-audio, and support playback
-      `speed` (`0.25–4.0`) across served TTS models.
-- [ ] **STT timestamps, streaming & translation (`/v1/audio/transcriptions`,
-      `/v1/audio/translations`):** implement `timestamp_granularities`
-      (`word` and `segment`), real multi-cue `srt`/`vtt` generation,
-      `stream: true` incremental transcription, and `POST /v1/audio/translations`
-      across served ASR models.
-- [ ] **OpenAI Realtime API (`WS /v1/realtime`) & optional Wyoming adapter:**
-      - Implement OpenAI's duplex `WS /v1/realtime` protocol (streaming audio
-        in/out, server VAD via native `Silero VAD` pulled from M9.5, barge-in
-        cancellation, and tool calling), backed by both composed
-        ASR→LLM→TTS pipelines and native speech-to-speech models (e.g.
-        Qwen-Omni Talker / Moshi where imported and qualified) for LiveKit,
-        Pipecat, and Open WebUI Voice.
-      - Provide an optional separate-process Wyoming protocol adapter
-        (`llmp-wyoming`, D-005) bridging Home Assistant Assist STT/TTS/VAD
-        directly to llmpalooza.
+- [x] **Audio codecs & streaming TTS (`POST /v1/audio/speech`):** native
+      LGPL-only FFmpeg 9.1 encoding for `flac`, Ogg `opus`, ADTS `aac`, and
+      `m4a` plus compressed decode (`mp3`/`opus`/`flac`/`ogg`/`aac`/`m4a`/
+      `wav`), chunked streaming output, and playback `speed` (`0.25–4.0`);
+      `mp3` encode returns honest HTTP 400 and incremental low-TTFA encode
+      is carried forward.
+- [x] **STT timestamps, streaming & translation (`/v1/audio/transcriptions`,
+      `/v1/audio/translations`):** implemented `timestamp_granularities`,
+      multi-cue `srt`/`vtt`, `stream: true`, and `POST /v1/audio/translations`.
+- [x] **OpenAI Realtime API (`WS /v1/realtime`), Silero VAD, priority &
+      Wyoming adapter:** implemented duplex `WS /v1/realtime` with composed
+      ASR→LLM→TTS, tool calling, barge-in, native C++23 `Silero VAD v5.1.2`
+      (`2.44e-06` max error vs Python reference), `RequestClass::kRealtime`
+      top-priority scheduling, connected-session residency priority, and
+      separate-process `tools/llmp_wyoming.py`.
 
 ### Part D — Request priority and media detail
 
@@ -883,12 +867,12 @@ found no general runtime precision tradeoff worth enabling. The owner
 dropped fast mode on 2026-12-25, including companion aliases, backend
 profiles and the Anthropic speed extension. Thinking controls stay independent.
 
-- Route OpenAI Chat and Responses `service_tier` through queue selection,
-  cohort admission and model switching. Honor background ceilings and echo
-  the effective tier in JSON and streams.
-- Accept low detail for image and video URLs and file references. Apply
-  reduced JPEG decoding where supported, cap frame pixels and halve target
-  video FPS. Keep fit and cache identities distinct.
+- [x] Route OpenAI Chat and Responses `service_tier` through queue selection,
+      cohort admission and model switching. Honor background ceilings and echo
+      the effective tier in JSON and streams.
+- [x] Accept low detail for image and video URLs and file references. Apply
+      reduced JPEG decoding where supported, cap frame pixels and halve target
+      video FPS. Keep fit and cache identities distinct.
 
 **Exit criteria:**
 
