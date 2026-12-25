@@ -79,6 +79,13 @@ hybrid GDP reasoning model `Nemotron-Labs-Dory2.0-4B`
 (`nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16@d6a003a0`, 4B looped GDP+GQA with
 Elastic Latent Recurrence, `per_loop`/`last_loop` KV caching, and `loop_draft`
 self-speculative decoding).
+On 2026-12-25 the owner inserted M4.3 between M4.2 and M4.5 to run the external
+SparkModelBench suite (`Enntity/sparkmodelbench@5f2ec1a8`, AGPL-3.0-only black-box
+client) against `llmp` on representative single-Spark and two-Spark models,
+close any OpenAI/serving compatibility gaps it surfaces (including `ignore_eos`
+on `/v1/chat/completions`), and fix or optimize any quality, long-context
+retrieval, fidelity, agentic-task, or staggered-prefill/concurrency bottlenecks
+it exposes.
 Each milestone leaves a usable, testable result. None has a promised date.
 
 | Milestone | Result | Needs |
@@ -99,6 +106,7 @@ Each milestone leaves a usable, testable result. None has a promised date.
 | M4 Two-Spark fast swap | GLM-5.3 Flash, then DeepSeek v4.1 Flash (plus Ergo / Inkling-2-Small / Mistral 5 Flash candidates), sharded over both Sparks in the same cycle, with their image (and GLM's video) inputs (pushed behind the single-Spark beta, D-144) | Pre-M4 |
 | M4.1 Universal backend API, model support & scheduling | Close remaining agentic and universal local-backend gaps (`pi`, `hermes`, Responses tool-result images & persistent WebSockets, Predicted Outputs, penalties, assistant prefill, `n > 1`, `logit_bias`, `/v1/files`, `/v1/batches`, `/v1/moderations`, extended SDAPI + ComfyUI bridge, mDNS), pull forward full Ollama inference (`/api/chat`, `/api/generate`, `/api/embed`, `/api/ps`), `/tokenize`/`/detokenize`, `regex`/`choice`/GBNF grammars, cross-encoder rerankers (`/v1/rerank` + TEI/Cohere/Jina) & multimodal embeddings, streaming TTS/STT with timestamps & audio codecs, and OpenAI Realtime (`WS /v1/realtime` + Silero VAD + optional Wyoming adapter), plus scheduling tiers and low-detail media | M4 |
 | M4.2 Hy4.1-flash & Nemotron Dory 2.0 support & roofline optimization | Full native support, quality verification, D-142 qualification, and GB10/`sm_86`/`sm_89` hardware-roofline optimization for `tencent/Hy4.1-flash` (`Hy4.1-flash-INT4@511b3709`: 220B/11.3B active multimodal MoE + 63.5B Engram + SigLIP2-adapted ViT + 0.85B DFly2.1 KV/Index-Share drafter; iHC, hybrid DSA IndexPool + SWA gated MLA, LatentMoE 512E/16-active, mixed W4A8 INT4 + block-FP8, single-Spark `O_DIRECT` Engram & two-Spark TP2/EP2) and `nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B` (`Dory2.0-4B-BF16@d6a003a0`: 4B Elastic Latent Recurrence looped hybrid GDP + GQA, 14+24×`1..4`+14 layers, loop conditioning & input mixing, per-request loop count, `per_loop`/`last_loop` KV caching, and `loop_draft` self-speculative decoding) | M4 |
+| M4.3 SparkModelBench end-to-end quality & performance validation | Run the external `Enntity/sparkmodelbench@5f2ec1a8` suite (RigMark decode/prefill/concurrency, RigMark Quality 12 Docker-graded agentic tasks, staggered 4×16K `c4`, prompt-logprob `fidelity`, and 16K–128K 2-hop `needles`) against representative single-Spark and two-Spark models; add `ignore_eos` on `/v1/chat/completions` and close any other API/serving gaps; fix quality/long-context/fidelity regressions and optimize staggered-prefill stalls, long-context prefill/replay, and concurrency bottlenecks | M4 |
 | M4.5 Order-of-magnitude prefill & decode exploration | Falsification-first exploration and landing of paradigm-shift prefill and decode optimizations for memory-bandwidth-limited DGX Sparks, ordered from highest impact-to-complexity and broadest cross-prompt generality (fused register-argmax verify, online + cross-session evolving 4K sub-vocab micro-drafter, causal mid-network MoE verify funneling, canonical-stub + fused-prefill speculation, thought-tail / plan-seeded parallel decode, FuseSpec fused verify+draft with cross-session adapter evolution, materialized conversation views, cancellable MoE faults, extent-sketch KV, relocatable KV linking + decode-under-prefill) down to coding/protocol specialists and two-Spark/research-horizon bets | M4 |
 | M6a Configured placement | Conductor, enrolled nodes, whole-model placement and routing | M4, M6 |
 | M7 Demand-paged MoE | Exact expert paging; Gemma 4 and Ornith as daily drivers under demand misses, plus advanced grammar masking/jump-forward and discrete-GPU host-RAM MoE overflow | M6 |
@@ -1116,6 +1124,87 @@ kernels — never per-model code, D-107):**
 - All optimizations land in shared components and capability-gated kernels
   (`smoke.boundaries` clean, `0` PDL violations, no regressions on existing
   qualified models).
+
+## M4.3 — SparkModelBench end-to-end quality & performance validation  `pending`
+
+Inserted between M4.2 and M4.5 (owner, 2026-12-25) to validate `llmp` end to
+end on both quality and serving performance using the community DGX Spark
+benchmark suite
+[`Enntity/sparkmodelbench`](https://github.com/Enntity/sparkmodelbench/tree/5f2ec1a830e63840f5a6c13a5fa0977f0d64f097)
+(pinned at `5f2ec1a830e63840f5a6c13a5fa0977f0d64f097`), and to fix or optimize
+every gap it exposes.
+
+**License boundary (D-002 / D-003 / D-017):** `sparkmodelbench` itself is
+`AGPL-3.0-only` (its `upstream/rigmark` and `upstream/rigmark-quality`
+submodules are `MIT`). It is run strictly as an external, out-of-tree black-box
+HTTP client against `llmp-runtime` — never vendored, linked, or copied into the
+`llmp` repository.
+
+**Entry:** M4 exit (runs on single Spark and two-Spark deployments; complements
+rather than replaces D-142 interleaved ABBA and `tools/quality_pair.py`
+reference-logit gates).
+
+**Scope:**
+
+- [ ] **API & serving compatibility for non-portable SparkModelBench:**
+      - Add `ignore_eos` support on `/v1/chat/completions` (and any other
+        generation routes where OpenAI/vLLM clients pass it, matching existing
+        `/v1/completions` behavior in `src/runtime/api_chat.cc`) with unit and
+        API tests, and update `docs/api-capabilities.md` /
+        `docs/client-api-baseline.md`.
+      - Verify every endpoint feature required by non-portable mode:
+        token-ID `/v1/completions` prompts up to 256K (`prefill`),
+        `echo=true` + `logprobs=1` / `prompt_logprobs=0` on 46 short chunks and
+        the contiguous ~32K codebase document without memory blowup
+        (`fidelity`), `prompt_tokens_details.cached_tokens` reporting on cold
+        vs immediate-replay prefills, `reasoning_effort` (`low`/`medium`/`xhigh`),
+        `chat_template_kwargs` (`enable_thinking: false`),
+        `stream_options.include_usage`, and tool-calling / agentic turn
+        handling for RigMark Quality.
+- [ ] **Baseline full-suite runs on representative models:**
+      - Run all six default lanes (`decode`, `prefill`, `c4`, `quality`,
+        `needles`, `fidelity`) plus optional `concurrency` (1/2/4/8 barrier
+        sweep) on representative single-Spark and two-Spark models (prioritizing
+        checkpoints/quants with published SparkModelBench leaderboard entries
+        so comparisons are matched).
+      - Verify `SHA256SUMS` and record compact summary tables + findings under
+        `docs/experiments/` (keeping raw traces/logs out of Git per AGENTS.md
+        rule 8).
+- [ ] **Quality, fidelity & long-context fixes:**
+      - Investigate and fix any `fidelity` NLL/PPL discrepancies or `non_finite`
+        logprobs (short chunks or 32K contiguous document), any 16K–128K 2-hop
+        `needles` accuracy drops (RoPE, attention mask, sliding-window, KV
+        quantization, or long-context state issues), any RigMark `decode`
+        completion-gate failures, and any RigMark Quality agentic/tool-call
+        task failures attributable to `llmp` serving, chat templates, reasoning
+        tags, or tool-call parsing.
+- [ ] **Performance & scheduling optimizations:**
+      - Profile and optimize bottlenecks surfaced by the suite — especially
+        staggered-prefill visible stalls (`c4` `max_visible_gap_s` / chunked
+        prefill scheduling fairness while streams are in flight), cold and
+        warm-replay prefill scaling across 8K–256K, 32K prompt-logprob scoring
+        overhead, and 1/2/4/8-stream `concurrency` aggregate/per-stream
+        throughput.
+      - Land all fixes and optimizations in shared components, scheduler, and
+        capability-gated kernels (`D-107`, zero per-model hacks), and confirm
+        no regressions on existing D-142 qualifications.
+
+**Exit criteria:**
+
+- `ignore_eos` on `/v1/chat/completions` (and any other uncovered protocol gaps)
+  is implemented, tested, and documented, allowing full non-portable
+  SparkModelBench execution without `--portable` fallbacks.
+- Representative single-Spark and two-Spark models complete all six default
+  SparkModelBench lanes (`decode`, `prefill`, `c4`, `quality`, `needles`,
+  `fidelity`) plus `concurrency` cleanly with verified receipts (`CARD.md`,
+  `result.json`, `SHA256SUMS`), holding up on both quality (`non_finite == 0`,
+  `fidelity` NLL/PPL parity, 16K–128K `needles` accuracy, and RigMark Quality
+  pass rates matching matched-checkpoint baselines) and performance (decode,
+  cold/replay prefill curve, staggered `c4` visible-stall bounds, and
+  `concurrency` scaling competitive with matched SparkModelBench baselines).
+- All fixes and optimizations pass shared tests and `smoke.boundaries`, with
+  zero regressions on existing D-142 qualifications and no AGPL-3.0 code
+  vendored into `llmp`.
 
 ## M4.5 — Order-of-magnitude prefill & decode exploration  `pending`
 
