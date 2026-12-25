@@ -12,6 +12,7 @@
 #include <expected>
 #include <filesystem>
 #include <format>
+#include <fstream>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -147,6 +148,98 @@ TEST(EmbeddingApiTest, FormatsFloatAndBase64Json) {
   EXPECT_EQ(inf_res.error().status, 500);
 }
 
+// tools/reference/multimodal_embeddings.py emits unnormalized projected
+// rows. This isolates reduction errors from encoder and processor errors.
+TEST(EmbeddingModelsTest, RetrievalReductionsFromRealProjections) {
+  // NOLINTNEXTLINE(concurrency-mt-unsafe): immutable test environment.
+  const char* path = std::getenv("LLMP_RETRIEVAL_PROJECTIONS");
+  if (!path) GTEST_SKIP() << "set LLMP_RETRIEVAL_PROJECTIONS to the reference JSONL";
+  std::ifstream input(path);
+  ASSERT_TRUE(input);
+  for (const auto* model : {"siglip", "colqwen"}) {
+    std::string line;
+    ASSERT_TRUE(std::getline(input, line));
+    auto fixture = base::json::Parse(line);
+    ASSERT_TRUE(fixture);
+    const auto root = fixture->root();
+    const auto name = root.find("model");
+    if (!name) FAIL() << "missing name in reference fixture";
+    ASSERT_EQ(name->string(), model);
+    const auto score_field = root.find("score");
+    if (!score_field) FAIL() << "missing score_field in reference fixture";
+    const auto reference = score_field->float64();
+    if (!reference) FAIL() << "missing reference in reference fixture";
+    std::uint32_t width = 0;
+    std::array<std::vector<float>, 2> matrices;
+    for (std::size_t i = 0; i < matrices.size(); ++i) {
+      const auto rows = root.find(i == 0 ? "query" : "document");
+      if (!rows) FAIL() << "missing rows in reference fixture";
+      ASSERT_TRUE(rows->is_array() && rows->size() > 0);
+      for (std::size_t r = 0; r < rows->size(); ++r) {
+        const auto row = rows->at(r);
+        ASSERT_TRUE(row.is_array());
+        if (width == 0) width = static_cast<std::uint32_t>(row.size());
+        ASSERT_GT(width, 0U);
+        ASSERT_EQ(row.size(), width);
+        for (std::size_t j = 0; j < width; ++j) {
+          const auto v = row.at(j).float64();
+          if (!v) FAIL() << "missing v in reference fixture";
+          matrices[i].push_back(static_cast<float>(*v));
+        }
+      }
+      auto normalized = EmbeddingModel::NormalizeRows(matrices[i], width);
+      ASSERT_TRUE(normalized);
+      matrices[i] = std::move(*normalized);
+    }
+    auto score = EmbeddingModel::MaxSim(matrices[0], matrices[1], width);
+    ASSERT_TRUE(score);
+    RecordProperty(std::string(model) + "_absolute_error",
+                   std::format("{:.10g}", std::abs(*score - *reference)));
+    // FP32 reference dot products and sum, versus double accumulation.
+    EXPECT_NEAR(*score, *reference, 2e-6 * (static_cast<double>(matrices[0].size()) / width));
+  }
+}
+
+TEST(EmbeddingPoolTest, LateInteractionPreservesRowsAndNegativeMatches) {
+  auto q = EmbeddingModel::NormalizeRows(std::array{3.F, 4.F, 0.F, -2.F}, 2);
+  auto d = EmbeddingModel::NormalizeRows(std::array{0.F, 2.F, -3.F, 4.F}, 2);
+  ASSERT_TRUE(q);
+  ASSERT_TRUE(d);
+  EXPECT_EQ(*q, (std::vector<float>{0.6F, 0.8F, 0.F, -1.F}));
+  auto score = EmbeddingModel::MaxSim(*q, *d, 2);
+  ASSERT_TRUE(score);
+  EXPECT_NEAR(*score, 0., 1e-6);
+  EXPECT_FALSE(EmbeddingModel::MaxSim(*q, *d, 3));
+  EXPECT_FALSE(EmbeddingModel::MaxSim({}, *d, 2));
+  EXPECT_FALSE(EmbeddingModel::NormalizeRows(*d, 0));
+  EXPECT_FALSE(EmbeddingModel::NormalizeRows(std::array{0.F, 0.F}, 2));
+  EXPECT_FALSE(EmbeddingModel::NormalizeRows(std::array{NAN, 0.F}, 2));
+}
+
+TEST(EmbeddingApiTest, MultiVectorJsonPreservesRaggedInputBoundaries) {
+  EmbeddingRequest req;
+  req.inputs = {"one", "two"};
+  EmbeddingResult result;
+  result.row_width = 2;
+  result.embeddings = {{1, 0, 0, 1}, {-1, 0}};
+  auto body = EmbeddingJson("m", req, result);
+  ASSERT_TRUE(body);
+  EXPECT_TRUE(body->contains(R"("embedding":[[1,0],[0,1]])"));
+  EXPECT_TRUE(body->contains(R"("embedding":[[-1,0]])"));
+  RequestMemory memory(16);
+  MemoryCharge charge;
+  auto refused = EmbeddingJson("m", req, result, {}, &memory, &charge);
+  ASSERT_FALSE(refused);
+  EXPECT_EQ(refused.error().status, 503);
+  EXPECT_EQ(refused.error().code, "request_memory_busy");
+  EXPECT_EQ(memory.used(), 0U);
+  result.embeddings.back().pop_back();
+  EXPECT_FALSE(EmbeddingJson("m", req, result));
+  result.embeddings.back().push_back(0);
+  req.encoding_format = EmbeddingFormat::kBase64;
+  EXPECT_FALSE(EmbeddingJson("m", req, result));
+}
+
 TEST(EmbeddingPoolTest, MeanPoolMatryoshkaAndNormalize) {
   // 2 rows of width 4: [1, 2, 3, 4] and [3, 6, 9, 12] -> mean = [2, 4, 6, 8].
   const std::array<float, 8> rows{1.0F, 2.0F, 3.0F, 4.0F, 3.0F, 6.0F, 9.0F, 12.0F};
@@ -170,6 +263,23 @@ TEST(EmbeddingPoolTest, MeanPoolMatryoshkaAndNormalize) {
   // Invalid dimensions refused.
   EXPECT_FALSE(EmbeddingModel::PoolAndNormalize(rows, 2, 4, 0).has_value());
   EXPECT_FALSE(EmbeddingModel::PoolAndNormalize(rows, 2, 4, 5).has_value());
+}
+
+TEST(EmbeddingMappingTest, MergedRetrievalRequiresBiasedProjection) {
+  const auto* mapping = spec::FindMapping("colqwen2_5_text", "safetensors");
+  ASSERT_NE(mapping, nullptr);
+  EXPECT_EQ(mapping->pipeline, spec::PipelineKind::kEmbedding);
+  auto valid = spec::ValidateMapping(*mapping);
+  ASSERT_TRUE(valid) << valid.error();
+  std::size_t roles = 0;
+  for (const auto& rule : mapping->tensors) {
+    if (rule.slot != "output") continue;
+    EXPECT_TRUE(rule.fallback.empty());
+    EXPECT_FALSE(rule.optional);
+    EXPECT_EQ(rule.pattern, std::format("custom_text_proj.{}", rule.role));
+    ++roles;
+  }
+  EXPECT_EQ(roles, 2U);
 }
 
 TEST(EmbeddingMappingTest, EmbeddingGemma2MappingValidates) {

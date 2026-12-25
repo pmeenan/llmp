@@ -538,7 +538,8 @@ std::string ResolveConfiguredModelAlias(std::string_view name,
   return current;
 }
 
-bool ModelCompatibleWithRoute(const ModelInfo& m, Route route, bool translate = false) {
+bool ModelCompatibleWithRoute(const ModelInfo& m, Route route, bool translate = false,
+                              bool single_vector = false) {
   switch (route) {
     case Route::kRealtime:
     case Route::kChat:
@@ -559,7 +560,7 @@ bool ModelCompatibleWithRoute(const ModelInfo& m, Route route, bool translate = 
     case Route::kSystemOne:
       return m.decision;
     case Route::kEmbeddings:
-      return m.embedding;
+      return m.embedding && (!single_vector || !m.token_embeddings);
     case Route::kRerank:
       return m.rerank;
     case Route::kModeration:
@@ -580,7 +581,7 @@ bool ModelCompatibleWithRoute(const ModelInfo& m, Route route, bool translate = 
 }
 
 std::string_view DefaultModelForRoute(std::span<const ModelInfo> models, Route route,
-                                      bool translate = false) {
+                                      bool translate = false, bool single_vector = false) {
   switch (route) {
     case Route::kRealtime:
     case Route::kChat:
@@ -624,7 +625,7 @@ std::string_view DefaultModelForRoute(std::span<const ModelInfo> models, Route r
     }
     case Route::kEmbeddings:
       for (const ModelInfo& m : models) {
-        if (m.embedding) return m.name;
+        if (ModelCompatibleWithRoute(m, route, translate, single_vector)) return m.name;
       }
       return {};
     case Route::kImageGeneration:
@@ -2978,7 +2979,7 @@ void Server::OnRequest(Connection& c, http::Request request) {
     }
     const std::string resolved_show = ResolveConfiguredModelAlias(name, options_.model_aliases);
     const auto it = std::ranges::find(models_, resolved_show, &ModelInfo::name);
-    if (it == models_.end()) {
+    if (it == models_.end() || it->token_embeddings) {
       const std::string err_body = OllamaErrorJson(std::format("model '{}' not found", name));
       {
         const std::scoped_lock lock(mutex_);
@@ -3596,19 +3597,21 @@ void Server::OnRequest(Connection& c, http::Request request) {
   } else {
     parse->default_model = DefaultSdModel();
   }
+  const bool single_vector = route == Route::kEmbeddings && request.path != "/v1/embeddings";
   if (!options_.default_model.empty()) {
     const std::string resolved_default =
         ResolveConfiguredModelAlias(options_.default_model, options_.model_aliases);
     const auto it = std::ranges::find(models_, resolved_default, &ModelInfo::name);
-    if (it != models_.end() && !ModelCompatibleWithRoute(*it, route, parse->translate)) {
+    if (it != models_.end() &&
+        !ModelCompatibleWithRoute(*it, route, parse->translate, single_vector)) {
       parse->client_default_model =
-          std::string(DefaultModelForRoute(models_, route, parse->translate));
+          std::string(DefaultModelForRoute(models_, route, parse->translate, single_vector));
     } else {
       parse->client_default_model = options_.default_model;
     }
   } else {
     parse->client_default_model =
-        std::string(DefaultModelForRoute(models_, route, parse->translate));
+        std::string(DefaultModelForRoute(models_, route, parse->translate, single_vector));
   }
   if (request.path == "/embed" || request.path == "/rerank") parse->protocol = TextProtocol::kTei;
   if (request.path.starts_with("/v2/")) parse->protocol = TextProtocol::kCohere;
@@ -4187,7 +4190,10 @@ void Server::OnParsed(Connection& c, Parse& parse) {
       (route == Route::kSystemOne && !model->decision) ||
       (route == Route::kRerank && !model->rerank) ||
       (route == Route::kModeration && !model->moderation) ||
-      (route == Route::kEmbeddings && !model->embedding)) {
+      (route == Route::kEmbeddings &&
+       (!model->embedding ||
+        (model->token_embeddings && embedding &&
+         (embedding->ollama || embedding->protocol != TextProtocol::kOpenAI))))) {
     const std::string_view kind = [&]() -> std::string_view {
       if (route == Route::kAudioSpeech) return "speech synthesis";
       if (route == Route::kAudioTranscription) return "audio transcription";
@@ -4199,6 +4205,12 @@ void Server::OnParsed(Connection& c, Parse& parse) {
     Error error = Refusal(400, std::format("The requested model is not a {} pipeline", kind),
                           "invalid_model_type");
     error.param = "model";
+    Refuse(c, error);
+    return;
+  }
+  if (embedding && !embedding->input_kinds.empty() && !model->vision) {
+    auto error = Refusal(400, "model does not support image embeddings", "unsupported_modality");
+    error.param = "input";
     Refuse(c, error);
     return;
   }

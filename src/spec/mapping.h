@@ -444,7 +444,15 @@ struct StageRecipe;
 //   thinking channel policy.
 // - `serving_rule`: serving uses a step-composition policy distinct from the
 //   mapping's admitted default `policies`.
+struct TokenRowRecipe {
+  std::string_view prefix;
+  std::string_view augmentation_token;
+  std::uint32_t repetitions;
+};
+
 struct ServingRecipe {
+  // Late interaction retains the normalized projection at every query position.
+  const TokenRowRecipe* token_rows = nullptr;
   // Settings. `family` and `name` name its bounded envelope in the
   // settings' bases and refusals ("Gemma", "Gemma3").
   std::string_view family{};

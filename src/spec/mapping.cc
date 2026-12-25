@@ -2035,6 +2035,7 @@ std::span<const Mapping* const> Mappings() {
                                  &mappings::Dsv41GgufMapping(),
                                  &mappings::DsparkV41Mapping(),
                                  &mappings::Qwen2Mapping(),
+                                 &mappings::ColQwenTextMapping(),
                                  &mappings::Qwen3Mapping(),
                                  &mappings::Qwen35Mapping(),
                                  &mappings::Qwen35MoeGgufMapping(),

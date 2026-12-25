@@ -1889,6 +1889,13 @@ embedding, speech, transcription, video) through `ComponentPipelineBuild`
 stage as the `Llm` its component artifact serves, the typed stages over the
 device backend) onto their `EnginePipeline` adapters:
 `/v1/systemone` serves structured schema decision pipelines (`SystemOne-2.0-Mini-0413`),
+For late interaction, `/v1/embeddings` returns each ColQwen2.5 text query as
+`data[i].embedding[token][dimension]`. Rows are L2-normalized and include
+the query prefix and augmentation tokens. Each input retains its own length.
+Only full-width, untruncated float output is supported. TEI, Cohere and
+Ollama embedding routes require a single vector per input. Image references
+require a vision encoder and are refused on the text-only query model.
+
 `/v1/embeddings` serves dense embedding encoders (`EmbeddingGemma-2`, `Qwen3-Embedding-8B`,
 `Embedding-M-Large`, `BGE-M3`, `nomic-embed-text-v1.5`),
 `/v1/audio/transcriptions` serves ASR models (`Whisper-large-v3-turbo`),

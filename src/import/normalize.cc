@@ -1489,14 +1489,18 @@ std::expected<NormalizationCost, Error> Bound(const Checkpoint& s, const spec::M
       s.tensors.size() > kMaxTensors - s.skipped_tensors.size())
     return Bad("normalization input count exceeds its bound", ItemKind::kNone, kNoItem,
                Rule::kBounds);
+  // The output head can declare more alternative roles than a single
+  // instance binds. Fund the widest catalog entry in this mapping.
+  std::uint64_t role_budget = spec::kMaxParams;
   for (const auto& slot : m.slots) {
     const auto* def = components::Find(slot.kind, slot.version);
     // The compiled catalog's own definitions, not source content: a bound on
     // the work below (a spec gives at most spec::kMaxParams of the declared
     // parameters; attention.dense declares more since INK-3c).
-    if (!def || def->params.size() > 2 * spec::kMaxParams || def->roles.size() > 64)
+    if (!def || def->params.size() > 2 * spec::kMaxParams || def->roles.size() > spec::kMaxWeights)
       return Bad("component catalog exceeds normalization budget", ItemKind::kNone, kNoItem,
                  Rule::kUnsupported);
+    role_budget = std::max<std::uint64_t>(role_budget, def->roles.size());
     if ((def->state != nullptr) != (def->max_state_tensors != 0))
       return Bad("component state contract has no catalog bound");
     for (const auto& p : def->params) {
@@ -2273,7 +2277,7 @@ std::expected<NormalizationCost, Error> Bound(const Checkpoint& s, const spec::M
   charge(a.Mul(C, a.Add(V(64, 128), a.Mul(2, Str(64)))));
   charge(a.Mul(C, a.Add(V(32, 160), a.Mul(3, Str(32)))));
   charge(a.Add(a.Add(V(layers, 32), V(C, 256)), a.Add(layers * 64, a.Mul(3, V(C, 8)))));
-  charge(a.Mul(C, a.Add(a.Add(V(64, 128), a.Mul(3, Str(64))), V(64, 32))));
+  charge(a.Mul(C, a.Add(a.Add(V(64, 128), a.Mul(3, Str(64))), V(role_budget, 32))));
   std::uint64_t contracts = 0;
   for (const auto& slot : m.slots) {
     const auto* def = components::Find(slot.kind, slot.version);
@@ -2301,7 +2305,7 @@ std::expected<NormalizationCost, Error> Bound(const Checkpoint& s, const spec::M
   const auto effort = [&](std::uint64_t n) { work = a.Add(work, n); };
   effort(a.Mul(a.Mul(M, 2048), kMaxKeyBytes));
   effort(a.Mul(a.Mul(maximum, T), 256));
-  effort(a.Mul(a.Mul(a.Mul(C, 64), 128), 256));
+  effort(a.Mul(a.Mul(a.Mul(C, role_budget), 128), 256));
   effort(a.Mul(a.Mul(a.Mul(4, T), static_cast<std::uint64_t>(std::bit_width(T))), 512));
   effort(a.Mul(a.Mul(F, F), 4096));
   effort(a.Mul(a.Mul(C, 64), a.Mul(layers, 8)));

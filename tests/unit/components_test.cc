@@ -4455,6 +4455,23 @@ TEST(ComponentsTest, LongRopeAndFusedQkvAndNoPeMatchReference) {
   }
 }
 
+TEST(ComponentsTest, LinearHeadBroadcastsBiasBeforeScaling) {
+  auto head = MakeInstance(C("head.linear", {P("bias_width", I(40)), P("scale", R(0.5))}), kFacts,
+                           Site::kOutput, 0, 4);
+  ASSERT_TRUE(head) << head.error();
+  auto shapes = head->def->shapes(*head);
+  ASSERT_TRUE(shapes);
+  ASSERT_EQ(shapes->size(), 2U);
+  std::vector<format::TensorFormat> formats(head->def->roles.size());
+  formats[shapes->front().role] = Matrix(Encoding::kF32, kWidth, 40);
+  formats[shapes->back().role] = Vector(40);
+  const std::vector<Step> rows{
+      {.shape = {.segments = {Seg(0, 3, 0, 256, 3)}}, .tokens = {4, 0, 19}}};
+  Compare(*head, formats, {}, rows, 1e-5);
+  formats[shapes->back().role] = Vector(39);
+  EXPECT_FALSE(BuildComponent(*head, rows.front().shape, formats, {}));
+}
+
 TEST(ComponentsTest, LinearHeadScaleMatchesReference) {
   const std::vector<Step> rows{
       {.shape = {.segments = {Seg(0, 3, 0, 256, 1), Seg(1, 2, 7, 256, 2)}},

@@ -500,7 +500,8 @@ class Served {
     return {};
   }
   // Releases cached non-conversation KV state (e.g. LlmDecisionModel's
-  // shared-state LRU cache) on eviction or deactivation. When clear_slots is
+  // shared-state LRU cache) on eviction or deactivation. Embedding KV is
+  // disposable and also released at every wave boundary. When clear_slots is
   // true, live runner slots are cleared before eviction.
   virtual void ReleaseCachedState(bool clear_slots) { (void)clear_slots; }
   virtual double plan_seconds() const { return 0; }

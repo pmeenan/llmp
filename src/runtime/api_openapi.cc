@@ -411,6 +411,7 @@ std::string ModelCapabilitiesJson(const ModelInfo& m) {
   } else if (m.video) {
     outputs = {"video"};
   } else if (m.embedding) {
+    if (m.vision) inputs.emplace_back("image");
     outputs = {"embeddings"};
   } else if (m.rerank || m.moderation) {
     outputs.clear();
@@ -437,9 +438,8 @@ std::string ModelCapabilitiesJson(const ModelInfo& m) {
   }
   if (m.embedding) {
     endpoints.emplace_back("/v1/embeddings");
-    endpoints.emplace_back("/api/embed");
-    endpoints.emplace_back("/embed");
-    endpoints.emplace_back("/v2/embed");
+    if (!m.token_embeddings)
+      endpoints.insert(endpoints.end(), {"/api/embed", "/embed", "/v2/embed"});
   }
   if (m.rerank) endpoints.insert(endpoints.end(), {"/v1/rerank", "/v2/rerank", "/rerank"});
   if (m.moderation) endpoints.emplace_back("/v1/moderations");
@@ -1369,7 +1369,7 @@ std::string OpenApiJson(std::string_view base_url, std::string_view version, boo
       R"json("ResponsesRequest":{{"description":"User input_image, input_video and input_file parts accept file_id. Image and video detail accepts auto, low or high.","allOf":[{{"$ref":"#/components/schemas/GenerationControls"}}],"type":"object","required":["input"],"properties":{{"service_tier":{{"enum":["auto","default","flex","scale","priority",null]}},"model":{{"$ref":"#/components/schemas/ModelRef"}},"input":{{"oneOf":[{{"type":"string"}},{{"type":"array","items":{{"type":"object","if":{{"type":"object","properties":{{"type":{{"const":"function_call_output"}}}},"required":["type"]}},"then":{{"$ref":"#/components/schemas/FunctionCallOutput"}}}}}}]}},"stream":{{"type":"boolean"}},"max_output_tokens":{{"type":"integer"}}}}}},)json"
       R"json("MessagesRequest":{{"description":"Image and document blocks accept source.type file with source.file_id.","type":"object","required":["messages"],"properties":{{"model":{{"$ref":"#/components/schemas/ModelRef"}},"messages":{{"type":"array","items":{{"type":"object"}}}},"max_tokens":{{"type":"integer"}},"stream":{{"type":"boolean"}}}}}},)json"
       R"json("CompletionRequest":{{"type":"object","properties":{{"model":{{"$ref":"#/components/schemas/ModelRef"}},"prompt":{{"type":["string","array"]}},"suffix":{{"type":"string"}},"max_tokens":{{"type":"integer"}},"stream":{{"type":"boolean"}},"logprobs":{{"type":"integer"}}}}}},)json"
-      R"json("EmbeddingRequest":{{"type":"object","required":["input"],"properties":{{"model":{{"$ref":"#/components/schemas/ModelRef"}},"input":{{"type":["string","array"]}},"encoding_format":{{"type":"string","enum":["float","base64"]}},"dimensions":{{"type":"integer"}}}}}},)json"
+      R"json("EmbeddingRequest":{{"type":"object","required":["input"],"properties":{{"model":{{"$ref":"#/components/schemas/ModelRef"}},"input":{{"type":["string","object","array"],"description":"String or single-key object (text, image_url or file_id), or an array of these. Image references require a vision embedding model."}},"encoding_format":{{"type":"string","enum":["float","base64"]}},"dimensions":{{"type":"integer"}}}}}},)json"
       R"json("SystemOneRequest":{{"type":"object","required":["state","questions"],"properties":{{"model":{{"$ref":"#/components/schemas/ModelRef"}},"state":{{"type":["string","object","array"]}},"questions":{{"oneOf":[{{"type":"array","items":{{"type":"object"}}}},{{"type":"object"}}]}},"decision_attention_layout":{{"type":"string","enum":["state_sees_own_question","state_sees_no_questions","state_sees_all_questions"]}}}}}},)json"
       R"json("ImageGenerationRequest":{{"type":"object","required":["prompt"],"properties":{{"model":{{"$ref":"#/components/schemas/ModelRef"}},"prompt":{{"type":"string"}},"size":{{"type":"string"}},"n":{{"type":"integer"}},"response_format":{{"type":"string"}}}}}},)json"
       R"json("AudioSpeechRequest":{{"type":"object","required":["input"],"properties":{{"model":{{"$ref":"#/components/schemas/ModelRef"}},"input":{{"type":"string"}},"voice":{{"type":"string"}},"response_format":{{"enum":{}}},"speed":{{"type":["number","null"],"minimum":0.25,"maximum":4,"default":1}},"stream":{{"type":["boolean","null"]}},"stream_format":{{"enum":["audio",null]}}}}}},)json"
@@ -1588,7 +1588,7 @@ std::string OpenApiJson(std::string_view base_url, std::string_view version, boo
   add_op(
       first, "/v1/embeddings",
       std::format(
-          R"json({{"post":{{"summary":"Text embeddings"{},"requestBody":{{"required":true,"content":{{"application/json":{{"schema":{{"$ref":"#/components/schemas/EmbeddingRequest"}}}}}}}},"responses":{{"200":{{"description":"Embeddings"}}}}}}}})json",
+          R"json({{"post":{{"summary":"Text embeddings"{},"requestBody":{{"required":true,"content":{{"application/json":{{"schema":{{"$ref":"#/components/schemas/EmbeddingRequest"}}}}}}}},"responses":{{"200":{{"description":"Each data[].embedding is a vector or base64 string. Late-interaction models return a nested array of normalized float rows per input, one row per token, full width only."}}}}}}}})json",
           sec_clause));
   add_op(
       first, "/v1/systemone",

@@ -10,6 +10,8 @@
 #include <cstring>
 #include <expected>
 #include <format>
+#include <limits>
+#include <numeric>
 #include <optional>
 #include <span>
 #include <string>
@@ -17,7 +19,10 @@
 #include <vector>
 
 #include "engine/model_runner.h"
+#include "execution/step_shape.h"
 #include "planner/plan.h"
+#include "runtime/model_settings.h"
+#include "spec/mapping.h"
 #include "tokenizer/tokenizer.h"
 
 namespace llmp::runtime {
@@ -32,7 +37,26 @@ api::Error EmbeddingError(int status, std::string message, std::string code = {}
           .code = std::move(code)};
 }
 
+const spec::TokenRowRecipe* QueryRows(const ModelSettings& settings) {
+  const auto* recipe = RecipeOf(settings.architecture, settings.container);
+  return recipe == nullptr ? nullptr : recipe->token_rows;
+}
+
 }  // namespace
+
+bool EmbeddingModel::token_rows() const { return QueryRows(settings()) != nullptr; }
+
+void EmbeddingModel::ReleaseCachedState(bool clear_slots) {
+  if (!clear_slots || !has_paged() || !token_rows()) return;
+  auto& state = runner().slots();
+  for (std::uint32_t slot = 0; slot < state.slots(); ++slot) {
+    if (state.usable(slot) && !state.positions(slot) && !state.used_bytes(slot)) continue;
+    if (state.held(slot))
+      std::ignore = state.Clear(slot);
+    else
+      std::ignore = state.ClearIdle(slot, false);
+  }
+}
 
 std::expected<std::vector<std::int32_t>, api::Error> EmbeddingModel::TokenizeInput(
     std::string_view text, api::Truncation truncate) const {
@@ -62,9 +86,17 @@ std::expected<std::vector<std::int32_t>, api::Error> EmbeddingModel::TokenizeInp
       text = text.substr(0, end);
     }
   }
+  std::string query;
+  const auto* rows = QueryRows(settings());
+  if (rows) {
+    if (truncate != api::Truncation::kNone)
+      return std::unexpected(EmbeddingError(400, "token embeddings require untruncated queries"));
+    query = std::format("{}{}", rows->prefix, text);
+    text = query;
+  }
   const tokenizer::EncodeOptions opts{
       .special = tokenizer::SpecialTokens::kUserDefinedOnly,
-      .add_bos_eos = true,
+      .add_bos_eos = !rows,
       .max_tokens = truncate == api::Truncation::kNone
                         ? limit
                         : tokenizer().OutputTokensBound(text.size(), true)};
@@ -82,6 +114,11 @@ std::expected<std::vector<std::int32_t>, api::Error> EmbeddingModel::TokenizeInp
   if (tokens.empty()) {
     return std::unexpected(
         EmbeddingError(400, "input tokenized to zero tokens", "invalid_input", "input"));
+  }
+  if (rows && rows->repetitions) {
+    const auto pad = tokenizer().Find(rows->augmentation_token);
+    if (!pad) return std::unexpected(EmbeddingError(500, "missing query augmentation token"));
+    tokens.insert(tokens.end(), rows->repetitions, *pad);
   }
   if (tokens.size() > limit && truncate != api::Truncation::kNone) {
     // User text cannot inject control tokens. Keep the framing tokens
@@ -109,6 +146,44 @@ std::expected<std::vector<std::int32_t>, api::Error> EmbeddingModel::TokenizeInp
   if (tokens.capacity() > tokens.size())
     return std::vector<std::int32_t>(tokens.begin(), tokens.end());
   return tokens;
+}
+
+std::expected<std::vector<float>, std::string> EmbeddingModel::NormalizeRows(
+    std::span<const float> projected, std::uint32_t width) {
+  if (!width || projected.empty() || projected.size() % width)
+    return std::unexpected("expected non-empty complete embedding rows");
+  std::vector<float> out(projected.size());
+  for (std::size_t i = 0; i < projected.size(); i += width) {
+    double squared = 0;
+    for (float v : projected.subspan(i, width)) squared += static_cast<double>(v) * v;
+    if (!std::isfinite(squared) || squared == 0)
+      return std::unexpected("invalid projected embedding norm");
+    const double norm = std::sqrt(squared);
+    for (std::size_t j = 0; j < width; ++j)
+      out[i + j] = static_cast<float>(projected[i + j] / norm);
+  }
+  return out;
+}
+
+std::expected<double, std::string> EmbeddingModel::MaxSim(std::span<const float> query,
+                                                          std::span<const float> document,
+                                                          std::uint32_t width) {
+  if (!width || query.empty() || document.empty() || query.size() % width ||
+      document.size() % width)
+    return std::unexpected("expected non-empty complete embedding rows");
+  double score = 0;
+  for (std::size_t i = 0; i < query.size(); i += width) {
+    double best = -std::numeric_limits<double>::infinity();
+    for (std::size_t j = 0; j < document.size(); j += width) {
+      double dot = 0;
+      for (std::size_t k = 0; k < width; ++k)
+        dot += static_cast<double>(query[i + k]) * document[j + k];
+      if (!std::isfinite(dot)) return std::unexpected("invalid embedding dot product");
+      best = std::max(best, dot);
+    }
+    score += best;
+  }
+  return score;
 }
 
 std::expected<std::vector<float>, std::string> EmbeddingModel::PoolAndNormalize(
@@ -157,7 +232,8 @@ std::expected<std::vector<std::vector<float>>, api::Error> EmbeddingModel::Embed
 std::expected<std::vector<std::vector<float>>, api::Error> EmbeddingModel::EmbedTokens(
     std::span<const std::vector<std::int32_t>> sequences,
     std::span<const std::optional<std::uint32_t>> per_sequence_dimensions,
-    const std::function<bool()>& go_on, std::span<const std::uint8_t> normalize) {
+    const std::function<bool()>& go_on, std::span<const std::uint8_t> normalize,
+    const std::function<bool(std::size_t)>& active, std::uint64_t* short_bytes) {
   if (!normalize.empty() && normalize.size() != sequences.size())
     return std::unexpected(EmbeddingError(500, "invalid normalization count", "server_error"));
   if (!has_paged()) {
@@ -176,7 +252,7 @@ std::expected<std::vector<std::vector<float>>, api::Error> EmbeddingModel::Embed
   const std::uint32_t max_wave_rows = std::max<std::uint32_t>(max_input_tokens(), 1U);
   for (std::size_t i = 0; i < sequences.size(); ++i) {
     if (const auto req_dim = per_sequence_dimensions[i];
-        req_dim && (*req_dim == 0 || *req_dim > dim)) {
+        req_dim && (*req_dim == 0 || *req_dim > dim || (token_rows() && *req_dim != dim))) {
       return std::unexpected(EmbeddingError(400,
                                             std::format("dimensions must be between 1 and {}", dim),
                                             "invalid_dimensions", "dimensions"));
@@ -195,30 +271,34 @@ std::expected<std::vector<std::vector<float>>, api::Error> EmbeddingModel::Embed
   std::vector<std::vector<float>> results(sequences.size());
   if (sequences.empty()) return results;
 
+  const bool causal = token_rows();
   const std::size_t max_batch = batch_capacity();
-
   std::size_t next = 0;
   while (next < sequences.size()) {
-    if (go_on && !go_on()) {
+    if (go_on && !go_on())
       return std::unexpected(EmbeddingError(499, "embedding request cancelled", "cancelled"));
+    std::vector<std::size_t> indices;
+    std::uint32_t wave_rows = 0;
+    while (next < sequences.size() && indices.size() < max_batch) {
+      const auto len = sequences[next].size();
+      if (len > max_wave_rows - wave_rows) break;
+      if (!active || active(next)) {
+        indices.push_back(next);
+        wave_rows += static_cast<std::uint32_t>(len);
+      }
+      ++next;
     }
-    // Pack as many sequences as fit within max_batch and max_wave_rows (always at least 1).
-    std::size_t count = 0;
-    std::uint64_t wave_rows = 0;
-    while (next + count < sequences.size() && count < max_batch) {
-      const std::size_t len = sequences[next + count].size();
-      if (count > 0 && wave_rows + len > max_wave_rows) break;
-      wave_rows += len;
-      ++count;
-    }
-
+    if (indices.empty()) continue;
+    const auto count = indices.size();
     engine::PagedNode* const node = paged_node();
     const auto stream = paged().stream();
     struct RequestGuard {
       engine::PagedNode* node = nullptr;
       std::uint32_t stream = 0;
       bool opened = false;
-      RequestGuard(engine::PagedNode* n, std::uint32_t s) : node(n), stream(s) {}
+      EmbeddingModel& model;
+      RequestGuard(engine::PagedNode* n, std::uint32_t s, EmbeddingModel& m)
+          : node(n), stream(s), model(m) {}
       RequestGuard(const RequestGuard&) = delete;
       RequestGuard& operator=(const RequestGuard&) = delete;
       RequestGuard(RequestGuard&&) = delete;
@@ -227,10 +307,12 @@ std::expected<std::vector<std::vector<float>>, api::Error> EmbeddingModel::Embed
         if (opened && node != nullptr && node->InRequest(stream)) {
           std::ignore = node->EndRequest(stream);
         }
+        model.ReleaseCachedState(true);
       }
-    } guard{node, stream};
+    } guard{node, stream, *this};
 
-    const std::array<std::uint32_t, 1> active_slots{0U};
+    std::vector<std::uint32_t> active_slots(causal ? count : 1);
+    std::ranges::iota(active_slots, 0U);
     if (auto selected = runner().slots().SelectSlots(active_slots); !selected) {
       return std::unexpected(
           EmbeddingError(500, std::format("failed to select embedding slots: {}", selected.error()),
@@ -255,76 +337,81 @@ std::expected<std::vector<std::vector<float>>, api::Error> EmbeddingModel::Embed
       }
     }
 
-    const bool packed = count > 1;
+    const bool packed = !causal && count > 1;
     std::vector<std::int32_t> concat_tokens;
     std::vector<std::uint32_t> packed_lengths;
-    std::span<const std::int32_t> wave_tokens;
     if (packed) {
-      concat_tokens.reserve(static_cast<std::size_t>(wave_rows));
+      concat_tokens.reserve(wave_rows);
       packed_lengths.reserve(count);
-      for (std::size_t s = 0; s < count; ++s) {
-        const auto& seq = sequences[next + s];
+      for (const auto index : indices) {
+        const auto& seq = sequences[index];
         concat_tokens.insert(concat_tokens.end(), seq.begin(), seq.end());
         packed_lengths.push_back(static_cast<std::uint32_t>(seq.size()));
       }
-      wave_tokens = concat_tokens;
-    } else {
-      wave_tokens = sequences[next];
     }
-
-    const auto total_rows = static_cast<std::uint32_t>(wave_rows);
+    const auto& state = runner().slots();
     planner::StepShape shape{};
-    shape.stage = 0;
     shape.phase = planner::Phase::kPrefill;
-    shape.segments.push_back({.slot = 0U,
-                              .rows = total_rows,
-                              .past = 0,
-                              .read_cells = total_rows,
-                              .outputs = total_rows,
-                              .want_head = true,
-                              .greedy = false,
-                              .packed = packed});
-    std::array<engine::SegmentWork, 1> work{};
-    work[0].tokens = wave_tokens;
-    work[0].history = wave_tokens;
-    if (packed) work[0].packed_lengths = packed_lengths;
+    std::vector<engine::SegmentWork> work(active_slots.size());
+    for (const auto slot : active_slots) {
+      const auto& tokens = packed ? concat_tokens : sequences[indices[slot]];
+      const auto rows = static_cast<std::uint32_t>(tokens.size());
+      const auto cells = state.layout(0).items.empty()
+                             ? rows
+                             : execution::ReadCellsFor(rows, state.read_align(),
+                                                       state.read_buckets(), state.context(0));
+      shape.segments.push_back({.slot = static_cast<std::uint8_t>(slot),
+                                .rows = rows,
+                                .past = 0,
+                                .read_cells = cells,
+                                .outputs = rows,
+                                .want_head = true,
+                                .greedy = false,
+                                .packed = packed});
+      work[slot].tokens = tokens;
+      work[slot].history = tokens;
+      if (packed) work[slot].packed_lengths = packed_lengths;
+    }
 
     const engine::StepRequest req{.shape = shape, .work = work, .advance = false, .ahead = {}};
     auto ran = runner().RunStep(req);
     if (!ran) {
+      const auto& error = ran.error();
+      if (error.capacity_refused || error.state_refused) {
+        if (short_bytes && error.clean)
+          *short_bytes = std::max<std::uint64_t>(1, error.short_bytes);
+        return std::unexpected(EmbeddingError(503, error.what, "capacity_refused"));
+      }
       return std::unexpected(EmbeddingError(
-          500, std::format("embedding forward pass failed: {}", ran.error().what), "server_error"));
+          500, std::format("embedding forward pass failed: {}", error.what), "server_error"));
     }
-    if (ran->outputs.empty()) {
+    if (ran->outputs.size() != active_slots.size())
       return std::unexpected(
-          EmbeddingError(500, "embedding forward pass returned no output buffer", "server_error"));
-    }
+          EmbeddingError(500, "missing embedding segment output", "server_error"));
 
-    const engine::HostBuffer& buf = ran->outputs[0];
-    const std::size_t expected_bytes = static_cast<std::size_t>(total_rows) * dim * sizeof(float);
-    if (buf.size() < expected_bytes) {
-      return std::unexpected(
-          EmbeddingError(500,
-                         std::format("embedding output buffer too small: got {} bytes, need {}",
-                                     buf.size(), expected_bytes),
-                         "server_error"));
-    }
-    std::vector<float> all_floats(static_cast<std::size_t>(total_rows) * dim);
-    std::memcpy(all_floats.data(), buf.data(), expected_bytes);
-    std::size_t row_offset = 0;
+    std::size_t offset = 0;
     for (std::size_t s = 0; s < count; ++s) {
-      const auto rows = static_cast<std::uint32_t>(sequences[next + s].size());
-      const std::span<const float> seq_floats(all_floats.data() + (row_offset * dim),
-                                              static_cast<std::size_t>(rows) * dim);
-      auto pooled = PoolAndNormalize(seq_floats, rows, dim, per_sequence_dimensions[next + s],
-                                     normalize.empty() || normalize[next + s] != 0);
+      const auto index = indices[s];
+      const auto rows = static_cast<std::uint32_t>(sequences[index].size());
+      const auto buf = ran->outputs[packed ? 0 : s];
+      std::size_t elements = 0;
+      std::size_t bytes = 0;
+      if (__builtin_mul_overflow(std::size_t{rows}, dim, &elements) ||
+          __builtin_mul_overflow(elements, sizeof(float), &bytes) || offset > buf.size() ||
+          bytes > buf.size() - offset)
+        return std::unexpected(
+            EmbeddingError(500, "invalid embedding output size", "server_error"));
+      std::vector<float> values(elements);
+      std::memcpy(values.data(), buf.data() + offset, bytes);
+      auto pooled = causal ? NormalizeRows(values, dim)
+                           : PoolAndNormalize(values, rows, dim, per_sequence_dimensions[index],
+                                              normalize.empty() || normalize[index] != 0);
       if (!pooled) {
         return std::unexpected(EmbeddingError(500, pooled.error(), "server_error"));
       }
-      results[next + s] = std::move(*pooled);
-      row_offset += rows;
+      results[index] = std::move(*pooled);
+      if (packed) offset += bytes;
     }
-    next += count;
   }
   return results;
 }

@@ -310,6 +310,47 @@ constexpr Mapping kQwen2Mapping{
     .dialects = kQwen2Dialects,
 };
 
+// A merged retrieval encoder has no language-model head. The biased
+// projection is mandatory, and must never fall back to the token table.
+constexpr auto kRetrievalTensors = [] {
+  auto rules = kGgufTensors;
+  rules.back() =
+      TensorRule{.pattern = "custom_text_proj.weight", .slot = "output", .role = "weight"};
+  return Concat(rules, std::array{TensorRule{
+                           .pattern = "custom_text_proj.bias", .slot = "output", .role = "bias"}});
+}();
+constexpr auto kRetrievalParams = Concat(
+    kQwen2Params, std::array{FromTensorDim("output", "bias_width", "custom_text_proj.bias", 0)});
+constexpr std::array<std::string_view, 1> kRetrievalContainers{"safetensors"};
+constexpr std::array kRetrievalDialects{
+    SourceDialect{.architecture = "colqwen2_5_text",
+                  .container = "safetensors",
+                  .params = kQwen2HfExtras,
+                  .tensor_aliases = std::span{kHfTensors}.first(kHfTensors.size() - 1),
+                  .key_aliases = kQwen2HfKeys,
+                  .auxiliary = kSafetensorsAuxiliary,
+                  .semantic = kHfSemantic,
+                  .null_semantics = kQwen2HfNulls}};
+constexpr TokenRowRecipe kQueryRows{"Query: ", "<|endoftext|>", 10};
+constexpr ServingRecipe kRetrievalServing{.token_rows = &kQueryRows,
+                                          .family = "generic",
+                                          .name = "ColQwenText",
+                                          .prefill_rows = 4096,
+                                          .drafters = false};
+constexpr Mapping kRetrievalMapping{
+    .architecture = "colqwen2_5_text",
+    .pipeline = PipelineKind::kEmbedding,
+    .layer_count_key = "block_count",
+    .layer_types = "g",
+    .slots = kSlots,
+    .tensors = kRetrievalTensors,
+    .params = kRetrievalParams,
+    .policies = kDensePolicies,
+    .serving = &kRetrievalServing,
+    .containers = kRetrievalContainers,
+    .dialects = kRetrievalDialects,
+};
+
 // Qwen3 dense decoder (GGUF `qwen3`, Hugging Face `qwen3` / `Qwen3ForCausalLM`,
 // EXL3): pre-norm dense GQA with per-head RMSNorm on Q and K before NEOX RoPE,
 // explicit `head_dim` (which may exceed `hidden_size / num_attention_heads`, e.g.
@@ -467,13 +508,13 @@ constexpr Mapping kMistralMapping = DenseMapping("mistral", kMistralDialects);
 constexpr std::array<std::string_view, 1> kSafetensorsOnly{"safetensors"};
 constexpr auto kMinistral3HfKeys = Concat(
     kDenseHfKeys,
-    std::array{KeyAlias{"rope_parameters.beta_fast", "rope.scaling.yarn_beta_fast"},
-               KeyAlias{"rope_parameters.beta_slow", "rope.scaling.yarn_beta_slow"},
-               KeyAlias{"rope_parameters.mscale", "rope.scaling.mscale"},
-               KeyAlias{"rope_parameters.mscale_all_dim", "rope.scaling.mscale_all_dim"},
-               KeyAlias{"rope_parameters.llama_4_scaling_beta",
-                        "rope.scaling.llama_4_scaling_beta"},
-               KeyAlias{"is_causal", "is_causal"}});
+    std::array{
+        KeyAlias{"rope_parameters.beta_fast", "rope.scaling.yarn_beta_fast"},
+        KeyAlias{"rope_parameters.beta_slow", "rope.scaling.yarn_beta_slow"},
+        KeyAlias{"rope_parameters.mscale", "rope.scaling.mscale"},
+        KeyAlias{"rope_parameters.mscale_all_dim", "rope.scaling.mscale_all_dim"},
+        KeyAlias{"rope_parameters.llama_4_scaling_beta", "rope.scaling.llama_4_scaling_beta"},
+        KeyAlias{"is_causal", "is_causal"}});
 constexpr auto kMinistral3HfAuxiliary = Concat(
     kGemmaHfAuxiliary,
     std::array{
@@ -483,8 +524,8 @@ constexpr auto kMinistral3HfAuxiliary = Concat(
                            "decision state separator token id (meta/decision.json)"},
         AuxiliaryNamespace{"model_max_length", "tokenizer/decision input length limit"},
     });
-constexpr std::array<std::string_view, 4> kMinistral3HfNulls{
-    "rope_scaling", "rope_parameters", "sliding_window", "pad_token_id"};
+constexpr std::array<std::string_view, 4> kMinistral3HfNulls{"rope_scaling", "rope_parameters",
+                                                             "sliding_window", "pad_token_id"};
 constexpr std::array kMinistral3Params{
     LLMP_DENSE_DECODER_CORE_PARAMS(Transform::kNone, "neox"),
     LLMP_DENSE_DECODER_ROPE_SCALING_PARAMS,
@@ -830,6 +871,7 @@ constexpr Mapping kGraniteMapping{
 };
 }  // namespace
 
+const Mapping& ColQwenTextMapping() { return kRetrievalMapping; }
 const Mapping& Qwen2Mapping() { return kQwen2Mapping; }
 const Mapping& Qwen3Mapping() { return kQwen3Mapping; }
 const Mapping& LlamaMapping() { return kLlamaMapping; }

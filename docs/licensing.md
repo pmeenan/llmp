@@ -1222,12 +1222,15 @@ Marlin's license is not recorded here yet. No reuse decision is made here.
 
 ### M4 archived checkpoints
 
-Checked 2026-12-24 against the archived model cards, licenses and notices
+Checked 2026-12-24 (retrieval additions 2026-12-25) against the archived model cards, licenses and notices
 under `/mnt/llm/checkpoints/hf`. These records cover weights for local use
 and benchmarking (D-087). Recipe and kernel provenance is separate.
 
 | Repository and revision | Archived evidence |
 | --- | --- |
+| `google/siglip-base-patch16-224@7fd15f0689c79d79e38b1c2e2e2370a7bf2761ed` | Card declares Apache-2.0 |
+| `vidore/colqwen2.5-base@92908120384b7a2110c5beda3ab29cbdb2c08e49` | Card declares Apache-2.0 and identifies Qwen/Qwen2.5-VL-3B-Instruct as its base |
+| `vidore/colqwen2.5-v0.2@dcbe8d9cede518bce830488364ba0e40c873645b` | Card declares MIT for the adapter. Its `adapter_config.json` requires the separate ViDoRe base above. Archived `README.md:157` states that the Qwen2.5-VL backbone is under the Qwen RESEARCH LICENSE AGREEMENT, conflicting with the base card’s Apache-2.0 tag. D-087 permits testing without resolving redistribution rights. |
 | `Mia-AiLab/GLM-5.3-Flash-EXL3-v2-4bpw@d07468e7` | MIT, © 2026 Z.AI Co., Ltd |
 | `incoai/GLM-5.3-Flash-DFlash2@bf582e4e` | Card declares CC BY-NC-ND 4.0. The 2026-11-10 comparison recorded byte-identical weights at `6cc6c481`, with only the card changed to Apache-2.0. The owner allowed artifact and benchmark use on 2026-09-28. |
 | `nvidia/GLM-5.3-Flash-NVFP4@da920bb0` | MIT on the card |

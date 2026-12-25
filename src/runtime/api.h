@@ -480,6 +480,8 @@ std::expected<std::string, Error> ModerationJson(std::string_view id,
                                                  const ModerationRequest& request,
                                                  const ModerationResult& result);
 
+enum class EmbeddingInputKind : std::uint8_t { kText, kImageUrl, kFileId };
+
 struct EmbeddingRequest {
   TextProtocol protocol = TextProtocol::kOpenAI;
   bool normalize = true;
@@ -488,14 +490,19 @@ struct EmbeddingRequest {
   bool ollama = false;
   std::string model;
   std::vector<std::string> inputs;
+  // Empty for text-only requests. Otherwise one discriminant per input.
+  std::vector<EmbeddingInputKind> input_kinds;
   EmbeddingFormat encoding_format = EmbeddingFormat::kFloat;
   std::optional<std::uint32_t> dimensions;
   std::vector<std::string> ignored;
 };
 
 struct EmbeddingResult {
+  MemoryCharge matrix_charge;
   std::string model;
   std::vector<std::vector<float>> embeddings;
+  // Nonzero for late interaction. Each input holds flattened token rows.
+  std::uint32_t row_width = 0;
   std::uint32_t prompt_tokens = 0;
 };
 
@@ -506,7 +513,9 @@ std::uint64_t RequestBytes(const EmbeddingRequest& request);
 std::expected<std::string, Error> EmbeddingJson(std::string_view model,
                                                 const EmbeddingRequest& request,
                                                 const EmbeddingResult& result,
-                                                std::string_view id = {});
+                                                std::string_view id = {},
+                                                RequestMemory* memory = nullptr,
+                                                MemoryCharge* serialization = nullptr);
 
 struct SystemOneRenderedPrompt {
   std::string text;
@@ -1132,10 +1141,11 @@ struct ModelInfo {
   bool rerank = false;
   bool moderation = false;
   bool embedding = false;  // true: an embedding (/v1/embeddings) pipeline
-  bool vision = false;     // true: multimodal vision input supported
-  bool tools = true;       // true: tool calling supported on chat route
-  bool thinking = false;   // true: reasoning/thinking supported on chat route
-  bool fim = false;        // true: tokenizer carries FIM special tokens (D-101)
+  bool token_embeddings = false;
+  bool vision = false;    // true: multimodal vision input supported
+  bool tools = true;      // true: tool calling supported on chat route
+  bool thinking = false;  // true: reasoning/thinking supported on chat route
+  bool fim = false;       // true: tokenizer carries FIM special tokens (D-101)
 };
 std::string ModelJson(const ModelInfo& model, std::int64_t created);
 std::string ModelsJson(const std::vector<ModelInfo>& models, std::int64_t created);

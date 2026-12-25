@@ -434,6 +434,12 @@ std::expected<void, std::string> ProjectedReference(RefIO& io) {
 // --------------------------------------------------------------- head.linear
 
 constexpr std::array kHeadBaseParams{
+    ParamSpec{.name = "bias_width",
+              .type = ParamType::kInt,
+              .required = false,
+              .least = 0,
+              .most = 1 << 24,
+              .fallback = 0},
     // The output rows gathered (each segment's last `outputs`); false: every
     // row is an output (a drafter's).
     ParamSpec{.name = "gather",
@@ -556,6 +562,7 @@ enum : std::uint16_t {
   kHiddenOutBias,
   kMarkovFoldWeight,
   kMarkovFoldBias,
+  kOutputBias,
   kLiLiCorrBaseRole
 };
 constexpr std::array<format::Encoding, 1> kI32Only{format::Encoding::kI32};
@@ -575,7 +582,8 @@ constexpr std::array kHeadBaseRoles{
     WeightRole{.name = "hidden_out"},
     WeightRole{.name = "hidden_out_bias", .encodings = kNormEncodings, .f32_read = true},
     WeightRole{.name = "markov_fold_weight"},
-    WeightRole{.name = "markov_fold_bias", .encodings = kNormEncodings, .f32_read = true}};
+    WeightRole{.name = "markov_fold_bias", .encodings = kNormEncodings, .f32_read = true},
+    WeightRole{.name = "bias", .encodings = kNormEncodings, .f32_read = true}};
 constexpr auto kHeadRoles = [] {
   std::array<WeightRole, kHeadBaseRoles.size() + kLiLiCorrRoles.size()> out{};
   for (std::size_t i = 0; i < kHeadBaseRoles.size(); ++i) out[i] = kHeadBaseRoles[i];
@@ -588,7 +596,8 @@ constexpr auto kHeadRoles = [] {
 // By the vocabulary: the output matrix by its rows, the logits gathered
 // (each output row's logits, F32) where something needs them whole.
 constexpr std::array kVocabRoles{RoleSplit{.role = kHeadWeight, .dim = 1},
-                                 RoleSplit{.role = kHeadProjection, .dim = 0xFF}};
+                                 RoleSplit{.role = kHeadProjection, .dim = 0xFF},
+                                 RoleSplit{.role = kOutputBias, .dim = 0}};
 constexpr std::array kHeadSplits{
     SplitOption{.kind = SplitKind::kColumns,
                 .collective = ir::Op::kAllGather,
@@ -609,6 +618,12 @@ std::expected<std::vector<RoleShape>, std::string> HeadShapes(const Instance& in
     return std::unexpected("a final softcap above zero");
   }
   std::vector<RoleShape> out{Role(kHeadWeight, {in.stage.width, 0})};
+  if (const auto n = static_cast<std::uint64_t>(in.params.Int("bias_width")); n != 0) {
+    if (in.params.Int("rows") != 0 || in.params.Flag("markov_rnn") || in.params.Flag("selected"))
+      return std::unexpected("output bias requires an unsliced linear head");
+    out[0] = Role(kHeadWeight, {in.stage.width, n});
+    out.push_back(Role(kOutputBias, {n}));
+  }
   if (HeadFeatures(in) != 0) {
     out.push_back(Role(kHeadProjection, {in.stage.width, HeadFeatures(in)}));
   }
@@ -1225,6 +1240,11 @@ std::expected<FragmentOut, std::string> HeadEmit(Fragment& f) {
                                   ? f.vocabulary
                                   : 0;
   ir::TensorId logits = Linear(b, weight, rows);
+  if (f.instance.params.Int("bias_width") != 0) {
+    if (Desc(b, f.Weight(kOutputBias)).ne(0) != kept)
+      return std::unexpected("output bias width differs from the projected rows");
+    logits = b.Add(logits, b.Reshape(NormScale(b, f.Weight(kOutputBias)), Shape({kept, 1})));
+  }
   if (slice_logits) {
     const ir::TensorDesc ld = Desc(b, logits);
     const format::Shape shape = Shape({prefix, ld.ne(1)});
@@ -1465,6 +1485,11 @@ std::expected<void, std::string> HeadReference(RefIO& io) {
     return {};
   }
   io.logits = Product(w, width, vocab, selected);
+  if (in.params.Int("bias_width") != 0) {
+    const auto& bias = io.weights.at(kOutputBias);
+    if (bias.size() != vocab) return std::unexpected("head reference: invalid bias width");
+    for (std::size_t i = 0; i < io.logits.size(); ++i) io.logits[i] += bias[i % vocab];
+  }
   const double scale = in.params.Real("scale");
   if (scale != 1.0) {
     for (double& l : io.logits) l *= scale;

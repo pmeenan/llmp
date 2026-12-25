@@ -664,12 +664,14 @@ void Server::Serve(Pending& pending, int wake_fd, const std::function<bool()>& o
         result = std::unexpected(server_detail::Refusal(499, "request cancelled", "cancelled"));
       int status = result ? 200 : result.error().status;
       std::string body;
+      MemoryCharge serialization;
       if constexpr (std::is_same_v<Request, EmbeddingRequest>) {
         if (result) {
           auto serialized = EmbeddingJson(member.embedding->ollama ? member.channel->requested_model
                                           : result->model.empty()  ? member.embedding->model
                                                                    : result->model,
-                                          *member.embedding, *result, member.channel->id);
+                                          *member.embedding, *result, member.channel->id,
+                                          memory_.get(), &serialization);
           if (serialized) {
             body = std::move(*serialized);
             if (member.embedding->ollama) {

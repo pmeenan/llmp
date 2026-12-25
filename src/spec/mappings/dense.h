@@ -13,6 +13,7 @@
 
 namespace llmp::spec::mappings {
 const Mapping& Qwen2Mapping();
+const Mapping& ColQwenTextMapping();
 const Mapping& Qwen3Mapping();
 const Mapping& LlamaMapping();
 const Mapping& MistralMapping();

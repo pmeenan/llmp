@@ -168,6 +168,7 @@ std::vector<api::ModelInfo> NodeBackend::Models() const {
       const auto* emb = m != nullptr ? dynamic_cast<const EmbeddingModel*>(m) : nullptr;
       if (emb != nullptr) {
         info.embedding = true;
+        info.token_embeddings = emb->token_rows();
         info.context = emb->max_input_tokens();
         info.max_slots =
             static_cast<std::uint32_t>(std::max<std::size_t>(emb->batch_capacity(), 1));
@@ -1239,7 +1240,8 @@ std::vector<std::expected<api::EmbeddingResult, api::Error>> NodeBackend::EmbedB
     std::span<const api::EmbeddingRequest* const> requests,
     std::span<api::Exchange* const> exchanges) {
   using Result = std::expected<api::EmbeddingResult, api::Error>;
-  std::vector<Result> out(requests.size(), std::unexpected(Failure(500, "not run")));
+  std::vector<Result> out(requests.size());
+  for (auto& result : out) result = std::unexpected(Failure(500, "not run"));
   server_.TouchActivity();
   if (requests.empty()) return out;
   const auto& model = requests.front()->model;
@@ -1266,6 +1268,7 @@ std::vector<std::expected<api::EmbeddingResult, api::Error>> NodeBackend::EmbedB
   struct PreparedReq {
     std::vector<std::vector<std::int32_t>> sequences;
     std::uint32_t prompt_tokens = 0;
+    MemoryCharge matrix_charge;
   };
   std::vector<std::optional<PreparedReq>> prepared(requests.size());
   std::vector<std::size_t> live;
@@ -1275,6 +1278,22 @@ std::vector<std::expected<api::EmbeddingResult, api::Error>> NodeBackend::EmbedB
   for (std::size_t i = 0; i < requests.size(); ++i) {
     if (requests[i]->model != model) {
       out[i] = std::unexpected(Failure(500, "an embedding batch spans two models"));
+      continue;
+    }
+    if (emb->token_rows() &&
+        (requests[i]->protocol != api::TextProtocol::kOpenAI || requests[i]->ollama ||
+         requests[i]->encoding_format != api::EmbeddingFormat::kFloat ||
+         requests[i]->dimensions.value_or(dim) != dim ||
+         requests[i]->truncate != api::Truncation::kNone)) {
+      out[i] = std::unexpected(
+          Failure(400, "token embeddings require full-width, untruncated OpenAI float output",
+                  "invalid_input"));
+      continue;
+    }
+    // A text encoder must never tokenize an image URL or file identifier.
+    if (!requests[i]->input_kinds.empty()) {
+      out[i] = std::unexpected(
+          Failure(400, "model does not support image embeddings", "unsupported_modality", "input"));
       continue;
     }
     if (const auto dims = requests[i]->dimensions; dims && (*dims == 0 || *dims > dim)) {
@@ -1293,6 +1312,16 @@ std::vector<std::expected<api::EmbeddingResult, api::Error>> NodeBackend::EmbedB
       auto toks = emb->TokenizeInput(text, requests[i]->truncate);
       if (!toks) {
         err = toks.error();
+        break;
+      }
+      // Fund the retained normalized rows and the temporary projection before dispatch.
+      std::uint64_t elements = 0;
+      std::uint64_t bytes = 0;
+      if (toks->size() > UINT32_MAX - p.prompt_tokens ||
+          (emb->token_rows() && (__builtin_mul_overflow(toks->size(), dim, &elements) ||
+                                 __builtin_mul_overflow(elements, 2 * sizeof(float), &bytes) ||
+                                 (memory_ && !p.matrix_charge.Add(*memory_, bytes))))) {
+        err = Failure(503, "embedding rows exceed request memory", "request_memory_busy");
         break;
       }
       p.prompt_tokens += static_cast<std::uint32_t>(toks->size());
@@ -1344,6 +1373,7 @@ std::vector<std::expected<api::EmbeddingResult, api::Error>> NodeBackend::EmbedB
   std::vector<std::vector<std::int32_t>> all_seqs;
   std::vector<std::optional<std::uint32_t>> all_dims;
   std::vector<std::uint8_t> normalize;
+  std::vector<std::size_t> owners;
   std::vector<std::pair<std::size_t, std::size_t>> slices;
   slices.reserve(live.size());
   for (const auto i : live) {
@@ -1354,32 +1384,51 @@ std::vector<std::expected<api::EmbeddingResult, api::Error>> NodeBackend::EmbedB
       all_seqs.push_back(std::move(seq));
       all_dims.push_back(requests[i]->dimensions);
       normalize.push_back(requests[i]->normalize);
+      owners.push_back(i);
     }
     slices.emplace_back(start, all_seqs.size() - start);
   }
-  const auto go_on = [&] {
-    return std::ranges::any_of(live, [&](std::size_t i) { return exchanges[i]->Continue(); });
+  std::vector<std::uint8_t> cancelled(requests.size());
+  const auto active = [&](std::size_t sequence) {
+    const auto i = owners[sequence];
+    if (!cancelled[i] && !exchanges[i]->Continue()) cancelled[i] = 1;
+    return !cancelled[i];
   };
-  auto vectors = emb->EmbedTokens(all_seqs, all_dims, go_on, normalize);
+  std::uint64_t needed = 0;
+  auto vectors = emb->EmbedTokens(all_seqs, all_dims, {}, normalize, active, &needed);
+  if (!vectors && needed &&
+      server_.RelieveRefusedState(needed, "embedding state refused") >= needed)
+    vectors = emb->EmbedTokens(all_seqs, all_dims, {}, normalize, active);
   if (!vectors) {
     std::optional<api::Error> hung;
     if (server_.node().TakeHangCancelled())
       hung = RecoverFromHang(*m, std::format("{}'s embedding request", m->name()));
-    for (const auto i : live) out[i] = std::unexpected(hung ? *hung : vectors.error());
+    else if (emb->token_rows() && vectors.error().status == 500) {
+      if (auto recovered = emb->RecoverInPlace(); !recovered)
+        hung = Failure(500, std::format("embedding recovery failed: {}", recovered.error()));
+    }
+    for (const auto i : live) {
+      if (cancelled[i])
+        out[i] = std::unexpected(Failure(499, "embedding cancelled", "cancelled"));
+      else
+        out[i] = std::unexpected(hung ? *hung : vectors.error());
+    }
     return out;
   }
   bool served = false;
   for (std::size_t k = 0; k < live.size(); ++k) {
     const auto i = live[k];
-    if (!exchanges[i]->Continue()) {
+    if (cancelled[i] || !exchanges[i]->Continue()) {
       out[i] = std::unexpected(Failure(499, "embedding cancelled during execution", "cancelled"));
       continue;
     }
     api::EmbeddingResult res;
     res.model = model;
-    const auto& prep = prepared[i];
+    auto& prep = prepared[i];
+    if (prep) res.matrix_charge = std::move(prep->matrix_charge);
     res.prompt_tokens = prep ? prep->prompt_tokens : 0;
     const auto [start, count] = slices[k];
+    if (emb->token_rows()) res.row_width = dim;
     res.embeddings.reserve(count);
     for (std::size_t j = 0; j < count; ++j) {
       res.embeddings.push_back(std::move((*vectors)[start + j]));

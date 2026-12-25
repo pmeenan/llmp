@@ -1873,6 +1873,32 @@ TEST(ModelsJson, ASpeechModelListsAudioOut) {
   EXPECT_EQ(api::ModelJson(tts, 1).find(R"("speech":true)"), std::string::npos);
 }
 
+TEST(ModelsJson, TokenEmbeddingsOnlyAdvertiseOpenAi) {
+  api::ModelInfo model{.name = "retriever", .chat = false};
+  model.embedding = true;
+  model.token_embeddings = true;
+  const auto json = api::ModelJson(model, 1);
+  EXPECT_THAT(json, HasSubstr("/v1/embeddings"));
+  EXPECT_FALSE(json.contains("/v2/embed"));
+  EXPECT_FALSE(json.contains("/api/embed"));
+  EXPECT_FALSE(api::OllamaTagsJson({model}, 1).contains("retriever"));
+  EXPECT_FALSE(api::OllamaShowJson(model).contains(R"("embedding")"));
+}
+
+TEST(ModelsJson, EmbeddingImageInputRequiresVision) {
+  api::ModelInfo model{.name = "retriever", .chat = false};
+  model.embedding = true;
+  EXPECT_THAT(api::ModelJson(model, 1),
+              HasSubstr(R"("input_modalities":["text"],"output_modalities":["embeddings"])"));
+  model.vision = true;
+  EXPECT_THAT(
+      api::ModelJson(model, 1),
+      HasSubstr(R"("input_modalities":["text","image"],"output_modalities":["embeddings"])"));
+  const std::array models{model};
+  EXPECT_THAT(api::LlmpModelsJson(models, {}),
+              HasSubstr(R"("input":["text","image"],"output":["embeddings"])"));
+}
+
 TEST(AnthropicModelsJson, ShapesParseBack) {
   const std::vector<api::ModelInfo> models = {{.name = "alpha",
                                                .chat = true,
@@ -12136,6 +12162,51 @@ TEST_F(ServerTest, RetrievalReranksAllProtocols) {
                     R"({"model":"rank","query":"q","documents":["x"],"max_chunks_per_doc":1})"}) {
     EXPECT_THAT(Exchange(PostPath("/v1/rerank", body)), StartsWith("HTTP/1.1 400")) << body;
   }
+}
+
+TEST(EmbeddingInputTest, StructuredItemsKeepOrderAndRejectAmbiguousReferences) {
+  auto r = api::ParseEmbeddingRequest(
+      R"({"model":"m","input":["a",{"image_url":{"detail":"low","url":"data:image/png;base64,AAAA"}},{"file_id":"f"},{"text":"b"}]})");
+  ASSERT_TRUE(r);
+  using Kind = api::EmbeddingInputKind;
+  EXPECT_EQ(r->inputs, (std::vector<std::string>{"a", "data:image/png;base64,AAAA", "f", "b"}));
+  EXPECT_EQ(r->input_kinds,
+            (std::vector<Kind>{Kind::kText, Kind::kImageUrl, Kind::kFileId, Kind::kText}));
+  EXPECT_FALSE(api::ParseEmbeddingRequest(R"({"model":"m","input":{"file_id":"a","text":"b"}})"));
+  EXPECT_FALSE(api::ParseEmbeddingRequest(R"({"model":"m","input":{"file_id":""}})"));
+  EXPECT_FALSE(api::ParseEmbeddingRequest(R"({"model":"m","input":{"image_url":{"url":42}}})"));
+  EXPECT_FALSE(api::ParseEmbeddingRequest(R"({"inputs":[{"image_url":"x"}]})", nullptr,
+                                          api::TextProtocol::kTei));
+}
+
+TEST_F(ServerTest, TextOnlyEmbeddingRejectsMixedImagesBeforeDispatch) {
+  const auto response = Exchange(PostPath(
+      "/v1/embeddings", R"({"model":"emb-gemma2","input":["text",{"file_id":"file-1"}]})"));
+  EXPECT_THAT(response, StartsWith("HTTP/1.1 400"));
+  EXPECT_THAT(response, HasSubstr("unsupported_modality"));
+  const auto text =
+      Exchange(PostPath("/v1/embeddings", R"({"model":"emb-gemma2","input":{"text":"hello"}})"));
+  EXPECT_THAT(text, StartsWith("HTTP/1.1 200"));
+}
+
+TEST_F(ServerTest, SingleVectorRoutesSkipTokenEmbeddingDefault) {
+  Stop();
+  backend_.custom_models = {
+      {.name = "rows", .chat = false, .embedding = true, .token_embeddings = true},
+      {.name = "dense", .chat = false, .embedding = true}};
+  api::ServerOptions options;
+  options.default_model = "rows";
+  Start(options);
+  EXPECT_THAT(Exchange(PostPath("/embed", R"({"inputs":"x"})")), StartsWith("HTTP/1.1 200"));
+  EXPECT_THAT(Exchange(PostPath("/v2/embed", R"({"model":"default","texts":["x"]})")),
+              StartsWith("HTTP/1.1 200"));
+  // Ollama requires a model and echoes the caller's alias in the response.
+  EXPECT_THAT(Exchange(PostPath("/api/embed", R"({"model":"default","input":"x"})")),
+              StartsWith("HTTP/1.1 200"));
+  EXPECT_THAT(Exchange(PostPath("/api/embed", R"({"model":"rows","input":"x"})")),
+              StartsWith("HTTP/1.1 400"));
+  EXPECT_THAT(Exchange(PostPath("/v1/embeddings", R"({"input":"x"})")),
+              HasSubstr(R"("model":"rows")"));
 }
 
 TEST_F(ServerTest, RetrievalEmbeddings) {

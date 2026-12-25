@@ -30,6 +30,8 @@ class EmbeddingModel final : public Llm {
  public:
   using Llm::Llm;
 
+  bool token_rows() const;
+  void ReleaseCachedState(bool clear_slots) override;
   bool llm() const override { return false; }
 
   std::uint32_t embedding_dim() const { return logit_width(); }
@@ -40,6 +42,7 @@ class EmbeddingModel final : public Llm {
     return ctx == 0 ? rows : std::min(ctx, rows);
   }
   std::size_t batch_capacity() const {
+    if (token_rows()) return slots();
     // Stateless embedding models pack multiple sequences into a single packed
     // segment (Segment::packed) without needing per-sequence KV slots, so the
     // wave capacity is bounded by the token/row budget rather than
@@ -53,6 +56,14 @@ class EmbeddingModel final : public Llm {
   std::expected<std::vector<std::int32_t>, api::Error> TokenizeInput(
       std::string_view text, api::Truncation truncate = api::Truncation::kNone) const;
 
+  // Preserve projected token rows for late interaction. Inputs to MaxSim
+  // are unpadded, row-normalized query and document matrices.
+  static std::expected<std::vector<float>, std::string> NormalizeRows(
+      std::span<const float> projected, std::uint32_t width);
+  static std::expected<double, std::string> MaxSim(std::span<const float> query,
+                                                   std::span<const float> document,
+                                                   std::uint32_t width);
+
   // Mean-pool, optionally truncate to `dimensions` (Matryoshka), and L2-normalize
   // (eps = 1e-12) one sequence's projected token embeddings [rows * dim].
   static std::expected<std::vector<float>, std::string> PoolAndNormalize(
@@ -65,7 +76,8 @@ class EmbeddingModel final : public Llm {
   std::expected<std::vector<std::vector<float>>, api::Error> EmbedTokens(
       std::span<const std::vector<std::int32_t>> sequences,
       std::span<const std::optional<std::uint32_t>> per_sequence_dimensions,
-      const std::function<bool()>& go_on = {}, std::span<const std::uint8_t> normalize = {});
+      const std::function<bool()>& go_on = {}, std::span<const std::uint8_t> normalize = {},
+      const std::function<bool(std::size_t)>& active = {}, std::uint64_t* short_bytes = nullptr);
 
   // Convenience overload when every sequence shares the same `dimensions`.
   std::expected<std::vector<std::vector<float>>, api::Error> EmbedTokens(

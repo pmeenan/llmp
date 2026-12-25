@@ -410,6 +410,69 @@ None has a two-Spark qualification here.
 
 ## Research candidates
 
+**Multimodal retrieval (M4.1 F3, 2026-12-25).** Only the ColQwen query path has native evidence. The [reference generator](../tools/reference/multimodal_embeddings.py)
+ran on spark-b with the [archived checkpoints](licensing.md#m4-archived-checkpoints),
+`llmp-hf-reference:20261207` (image ID `816592bf9dcc`), PyTorch
+`2.15.0a0+fd23299d96.nv26.11` and Transformers `5.27.0`. Both `NVIDIA_TF32_OVERRIDE` and
+`TORCH_ALLOW_TF32_CUBLAS_OVERRIDE` were set to 0. The query was
+“a red square” and the document was a white 224×224 RGB page with a centered
+128×128 red square.
+
+| Reference | Query / image rows | Width | PyTorch score |
+| --- | ---: | ---: | ---: |
+| SigLIP base patch16 224, FP32 | 1 / 1 | 768 | cosine 0.1154379100 |
+| ColQwen2.5 v0.2, BF16 backbone | 15 / 75 | 128 | MaxSim 11.8117027283 |
+
+The ColQwen adapter supplies 253 LoRA pairs. The reference merges the 252
+language projection updates and the `custom_text_proj` update with the
+separate ViDoRe base. It uses the adapter's query and image prompt formats.
+Set `LLMP_RETRIEVAL_PROJECTIONS` to the generator's JSONL output to check
+the native row normalization and score reduction in
+`EmbeddingModelsTest.RetrievalReductionsFromRealProjections`. On the x86-64
+CPU build, the absolute score errors on those projected rows were
+`2.052112161e-9` for SigLIP and `3.900387284e-7` for ColQwen. These numbers
+cover only the reductions. Native image encoder parity and multimodal ABBA
+timing remain open for both models. SigLIP text encoder parity also remains open.
+
+For the ColQwen query path, run [the offline merge](../tools/merge_colqwen.py)
+in the same reference image with the archive HF tree mounted read-only at
+`/hf` and a new output directory as its argument. The merge consumes all
+253 adapter pairs in FP32 and rounds each updated matrix back to the source
+dtype. On spark-b this produced 436 tensors. The resulting
+`colqwen2_5_text` checkpoint contains only the causal text backbone and
+biased projection. It cannot encode documents. Its query recipe prepends
+`Query: ` and appends ten end-of-text tokens. The native GPU test reads
+`LLMP_COLQWEN_ARTIFACT` (the imported artifact directory) and
+`LLMP_RETRIEVAL_PROJECTIONS` (the JSONL above). Set `LLMP_TEST_SCRATCH`
+to a writable test directory separate from the artifact store.
+
+On spark-b the native importer published
+`b5c30fd318d2088a6e38570aaf3059fa0250366e4118fda4d20920287cdca1a4`.
+The service backend ran the query above from text through normalized host
+rows (15 × 128). Minimum per-row cosine against Transformers was
+**0.999430467043**. With the **reference** document held fixed, native
+query MaxSim was 11.834923170940, absolute difference 0.023220442669.
+This isolates the query contribution. The planner reported zero primitive
+fallbacks and zero missing numerical qualifications on 14 setup shapes.
+The two-slot check on spark-b reproduced the query result after a longer
+query, passed the per-row cosine bound (> 0.995) with a concurrent query,
+and completed the live request when its peer cancelled before dispatch.
+
+[Query timing](../tools/reference/query_abba.py) before the disposable-KV
+cleanup change, on spark-b, exclusive,
+C1, context 2048, both models warm, 20 calls per arm, 3 ABBA blocks, includes
+tokenization through normalized host rows and excludes JSON. The native
+arms took 26.600–26.708 ms/query and Transformers took 30.421–30.586 ms.
+Median block speedup was **1.144892×**, geometric mean 1.144963× with
+95% paired log-ratio t interval [1.143098, 1.146832]. This measures one
+text query only. There is no image timing or multimodal qualification.
+
+The native Qwen3-VL tower cannot stand in for Qwen2.5-VL. The latter needs
+windowed and global attention blocks, RMS normalization, gated MLPs and
+the matching image positions and merger. The GGUF Gemma SigLIP mapping
+likewise lacks the standalone checkpoint's learned-query attention pooling
+and its separate text encoder. Neither checkpoint has a multimodal approval.
+
 **EmbeddingGemma 2** (`google/embeddinggemma-2`) was added to the
 [model-family research list](m35-families.md#owner-requested-research-addition-embeddinggemma-2)
 at the owner's request on 2026-10-06. **Served (M3.5, `APPR-EMB`):** slice EMB

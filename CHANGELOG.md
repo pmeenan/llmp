@@ -18,6 +18,10 @@ stays at 0.x, where a minor release may break compatibility, until 1.0
   module (minor release). MP3 is input only.
 - Added native Qwen3 pair reranking and single-user Qwen3Guard moderation on
   the existing inference routes.
+- Inference v1 accepts structured `{"text":"…"}` items on `/v1/embeddings`;
+  text-only models reject image references with HTTP 400, and ColQwen2.5 text
+  queries return one normalized float vector per token as nested rows in
+  `data[].embedding` (minor release).
 
 Inference v1 uses OpenAI `service_tier` for local scheduling and reports
 the effective tier in Chat and Responses. Both routes support low-detail

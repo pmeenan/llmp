@@ -79,19 +79,45 @@ std::expected<json::Document, Error> TextBody(std::string_view body, RequestMemo
   return std::move(*document);
 }
 
-std::expected<std::vector<std::string>, Error> Texts(json::Value v, std::string_view field,
-                                                     RequestMemory* memory, MemoryCharge& charge,
-                                                     bool single, bool objects,
-                                                     bool allow_empty = false) {
-  if (!(single && v.is_string()) && (!v.is_array() || v.size() == 0))
+std::expected<std::vector<std::string>, Error> Texts(
+    json::Value v, std::string_view field, RequestMemory* memory, MemoryCharge& charge, bool single,
+    bool objects, bool allow_empty = false, std::vector<EmbeddingInputKind>* kinds = nullptr) {
+  const bool scalar = single && (v.is_string() || (kinds && v.is_object()));
+  if (!scalar && (!v.is_array() || v.size() == 0))
     return Bad(std::format("{} must contain at least one text", field), std::string(field));
-  const auto count = v.is_string() ? std::size_t{1} : v.size();
+  const auto count = scalar ? std::size_t{1} : v.size();
   if (auto e = ChargeParser(memory, charge, count * sizeof(std::string), "text array"))
     return std::unexpected(*e);
   std::vector<std::string> texts;
   texts.reserve(count);
   for (std::size_t i = 0; i < count; ++i) {
-    auto item = v.is_string() ? v : v.at(i);
+    auto item = scalar ? v : v.at(i);
+    if (kinds && item.is_object()) {
+      if (item.size() != 1) return Bad("expected one of text, image_url or file_id", "input");
+      const auto key = item.key(0);
+      item = item.member(0);
+      if (key != "text") {
+        if (key != "image_url" && key != "file_id")
+          return Bad("unknown embedding input kind", "input");
+        if (key == "image_url" && item.is_object()) {
+          const auto url = item.find("url");
+          const auto detail = item.find("detail");
+          if (!url || item.size() != (detail ? 2U : 1U) || (detail && !detail->is_string()))
+            return Bad("image_url expects url and optional string detail", "input");
+          item = *url;
+        }
+        if (!item.is_string() || item.string().empty())
+          return Bad("image reference must be a non-empty string", "input");
+        if (kinds->empty()) {
+          if (auto e =
+                  ChargeParser(memory, charge, count * sizeof(EmbeddingInputKind), "input kinds"))
+            return std::unexpected(*e);
+          kinds->resize(count, EmbeddingInputKind::kText);
+        }
+        (*kinds)[i] =
+            key == "image_url" ? EmbeddingInputKind::kImageUrl : EmbeddingInputKind::kFileId;
+      }
+    }
     if (objects && item.is_object() && item.size() == 1 && item.key(0) == "text")
       item = item.member(0);
     if (!item.is_string() || (!allow_empty && item.string().empty()))
@@ -340,7 +366,8 @@ std::expected<EmbeddingRequest, Error> ParseEmbeddingRequest(std::string_view bo
     } else if (key == field) {
       if (has_input) return Bad("duplicate input", field);
       has_input = true;
-      auto texts = Texts(v, key, memory, charge, !cohere, false, !tei && !cohere);
+      auto texts = Texts(v, key, memory, charge, !cohere, false, !tei && !cohere,
+                         protocol == TextProtocol::kOpenAI ? &request.input_kinds : nullptr);
       if (!texts) return std::unexpected(texts.error());
       request.inputs = std::move(*texts);
     } else if (tei && (key == "normalize" || key == "truncate")) {
@@ -430,16 +457,22 @@ std::expected<EmbeddingRequest, Error> ParseEmbeddingRequest(std::string_view bo
 
 std::uint64_t RequestBytes(const EmbeddingRequest& request) {
   return sizeof(request) + request.model.capacity() + request.input_type.capacity() +
-         TextBytes(request.inputs) + TextBytes(request.ignored);
+         (request.input_kinds.capacity() * sizeof(EmbeddingInputKind)) + TextBytes(request.inputs) +
+         TextBytes(request.ignored);
 }
 
 std::expected<std::string, Error> EmbeddingJson(std::string_view model,
                                                 const EmbeddingRequest& request,
-                                                const EmbeddingResult& result,
-                                                std::string_view id) {
+                                                const EmbeddingResult& result, std::string_view id,
+                                                RequestMemory* memory,
+                                                MemoryCharge* serialization) {
   if (result.embeddings.size() != request.inputs.size()) return InvalidOutput();
   const bool openai = request.protocol == TextProtocol::kOpenAI && !request.ollama;
+  const auto width = result.row_width;
+  if (width && (!openai || request.encoding_format != EmbeddingFormat::kFloat))
+    return InvalidOutput();
   for (const auto& vec : result.embeddings) {
+    if (width && (vec.empty() || vec.size() % width != 0)) return InvalidOutput();
     for (const float v : vec) {
       if (!std::isfinite(v)) {
         return std::unexpected(Error{.status = 500,
@@ -451,7 +484,27 @@ std::expected<std::string, Error> EmbeddingJson(std::string_view model,
     }
   }
   std::string out;
-  out.reserve(128 + (result.embeddings.size() * 256));
+  if (width) {
+    // Eight significant digits, sign, decimal point, exponent, comma and row delimiters.
+    std::size_t bytes = 0;
+    const auto add = [&](std::size_t count, std::size_t unit) {
+      std::size_t part = 0;
+      return !__builtin_mul_overflow(count, unit, &part) &&
+             !__builtin_add_overflow(bytes, part, &bytes);
+    };
+    if (!add(1, 256) || !add(model.size(), 6) || !add(result.embeddings.size(), 80) ||
+        !std::ranges::all_of(result.embeddings, [&](const auto& v) { return add(v.size(), 20); }) ||
+        bytes >= out.max_size() ||
+        (memory && (!serialization || !serialization->Add(*memory, bytes + 1))))
+      return std::unexpected(Error{.status = 503,
+                                   .type = "server_error",
+                                   .message = "embedding response exceeds request memory",
+                                   .param = {},
+                                   .code = "request_memory_busy"});
+    out.reserve(bytes);
+  } else {
+    out.reserve(128 + (result.embeddings.size() * 256));
+  }
   if (request.protocol == TextProtocol::kTei)
     out += '[';
   else if (request.protocol == TextProtocol::kCohere)
@@ -471,7 +524,9 @@ std::expected<std::string, Error> EmbeddingJson(std::string_view model,
       out += '[';
       for (std::size_t j = 0; j < result.embeddings[i].size(); ++j) {
         if (j > 0) out += ',';
+        if (width && j % width == 0) out += '[';
         out += std::format("{:.8g}", result.embeddings[i][j]);
+        if (width && (j + 1) % width == 0) out += ']';
       }
       out += ']';
     }

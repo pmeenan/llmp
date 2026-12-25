@@ -315,7 +315,8 @@ target_link_libraries(embedding_test PRIVATE llmp_runtime llmp_runtime_llm llmp_
                                              llmp_fake_step_source llmp_fake_device_backend
                                              llmp_ggml_tensors llmp_reference_kernels llmp_spec
                                              llmp_json llmp_platform)
-llmp_gtest(embedding_test TEST_PREFIX unit. PROPERTIES LABELS unit
+llmp_gtest(embedding_test TEST_PREFIX unit. TEST_FILTER "EmbeddingModelsTest.*" PROPERTIES LABELS models)
+llmp_gtest(embedding_test TEST_PREFIX unit. TEST_FILTER "-EmbeddingModelsTest.*" PROPERTIES LABELS unit
              ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch")
 
 # The chat route (D-097): requests and their bounds, the bind resolution and
@@ -769,6 +770,10 @@ if(LLMP_CUDA)
   llmp_gpu_gtest(audio_serving_gpu_test MODELS
                    ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch")
   # EmbeddingGemma-2 real-weight GPU import, batched execution & HF comparison (EMB).
+  add_executable(embedding_retrieval_gpu_test embedding_retrieval_gpu_test.cc)
+  target_link_libraries(embedding_retrieval_gpu_test PRIVATE llmp_runtime_serving llmp_json)
+  llmp_gpu_gtest(embedding_retrieval_gpu_test MODELS
+                   ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch")
   add_executable(embedding_gemma2_gpu_test embedding_gemma2_gpu_test.cc)
   target_include_directories(embedding_gemma2_gpu_test PRIVATE "${PROJECT_SOURCE_DIR}/tests")
   target_link_libraries(embedding_gemma2_gpu_test PRIVATE llmp_cli llmp_runtime_serving llmp_json)

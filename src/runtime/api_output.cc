@@ -617,7 +617,7 @@ std::string ModelJson(const ModelInfo& model, std::int64_t created) {
   std::vector<std::string_view> outputs;
   if (model.chat) {
     inputs.push_back("text");
-    if (model.vision) inputs.push_back("image");
+    if (model.vision) inputs.emplace_back("image");
     if (model.audio) inputs.push_back("audio");
     outputs.push_back("text");
   } else if (model.speech) {
@@ -634,6 +634,7 @@ std::string ModelJson(const ModelInfo& model, std::int64_t created) {
     outputs.push_back("video");
   } else if (model.embedding) {
     inputs.push_back("text");
+    if (model.vision) inputs.emplace_back("image");
     outputs.push_back("embeddings");
   } else if (model.rerank || model.moderation) {
     inputs.push_back("text");
@@ -641,7 +642,7 @@ std::string ModelJson(const ModelInfo& model, std::int64_t created) {
     if (model.moderation) outputs.push_back("moderation");
   } else if (model.decision) {
     inputs.push_back("text");
-    if (model.vision) inputs.push_back("image");
+    if (model.vision) inputs.emplace_back("image");
     if (model.audio) inputs.push_back("audio");
     outputs.push_back("text");
   } else {
@@ -705,6 +706,8 @@ std::string ModelJson(const ModelInfo& model, std::int64_t created) {
     supported_params = {"file", "language", "prompt", "temperature", "response_format", "stream"};
     if (model.word_times || model.segment_times)
       supported_params.push_back("timestamp_granularities");
+  } else if (model.token_embeddings) {
+    supported_params = {"input", "encoding_format"};
   } else if (model.embedding) {
     supported_params = {
         "encoding_format", "dimensions",           "inputs",           "normalize",      "truncate",
@@ -739,9 +742,11 @@ std::string ModelJson(const ModelInfo& model, std::int64_t created) {
   }
   if (model.embedding) {
     endpoints.push_back("/v1/embeddings");
-    endpoints.push_back("/api/embed");
-    endpoints.push_back("/embed");
-    endpoints.push_back("/v2/embed");
+    if (!model.token_embeddings) {
+      endpoints.emplace_back("/api/embed");
+      endpoints.emplace_back("/embed");
+      endpoints.emplace_back("/v2/embed");
+    }
   }
   if (model.rerank) {
     endpoints.insert(endpoints.end(), {"/v1/rerank", "/v2/rerank", "/rerank"});
@@ -952,9 +957,9 @@ std::string OllamaTagsJson(const std::vector<ModelInfo>& models, std::int64_t cr
                            const std::map<std::string, std::int64_t>* expiry) {
   const std::string modified_at = FormatRfc3339(created);
   std::string items;
-  for (std::size_t i = 0; i < models.size(); ++i) {
-    if (i != 0) items += ',';
-    const ModelInfo& m = models[i];
+  for (const ModelInfo& m : models) {
+    if (m.token_embeddings) continue;
+    if (!items.empty()) items += ',';
     const std::string families =
         m.architecture.empty() ? std::string("[]") : ("[" + Quoted(m.architecture) + "]");
     items += std::format(
@@ -986,8 +991,8 @@ std::string OllamaShowJson(const ModelInfo& model) {
     if (model.vision) caps.push_back("vision");
     if (model.thinking) caps.push_back("thinking");
   }
-  if (model.embedding) {
-    caps.push_back("embedding");
+  if (model.embedding && !model.token_embeddings) {
+    caps.emplace_back("embedding");
   }
   std::string info = "{";
   bool first = true;
@@ -1364,7 +1369,7 @@ std::expected<std::string, Error> ClientConfigJson(std::string_view client,
       };
       wire(m.speech, speech, "tts");
       wire(m.transcription, transcription, "stt");
-      wire(m.embedding, embedding, "embeddings");
+      wire(m.embedding && !m.token_embeddings, embedding, "embeddings");
       wire(m.rerank, rerank, "rerank");
     }
     if (client == "pi") {

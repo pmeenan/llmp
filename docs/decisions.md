@@ -9936,6 +9936,10 @@ selected compatibility contract.
   waits, cancellation and bounded progress events are confirmed for cluster
   sharing within the single-owner workload.
 - Embeddings are confirmed later scope with a validated embedding model.
+  M4.1 F3 (2026-12-25) extends OpenAI `input` with one-key `text`, `image_url`
+  or `file_id` objects, preserving item order. Image inputs require a verified
+  vision embedding model. Late interaction uses one matrix per input, with
+  each normalized token vector in a separate row of the float response.
   Batch/background inference is deferred until a concrete workload justifies
   its scheduling and storage requirements. Background priority for ordinary
   requests does not imply durable background jobs.
