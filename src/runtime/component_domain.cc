@@ -100,11 +100,9 @@ std::expected<std::vector<planner::StepShape>, std::string> ComponentSetupShapes
   }();
   // AcceptsSinkhornCorridor fuses shifted HC only at 33–288 total rows.
   // Outside that range the full chunk already measures the decomposed plan.
-  constexpr std::uint32_t kShortRows = 32;
-  constexpr std::uint32_t kLastFusedRows = 288;
-  const auto short_widths = shifted_hc && chunk > kShortRows && chunk <= kLastFusedRows
-                                ? std::clamp(frontier, 1U, kShortRows)
-                                : 0U;
+  constexpr auto kShortRows = ir::kShiftedHcMinRows - 1U;
+  const auto short_widths =
+      shifted_hc && ir::ShiftedHcCorridorRows(chunk) ? std::clamp(frontier, 1U, kShortRows) : 0U;
   std::size_t capacity =
       (frontier > 1U ? std::size_t{2} * (frontier - 1U) : 0U) + 8 + 2U * short_widths +
       (4U * verify_buckets) + (injected_prompts ? 4U : 0U) +

@@ -572,7 +572,8 @@ __global__ void __launch_bounds__(kNvPipeThreads, 2) Nvfp4GroupedPipeKernel(cons
         continue;
     } else if (w.k != w_fmt.k || w.rows != w_fmt.rows)
       continue;
-    const float up_sc = (kEpilogue == Nvfp4Epilogue::kRelu2 && a.up_scale != nullptr)
+    const float gate_sc = kGlu && a.gate_scale ? __ldg(a.gate_scale + e) : 1.0f;
+    const float up_sc = ((kGlu || kEpilogue == Nvfp4Epilogue::kRelu2) && a.up_scale != nullptr)
                             ? __ldg(a.up_scale + e)
                             : 1.0f;
 
@@ -830,7 +831,8 @@ __global__ void __launch_bounds__(kNvPipeThreads, 2) Nvfp4GroupedPipeKernel(cons
       for (int mt = 0; mt < kMt; ++mt) {
         const auto value = [&](int i) {
           if constexpr (kGlu) {
-            const float gate = c[mt][nt][i], up = c[mt][nt + 1][i];
+            const float gate = c[mt][nt][i] * gate_sc;
+            const float up = c[mt][nt + 1][i] * up_sc;
             // The routed clamp kernel uses the same fast SiLU as plain
             // GGML SwiGLU after the two asymmetric clamps.
             if (a.glu == 3U)

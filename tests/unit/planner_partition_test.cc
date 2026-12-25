@@ -574,6 +574,12 @@ void Equivalent(const ir::Graph& graph, const Leaves& leaves, const Assignment& 
     auto e = ref::Executor::Create(d.graph);
     ASSERT_TRUE(e.has_value()) << "device " << d.device << ": " << e.error().detail;
     for (const LeafBinding& lb : d.leaves) {
+      const auto& local = d.graph.tensor(lb.local);
+      if (local.role == ir::Role::kWeight && lb.slice.parts > 1 &&
+          local.ne(lb.slice.dim) != graph.tensor(lb.source).ne(lb.slice.dim)) {
+        EXPECT_EQ(local.weight_parts, lb.slice.parts);
+        EXPECT_EQ(local.weight_axis, lb.slice.dim);
+      }
       Bind(*e, lb.local, leaves, lb.source, graph.tensor(lb.source).shape(), lb.slice);
     }
     for (const ConstantValues& c : d.constants) {

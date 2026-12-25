@@ -132,6 +132,9 @@ struct TensorDesc {
   // NOLINTEND(readability-redundant-member-init)
   // The owner segment whose rows it holds, or kJoinedSegment.
   std::uint8_t segment = kJoinedSegment;
+  // Equal TP slices of a weight retain their source geometry for evidence checks.
+  std::uint32_t weight_parts = 1;
+  std::uint8_t weight_axis = 0;
   std::uint32_t name = kNoName;  // Graph::name()
 
   const format::Shape& shape() const { return format.shape; }

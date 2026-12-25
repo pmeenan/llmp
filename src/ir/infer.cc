@@ -1858,7 +1858,8 @@ static_assert(offsetof(GluParams, swapped) == 1 && offsetof(GluParams, arithmeti
               offsetof(GluParams, reserved) == 3 && offsetof(MoeExpertsParams, glu) == 0 &&
               offsetof(MoeExpertsParams, scale_input) == 16 &&
               offsetof(MoeExpertsParams, ungated_relu2) == 17 &&
-              offsetof(MoeExpertsParams, reserved) == 18);
+              offsetof(MoeExpertsParams, stacked_gate_up) == 18 &&
+              offsetof(MoeExpertsParams, expert_scales) == 19);
 static_assert(offsetof(RouteParams, normalize) == 1 && offsetof(RouteParams, n_group) == 2 &&
               offsetof(RouteParams, topk_group) == 3);
 static_assert(offsetof(AttnParams, sinks) == 16 && offsetof(AttnParams, sparse_any) == 18 &&
@@ -2263,14 +2264,23 @@ Checked ValidateMoeExperts(const Ctx& c) {
 Checked ValidateMatMulIdGlu(const Ctx& c) {
   LLMP_TRY(Bool(c, 1));
   LLMP_TRY(Zero(c, 3, 1));
+  LLMP_TRY(Bool(c, 18));
+  LLMP_TRY(Bool(c, 19));
   const auto p = c.params<MoeExpertsParams>();
+  // Cached decomposition uses independent stand-ins for the two operands.
+  // Check their identity here, on the original graph.
+  if (p.stacked_gate_up && c.id(0) != c.id(1))
+    return Fail(GraphError::kParams, c, "a stacked GLU must use the same expert weight twice");
+  if ((p.stacked_gate_up || p.expert_scales) && p.glu.kind != GluKind::kSwiGlu &&
+      p.glu.kind != GluKind::kSwiGluClamp)
+    return Fail(GraphError::kParams, c, "stacked and scaled expert products require SwiGLU");
   if (p.glu.arithmetic != ProductArithmetic::kImplementation &&
       p.glu.arithmetic != ProductArithmetic::kBlock32Q8SumF32 &&
       p.glu.arithmetic != ProductArithmetic::kBf16F32) {
     return Fail(GraphError::kParams, c,
                 "mul_mat_id_glu arithmetic must be implementation, block32_q8_sum_f32 or bf16_f32");
   }
-  return Zero(c, 16, 4);
+  return Zero(c, 16, 2);
 }
 Checked ValidateRoutedExperts(const Ctx& c) {
   LLMP_TRY(Bool(c, 1));

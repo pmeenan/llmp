@@ -1720,7 +1720,9 @@ bool AcceptsMulMatIdVecQGlu(const ex::CapabilityQuery& q) {
   if (!Built(q) || q.arch <= 60 || q.rows < 1 || q.rows > 8 || !Routed(q) || !MmvqRowFootprintOk(q))
     return false;
   const auto p = ParamsOf<ir::MoeExpertsParams>(q);
-  if (!p || p->glu.swapped || p->scale_input || !std::isfinite(p->glu.limit)) return false;
+  if (!p || p->glu.swapped || p->scale_input || p->stacked_gate_up || p->expert_scales ||
+      !std::isfinite(p->glu.limit))
+    return false;
   const bool glu_ok =
       ((p->glu.kind == ir::GluKind::kSwiGlu || p->glu.kind == ir::GluKind::kGeGluTanh) &&
        p->glu.limit == 0.0F) ||
@@ -4466,7 +4468,7 @@ bool AcceptsSinkhornCorridor(const ex::CapabilityQuery& q) {
     // The shifted kernel loses to the vector path through 32 rows.
     // Its next wave at 289 rows breaks the continuous winning range
     // (docs/experiments/w7d2-kernels.md).
-    if (shifted && (tokens <= 32 || tokens > 288)) return false;
+    if (shifted && !ir::ShiftedHcCorridorRows(tokens)) return false;
     if (shifted &&
         (p->dual_normed || f16_normed || weights->encoding != Encoding::kF32 ||
          !ShapedOperand(q, 5, {layout->streams, tokens, 1, 1}) ||
@@ -7219,7 +7221,7 @@ bool VecQGluFormula(const ex::CapabilityQuery& q) {
     glu = ParamsOf<ir::GluParams>(q);
   } else if (q.op == ir::Fused(FusedKind::kMatMulIdGlu)) {
     const auto p = ParamsOf<ir::MoeExpertsParams>(q);
-    if (p) glu = p->glu;
+    if (p && !p->stacked_gate_up && !p->expert_scales) glu = p->glu;
   } else {
     return true;
   }
@@ -8537,7 +8539,8 @@ ir::ProductArithmetic Q8RoutedProductArithmetic(const ex::CapabilityQuery& q) {
     return unknown;
   if (glu) {
     const auto params = ParamsOf<ir::MoeExpertsParams>(q);
-    if (!params || params->glu.swapped || params->scale_input || !std::isfinite(params->glu.limit))
+    if (!params || params->stacked_gate_up || params->expert_scales || params->glu.swapped ||
+        params->scale_input || !std::isfinite(params->glu.limit))
       return unknown;
     const bool glu_ok =
         ((params->glu.kind == ir::GluKind::kSwiGlu ||

@@ -497,7 +497,9 @@ LLMP_FUSED(kMoeExperts, "moe_experts", sizeof(MoeExpertsParams), 5, 10, InferFus
            ValidateMoeExperts, kFixed, kWhole, true, DecomposeMoeExperts, kDecomposition, 0, -1, -1)
 // (gate [W, F, E], up [W, F, E], x [W, T], ids [U, T], gate_bias? [F, E],
 // up_bias? [F, E]): MoeExpertsParams: glu(gate[ids] · x + gate_bias[ids],
-// up[ids] · x + up_bias[ids]), [F, U, T].
+// up[ids] · x + up_bias[ids]), [F, U, T]. With stacked_gate_up the
+// weights are the same [W, 2F, E] tensor. With expert_scales the last
+// two operands multiply each expert's products before activation.
 LLMP_FUSED(kMatMulIdGlu, "mul_mat_id_glu", sizeof(MoeExpertsParams), 4, 6, InferFused,
            ValidateMatMulIdGlu, kFixed, kWhole, true, DecomposeMatMulIdGlu, kDecomposition, 0, -1,
            -1)

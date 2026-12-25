@@ -260,6 +260,7 @@ struct Args {
   // kGroupedGlu (NVFP4 ungated kRelu2): optional per-group F32 scalar scale
   // (length `experts_count`), applied after RowScale and before ReLU^2.
   const float* up_scale = nullptr;
+  const float* gate_scale = nullptr;
   // kGroupedCombine: initializes F32 y [outputs, y_rows] with optional
   // combine_shared * sigmoid(combine_shared_gate) (or zero via cudaMemsetAsync),
   // then each sorted pair m maps pair_out[m] -> slot = tok * combine_used + j,

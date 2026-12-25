@@ -918,12 +918,12 @@ std::optional<NumericalQualification> SelectionView::Qualification(
       node.key == ir::Fused(FusedKind::kMatMulAdd) ||
       node.key == ir::Fused(FusedKind::kMatMulIdAdd) || node.key == ir::Primitive(Op::kMatMul) ||
       node.key == ir::Primitive(Op::kMatMulId) || NumericalOperands(node) == 2;
-  const bool product_contract = (change == NumericalChange::kBlock32I16ProductInput ||
-                                 change == NumericalChange::kQ8VectorReduction ||
-                                 change == NumericalChange::kMxfp8ProductInput ||
-                                 change == NumericalChange::kTf32ProductInput ||
-                                 change == NumericalChange::kBf16VectorProductInput) &&
-                                product_node;
+  const bool input_only = change == NumericalChange::kBlock32I16ProductInput ||
+                          change == NumericalChange::kMxfp8ProductInput ||
+                          change == NumericalChange::kTf32ProductInput ||
+                          change == NumericalChange::kBf16VectorProductInput;
+  const bool product_contract =
+      product_node && (input_only || change == NumericalChange::kQ8VectorReduction);
   const std::uint8_t resolved_operand =
       (node.key == ir::Fused(FusedKind::kSinkhornHcPostPre) && weight_operand == 0)
           ? 4
@@ -965,19 +965,31 @@ std::optional<NumericalQualification> SelectionView::Qualification(
           (entry.weight_role != UINT16_MAX && weight->reference.role != entry.weight_role))
         continue;
     }
+    auto projected = entry;
+    if (product_node && weight && entry.weight_role != UINT16_MAX && entry.exact_dimensions &&
+        entry.project_weight_shards && !entry.exact_shape) {
+      const auto& leaf = graph.tensor(weight->leaf);
+      if (leaf.weight_parts > 1 && leaf.weight_axis < 2) {
+        // K shards produce partial sums. Only input rounding is qualified
+        // before the reduction, never rounding a shard's result.
+        if (leaf.weight_axis == 0 && !input_only) continue;
+        auto& extent = leaf.weight_axis == 0 ? projected.max_k : projected.max_n;
+        if (extent % leaf.weight_parts != 0) continue;
+        extent /= leaf.weight_parts;
+      }
+    }
     if (!viewed_weight) {
       if ((entry.exact_shape || entry.exact_dimensions)
-              ? (shape.k != entry.max_k || shape.n != entry.max_n)
-              : (shape.k > entry.max_k || shape.n > entry.max_n))
+              ? (shape.k != projected.max_k || shape.n != projected.max_n)
+              : (shape.k > projected.max_k || shape.n > projected.max_n))
         continue;
-      return entry;
+      return projected;
     }
     if (entry.weight_role == UINT16_MAX || (!entry.exact_shape && !entry.exact_dimensions) ||
         !grouped || grouped->leaf != weight->leaf)
       continue;
     const auto& original = graph.tensor(grouped->leaf);
-    if (original.ne(0) != entry.max_k || original.ne(1) != entry.max_n) continue;
-    auto projected = entry;
+    if (original.ne(0) != projected.max_k || original.ne(1) != projected.max_n) continue;
     projected.max_k = graph.tensor(grouped->weight).ne(0);
     projected.max_n = graph.tensor(grouped->weight).ne(1);
     return projected;

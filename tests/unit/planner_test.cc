@@ -959,6 +959,89 @@ TEST(PlannerPolicyTest, NumericalQualificationsBindOnlyTheActiveNonzeroIdentityA
   EXPECT_NE(Digest(qualified), key);
 }
 
+TEST(PlannerPolicyTest, ExactRoleEvidenceProjectsOnlyAlongThePartitionedProductAxis) {
+  const auto source = base::Sha256{}.Update("receipts").Finish();
+  const auto semantic = base::Sha256{}.Update("spec").Finish();
+  const auto registry = Registry();
+  for (bool routed : {false, true}) {
+    for (const auto change :
+         {NumericalChange::kBf16ProductInputAndResult, NumericalChange::kMxfp8ProductInput}) {
+      const NumericalQualification grant{
+          .change = change,
+          .evidence = base::Sha256{}.Update("evidence").Finish(),
+          .source = source,
+          .semantic = semantic,
+          .stage = 0,
+          .component = 3,
+          .anchor = ir::Primitive(routed ? Op::kMatMulId : Op::kMatMul),
+          .arch = kDevice.arch,
+          .min_rows = 1,
+          .max_rows = 64,
+          .max_k = 256,
+          .max_n = 256,
+          .exact_dimensions = true,
+          .project_weight_shards = true,
+          .weight_role = 0};
+      const auto facts = NumericalQualifications::Bind(std::array{grant}, source, semantic);
+      ASSERT_TRUE(facts) << facts.error();
+      Policy policy{.numerical = *facts, .active_stage = 0};
+      for (const auto axis : {0U, 1U}) {
+        for (const auto parts : {1U, 2U, 4U}) {
+          ir::Builder builder;
+          builder.SetComponent(3);
+          const auto k = axis == 0 ? 128U : 256U;
+          const auto n = axis == 0 ? 256U : 128U;
+          ir::TensorDesc w{.role = ir::Role::kWeight,
+                           .format = {.encoding = Encoding::kNvfp4,
+                                      .layout = Layout::kSplit,
+                                      .stacked = 1,
+                                      .shape = ir::ShapeOf({k, n, routed ? 4U : 1U})},
+                           .binding = ir::WeightRef{.component = 3, .expert_array = routed},
+                           .weight_parts = parts,
+                           .weight_axis = static_cast<std::uint8_t>(axis)};
+          if (!routed) {
+            w.format = Q8(k, n);
+            w.nb = ir::NaturalStrides(w.format);
+          }
+          const auto weight = builder.Emit(ir::Primitive(Op::kWeight), {}, {}, std::span(&w, 1))[0];
+          const auto input = builder.Input(F32({k, 32}));
+          const auto output =
+              routed
+                  ? builder.MatMulId(weight, builder.Reshape(input, ir::ShapeOf({k, 1, 32})),
+                                     builder.Input(ir::Dense(Encoding::kI32, ir::ShapeOf({2, 32}))))
+                  : builder.MatMul(weight, input);
+          builder.Output(output);
+          TensorId grouped{};
+          if (!routed) {
+            const auto view = builder.Reshape(weight, ir::ShapeOf({k, n / 2, 2}));
+            const auto x = builder.Input(F32({k, 2, 32}));
+            grouped = builder.MatMul(view, builder.Permute(x, {0, 2, 1, 3}));
+            builder.Output(
+                builder.Cont(builder.Permute(grouped, {0, 2, 1, 3}), ir::ShapeOf({n, 32})));
+          }
+          const auto graph = Finish(builder);
+          const SelectionView view(registry, kDevice, policy, false, false);
+          const auto q =
+              view.Qualification(grant.change, graph, graph.node(graph.producer(output)));
+          const bool qualifies =
+              parts == 2 && (axis == 1 || change == NumericalChange::kMxfp8ProductInput);
+          ASSERT_EQ(q.has_value(), qualifies);
+          if (!routed) {
+            const auto viewed =
+                view.Qualification(grant.change, graph, graph.node(graph.producer(grouped)));
+            ASSERT_EQ(viewed.has_value(), qualifies);
+            if (viewed) EXPECT_EQ(viewed->max_n, n / 2);
+          }
+          if (q) {
+            EXPECT_EQ(q->max_k, k);
+            EXPECT_EQ(q->max_n, n);
+          }
+        }
+      }
+    }
+  }
+}
+
 // A block drafter's injection runs in its target's steps: a product of the
 // drafter stage's weight is qualified by that stage's own facts
 // (Policy::injected_numerical) and never by the active stage's, and the
@@ -1736,29 +1819,31 @@ TEST(PlannerPatternTest, Dsv4HcPostPreservesBothOutputsAcrossComponentBoundaries
   const auto registry = Registry(std::move(implementations));
   const Policy policy{};
   const SelectionView selection(registry, kDevice, policy, false, false);
-  for (int mutation = 0; mutation <= 9; ++mutation) {
+  for (int example = 0; example < 12; ++example) {
+    const int mutation = example < 10 ? example : 0;
+    const auto rows = example == 10 ? 1U : (example == 11 ? 1024U : 3U);
     SCOPED_TRACE(mutation);
     ir::Builder b;
     b.SetComponent(1);
     b.SetOwner(0);
     const auto input = [&](int strided, std::uint64_t width, std::uint64_t inner) {
-      const auto root = b.Input(F32({width * (mutation == strided ? 2U : 1U), inner, 3}));
+      const auto root = b.Input(F32({width * (mutation == strided ? 2U : 1U), inner, rows}));
       return mutation == strided
-                 ? b.View(root, ir::ShapeOf({width, inner, 3}), b.tensor(root).nb, 0)
+                 ? b.View(root, ir::ShapeOf({width, inner, rows}), b.tensor(root).nb, 0)
                  : root;
     };
     const TensorId x = input(6, 8, 4);
-    const TensorId y = b.Reshape(b.Input(F32({mutation == 7 ? 16U : 8U, 3})),
-                                 ir::ShapeOf({mutation == 7 ? 16U : 8U, 3}));
-    const TensorId yy = mutation == 7 ? b.View(y, ir::ShapeOf({8, 3}), b.tensor(y).nb, 0) : y;
-    const TensorId p_root = b.Input(F32({mutation == 8 ? 8U : 4U, 3}));
+    const TensorId y = b.Reshape(b.Input(F32({mutation == 7 ? 16U : 8U, rows})),
+                                 ir::ShapeOf({mutation == 7 ? 16U : 8U, rows}));
+    const TensorId yy = mutation == 7 ? b.View(y, ir::ShapeOf({8, rows}), b.tensor(y).nb, 0) : y;
+    const TensorId p_root = b.Input(F32({mutation == 8 ? 8U : 4U, rows}));
     const TensorId p =
-        mutation == 8 ? b.View(p_root, ir::ShapeOf({4, 3}), b.tensor(p_root).nb, 0) : p_root;
+        mutation == 8 ? b.View(p_root, ir::ShapeOf({4, rows}), b.tensor(p_root).nb, 0) : p_root;
     const TensorId c = mutation == 1 ? TensorId{} : input(9, 4, 4);
     const TensorId post = b.HcPost(yy, x, p, c, {.streams = 4});
     b.SetComponent(2);
     if (mutation == 2) b.SetJoined();
-    const TensorId flat = mutation == 3 ? post : b.Reshape(post, ir::ShapeOf({32, 3}));
+    const TensorId flat = mutation == 3 ? post : b.Reshape(post, ir::ShapeOf({32, rows}));
     if (mutation == 4) b.Keep(flat);
     if (mutation == 5) b.SetComponent(3);
     const TensorId norm = b.RmsNorm(flat, 1e-6F);
@@ -10085,6 +10170,62 @@ TEST(PlannerPatternCoverageTest, SharedI16RequiresMultipleUnwrittenIndividuallyS
 // Q35FUSE: grouped_glu takes a routed gate and up of one reshaped F32 input
 // and the same IDs, read only by their GLU, where a mul_mat_id_glu
 // candidate takes the rows; otherwise every node keeps its own.
+void CheckGroupedGluExpertScales(bool canonical) {
+  auto implementations = Everything();
+  implementations.push_back(Fake("t.grouped", Any(ir::Fused(FusedKind::kMatMulIdGlu))));
+  const auto registry = Registry(std::move(implementations));
+  for (bool stacked : {false, true}) {
+    SCOPED_TRACE(stacked);
+    ir::Builder b;
+    b.SetOwner(0);
+    const auto x = b.Input(F32({256, 64}));
+    const auto ids = b.Input(ir::Dense(Encoding::kI32, ir::ShapeOf({2, 64})));
+    const auto in = b.Reshape(x, ir::ShapeOf({256, 1, 64}));
+    const format::TensorFormat f{.encoding = Encoding::kNvfp4,
+                                 .layout = Layout::kSplit,
+                                 .stacked = 1,
+                                 .shape = ir::ShapeOf({256, stacked ? 256U : 128U, 4})};
+    const auto product = b.MatMulId(b.Weight(f, W(0)), in, ids);
+    const auto nb = b.tensor(product).nb;
+    const auto half = ir::ShapeOf({128, 2, 64});
+    const auto gate = stacked ? b.View(product, half, nb, 0) : product;
+    const auto up =
+        stacked ? b.View(product, half, nb, 128 * nb[0]) : b.MatMulId(b.Weight(f, W(1)), in, ids);
+    const auto scale = [&](TensorId y) {
+      auto sc =
+          b.Reshape(b.Input(F32({4})), canonical ? ir::ShapeOf({1, 4, 1}) : ir::ShapeOf({1, 1, 4}));
+      return b.Mul(y, b.GetRows(b.Repeat(sc, ir::ShapeOf({1, 4, 64})), ids));
+    };
+    const auto g = scale(gate);
+    const auto u = scale(up);
+    b.Output(b.Glu(g, u, {.kind = ir::GluKind::kSwiGluClamp, .limit = 7.0F}));
+    Policy policy;
+    policy.enabled = {"grouped_glu"};
+    const auto graph = Finish(b);
+    const auto result =
+        ApplyPatterns(graph, SelectionView(registry, kDevice, policy, false, false), nullptr);
+    ASSERT_TRUE(result) << result.error().detail;
+    ASSERT_TRUE(result->dropped.empty()) << result->dropped.front().detail;
+    const auto& fused = result->graph.node(result->graph.producer(result->graph.outputs()[0]));
+    if (!canonical) {
+      EXPECT_EQ(fused.key, ir::Primitive(Op::kGlu));
+      continue;
+    }
+    ASSERT_EQ(fused.key, ir::Fused(FusedKind::kMatMulIdGlu));
+    EXPECT_EQ(fused.nsrc, 6);
+    EXPECT_EQ(fused.Params<ir::MoeExpertsParams>().stacked_gate_up, stacked);
+    EXPECT_TRUE(fused.Params<ir::MoeExpertsParams>().expert_scales);
+  }
+}
+
+TEST(PlannerPatternCoverageTest, GroupedGluFoldsStackedAndSeparateExpertScales) {
+  CheckGroupedGluExpertScales(true);
+}
+
+TEST(PlannerPatternCoverageTest, GroupedGluRejectsTokenIndexedScales) {
+  CheckGroupedGluExpertScales(false);
+}
+
 TEST(PlannerPatternCoverageTest, GroupedGluTakesOnlyBothRoutedProductsOfOneInput) {
   auto fused = Any(ir::Fused(FusedKind::kMatMulIdGlu));
   fused.shape.min_rows = 17;

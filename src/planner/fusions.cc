@@ -6582,13 +6582,47 @@ std::optional<Match> GroupedGluMatch(const MatchContext& c, NodeId anchor) {
   }
   if (!Is(c, anchor, Op::kGlu)) return std::nullopt;
   if (gl.nsrc != 2 || !gl.src[1].valid()) return std::nullopt;
-  const NodeId pg = Made(c, gl.src[0]);
-  const NodeId pu = Made(c, gl.src[1]);
+  const auto mg = Made(c, gl.src[0]), mu = Made(c, gl.src[1]);
+  const bool scaled = Is(c, mg, Op::kMul) && Is(c, mu, Op::kMul);
+  const auto vg = scaled ? Made(c, c.node(mg).src[0]) : mg;
+  const auto vu = scaled ? Made(c, c.node(mu).src[0]) : mu;
+  const bool stacked = Is(c, vg, Op::kView) && Is(c, vu, Op::kView);
+  const auto pg = stacked ? Made(c, c.node(vg).src[0]) : vg;
+  const auto pu = stacked ? Made(c, c.node(vu).src[0]) : vu;
   if (!Is(c, pg, Op::kMatMulId) || !Is(c, pu, Op::kMatMulId) || c.taken(pg) || c.taken(pu) ||
       Only(c, gl.src[0]) != anchor || Only(c, gl.src[1]) != anchor)
     return std::nullopt;
   const ir::Node& gn = c.node(pg);
   const ir::Node& un = c.node(pu);
+  if ((stacked || scaled) && c.tensor(gn.src[0]).format.encoding != Encoding::kNvfp4)
+    return std::nullopt;
+  const auto hidden = c.tensor(gl.out[0]).ne(0);
+  if (stacked) {
+    if (pg != pu) return std::nullopt;
+    const auto& pair = c.tensor(gn.out[0]);
+    const auto half = [&](NodeId view, std::uint64_t offset) {
+      const auto& v = c.tensor(c.node(view).out[0]);
+      return v.view_offset == offset && v.ne(0) == hidden && v.ne(1) == pair.ne(1) &&
+             v.ne(2) == pair.ne(2) && v.ne(3) == 1 && v.nb[0] == pair.nb[0] &&
+             v.nb[1] == pair.nb[1] && v.nb[2] == pair.nb[2];
+    };
+    if (pair.ne(0) != 2 * hidden || !half(vg, 0) || !half(vu, hidden * pair.nb[0]))
+      return std::nullopt;
+  }
+  std::optional<Gathered> gg, gu;
+  if (scaled) {
+    gg = GatheredAt(c, c.node(mg).src[1], gn.src[2]);
+    gu = GatheredAt(c, c.node(mu).src[1], gn.src[2]);
+    const auto canonical = [&](const Gathered& gather) {
+      const auto experts = c.tensor(gn.src[0]).ne(2);
+      const auto& rs = c.tensor(c.node(gather.rs).out[0]);
+      const auto& rp = c.tensor(c.node(gather.rp).out[0]);
+      return rs.ne(0) == 1 && rs.ne(1) == experts && rs.ne(2) == 1 && rs.ne(3) == 1 &&
+             rp.ne(0) == 1 && rp.ne(1) == experts && rp.ne(2) == c.tensor(gn.src[2]).ne(1) &&
+             rp.ne(3) == 1;
+    };
+    if (!gg || !gu || !canonical(*gg) || !canonical(*gu)) return std::nullopt;
+  }
   if (!default_product(gn) || !default_product(un)) return std::nullopt;
   // A measured incumbent keeps its products (as vecq_glu's routed form).
   if (RoutedMeasuredIncumbent(c, gn) || RoutedMeasuredIncumbent(c, un)) return std::nullopt;
@@ -6599,17 +6633,28 @@ std::optional<Match> GroupedGluMatch(const MatchContext& c, NodeId anchor) {
   if (!Is(c, reshape, Op::kReshape) || c.taken(reshape)) return std::nullopt;
   const TensorId x = c.node(reshape).src[0];
   const ir::TensorDesc& xd = c.tensor(x);
-  if (xd.format.encoding != Encoding::kF32 || xd.ne(2) != 1 || xd.ne(3) != 1) return std::nullopt;
+  if ((xd.format.encoding != Encoding::kF32 && xd.format.encoding != Encoding::kBF16) ||
+      xd.ne(2) != 1 || xd.ne(3) != 1)
+    return std::nullopt;
   for (const NodeId rd : c.readers(c.node(reshape).out[0]))
     if (rd != pg && rd != pu) return std::nullopt;
   Building b(c);
-  if (!b.Add({pg, pu, anchor}) || !b.Add(reshape)) return std::nullopt;
+  const auto add = [&](Building& match) {
+    return match.Add({pg, pu, anchor, reshape}) && (!stacked || match.Add({vg, vu})) &&
+           (!scaled || match.Add({mg, mu, gg->rs, gg->rp, gg->gr, gu->rs, gu->rp, gu->gr}));
+  };
+  if (!add(b)) return std::nullopt;
   const std::array<TensorId, 1> outs = {gl.out[0]};
   if (!b.Closed(outs)) return std::nullopt;
-  const ir::MoeExpertsParams params{
-      .glu = gl.Params<ir::GluParams>(),
-      .hidden = static_cast<std::uint32_t>(c.tensor(gn.out[0]).ne(0))};
-  const std::array<TensorId, 4> s = {gn.src[0], un.src[0], x, gn.src[2]};
+  const ir::MoeExpertsParams params{.glu = gl.Params<ir::GluParams>(),
+                                    .hidden = static_cast<std::uint32_t>(hidden),
+                                    .stacked_gate_up = stacked,
+                                    .expert_scales = scaled};
+  std::vector<TensorId> s = {gn.src[0], un.src[0], x, gn.src[2]};
+  if (scaled) {
+    s.push_back(gg->scale);
+    s.push_back(gu->scale);
+  }
   const auto sd = Descs(c, s);
   const std::array<const ir::TensorDesc*, 1> o = {&c.tensor(outs[0])};
   // Q35-MLX-PF3: if the GLU's only reader is a MatMulId (down) whose incumbent
@@ -6632,15 +6677,15 @@ std::optional<Match> GroupedGluMatch(const MatchContext& c, NodeId anchor) {
           Has(c, Prim(Op::kMatMulId), d_sd, d_o, dn.params)) {
         Building bd(c);
         const std::array<TensorId, 1> d_outs = {dn.out[0]};
-        if (bd.Add({pg, pu, anchor, reshape, *down_opt}) && bd.Closed(d_outs)) {
+        if (add(bd) && bd.Add(*down_opt) && bd.Closed(d_outs)) {
           const NodeId down_id = *down_opt;
           auto emit_bf16 = [anchor, down_id, s, params, y_bf16](RewriteContext& r, int id) {
             const ir::Graph& g = r.original();
             ir::Builder& bl = r.builder();
             if (id == 0) {
               ContextOf(r, g.node(anchor));
-              const std::array<TensorId, 4> src = {r.Map(s[0]), r.Map(s[1]), r.Map(s[2]),
-                                                   r.Map(s[3])};
+              std::vector<TensorId> src;
+              for (auto id_src : s) src.push_back(r.Map(id_src));
               const std::array<ir::TensorDesc, 1> req = {y_bf16};
               r.local().assign(
                   1, bl.Emit(ir::Fused(FusedKind::kMatMulIdGlu), ir::ToBytes(params), src, req)[0]);
@@ -6661,7 +6706,8 @@ std::optional<Match> GroupedGluMatch(const MatchContext& c, NodeId anchor) {
   auto emit = [=](RewriteContext& r, int) {
     const ir::Graph& g = r.original();
     ContextOf(r, g.node(anchor));
-    const std::array<TensorId, 4> src = {r.Map(s[0]), r.Map(s[1]), r.Map(s[2]), r.Map(s[3])};
+    std::vector<TensorId> src;
+    for (auto id_src : s) src.push_back(r.Map(id_src));
     r.Set(g.node(anchor).out[0], r.builder().Fused(FusedKind::kMatMulIdGlu, src, params)[0]);
   };
   return b.Finish({{anchor, 0}}, std::move(emit));

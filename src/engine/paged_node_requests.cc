@@ -27,7 +27,7 @@ PagedNode::OpenRequest::~OpenRequest() {
 
 Status PagedNode::Job(const catalog::Closure& closure, sc::DeviceJob job, std::string_view what,
                       std::uint32_t stream, const std::function<void()>& meanwhile,
-                      JobReport* report, bool overlap_submission) {
+                      JobReport* report, const std::function<void()>& lower) {
   if (report) *report = {};
   if (supplemental_) return Error("a supplemental operation has not proven retirement");
   if (job_active_) return Error("a device job cannot recursively dispatch another job");
@@ -49,8 +49,7 @@ Status PagedNode::Job(const catalog::Closure& closure, sc::DeviceJob job, std::s
     ~ActiveJob() { active = false; }
   } active{job_active_};
   if (const auto open = requests_.find(stream); open != requests_.end()) {
-    return Step(stream, *open->second, closure, std::move(job), what, meanwhile, report,
-                overlap_submission);
+    return Step(stream, *open->second, closure, std::move(job), what, meanwhile, report, lower);
   }
   // A fence over nothing (TearDown's) pages nothing in.
   if (auto files = closure.extents.empty() ? Status{} : SyncWeightFiles(); !files) {
@@ -63,9 +62,10 @@ Status PagedNode::Job(const catalog::Closure& closure, sc::DeviceJob job, std::s
       std::make_unique<RunProgram>(done, closure, Timed(std::move(job), stream, timing), stream);
   Status posted;
   if (report) report->retirement = JobReport::Retirement::kUnproven;
-  if (meanwhile && threaded()) {
+  if ((meanwhile || lower) && threaded()) {
     const auto request = Submit(std::move(program));
-    meanwhile();
+    if (meanwhile) meanwhile();
+    if (lower) lower();
     posted = Await(done, what, request);
   } else {
     posted = Post(std::move(program), done, what);
@@ -1146,7 +1146,7 @@ Status PagedNode::ApplyRequestReplacement(OpenRequest& open, catalog::Closure& n
 Status PagedNode::Step(std::uint32_t stream, OpenRequest& open, const catalog::Closure& closure,
                        sc::DeviceJob job, std::string_view what,
                        const std::function<void()>& meanwhile, JobReport* report,
-                       bool overlap_submission) {
+                       const std::function<void()>& lower) {
   // Admission refusal is independent of draining a request at its end. Keep
   // the complete request/lease owner when its original work is unproven.
   if (open.loading_channel != nullptr) {
@@ -1184,16 +1184,22 @@ Status PagedNode::Step(std::uint32_t stream, OpenRequest& open, const catalog::C
     // Launch contexts belong to the driver. Only independent, prepaid host
     // lowering may overlap submission. Join even on a failed launch before
     // the caller can inspect the future or release its frame.
-    if (overlap_submission && meanwhile && threaded() && !step_overlap_ &&
-        overlap_fences_.empty()) {
+    if (lower && threaded() && !step_overlap_ && overlap_fences_.empty()) {
       ++submission_lookaheads_;
-      std::jthread compiler([driver = std::this_thread::get_id(), &meanwhile] {
+      std::jthread compiler([driver = std::this_thread::get_id(), &lower] {
         compiler_driver_ = driver;
-        meanwhile();
+        lower();
       });
-      return DirectStep(stream, open, std::move(job), what, {}, report);
+      return DirectStep(stream, open, std::move(job), what, meanwhile, report);
     }
-    return DirectStep(stream, open, std::move(job), what, meanwhile, report);
+    if (!lower) return DirectStep(stream, open, std::move(job), what, meanwhile, report);
+    return DirectStep(
+        stream, open, std::move(job), what,
+        [&] {
+          if (meanwhile) meanwhile();
+          lower();
+        },
+        report);
   }
   Timing timing;
   open.channel.job = Timed(std::move(job), stream, timing);
@@ -1203,6 +1209,7 @@ Status PagedNode::Step(std::uint32_t stream, OpenRequest& open, const catalog::C
   const auto called = std::chrono::steady_clock::now();
   Signal(open.request);
   if (meanwhile && threaded()) meanwhile();
+  if (lower && threaded()) lower();
   // The step's result is the next step's input, and a sleeping thread
   // wakes slowly on the Spark (RE-017), so the driver waits as the
   // runtime's lanes do (docs/experiments/runtime-wake/): asleep through

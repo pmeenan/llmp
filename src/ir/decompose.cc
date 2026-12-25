@@ -2909,6 +2909,35 @@ Outputs DecomposeMatMulIdGlu(D& d, const ParamBytes& params) {
     const TensorId r = b.Unary(up, UnaryFn::kRelu);
     return One(b.Mul(r, r));
   }
+  if (p.stacked_gate_up || p.expert_scales) {
+    if (!d.check(p.glu.kind == GluKind::kSwiGlu || p.glu.kind == GluKind::kSwiGluClamp,
+                 GraphError::kParams, "stacked or scaled SwiGLU") ||
+        !d.check(d.s(4).valid() == p.expert_scales && d.s(5).valid() == p.expert_scales,
+                 GraphError::kParams, "both expert scales required"))
+      return {};
+    TensorId gate = b.MatMulId(d.s(0), x, d.s(3), mp);
+    TensorId up{};
+    if (p.stacked_gate_up) {
+      const auto f = std::uint64_t{p.hidden};
+      if (!b.ok() ||
+          !d.check(d.t(gate).ne(0) == 2 * f, GraphError::kShape, "one stacked gate and up weight"))
+        return {};
+      const auto pair = d.t(gate);
+      const auto shape = S(f, pair.ne(1), pair.ne(2));
+      up = b.View(gate, shape, pair.nb, f * pair.nb[0]);
+      gate = b.View(gate, shape, pair.nb, 0);
+    } else {
+      up = b.MatMulId(d.s(1), x, d.s(3), mp);
+    }
+    if (p.expert_scales) {
+      const auto scale = [&](TensorId sc) {
+        return ScaleRows(d, b.Reshape(d.Packed(sc), S(d.t(d.s(0)).ne(2))), d.s(3));
+      };
+      gate = b.Mul(gate, scale(d.s(4)));
+      up = b.Mul(up, scale(d.s(5)));
+    }
+    return One(b.Glu(gate, up, p.glu));
+  }
   TensorId gate = b.MatMulId(d.s(0), x, d.s(3), mp);
   if (d.s(4).valid()) {
     const std::array<TensorId, 3> bs{gate, d.s(4), d.s(3)};

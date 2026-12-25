@@ -937,7 +937,8 @@ std::expected<std::shared_ptr<const planner::NumericalQualifications>, std::stri
   std::ranges::sort(entries, {}, [](const auto& e) {
     return std::tuple(e.change, e.stage, e.component, e.anchor, e.min_rows, e.max_rows, e.max_k,
                       e.max_n, e.weight_role, !e.incumbent_recipe, e.evidence, e.arch,
-                      e.exact_shape, e.exact_dimensions, e.source, e.semantic);
+                      e.exact_shape, e.exact_dimensions, e.project_weight_shards, e.source,
+                      e.semantic);
   });
   const auto [first, last] = std::ranges::unique(entries);
   entries.erase(first, last);
@@ -1083,6 +1084,8 @@ AdmittedNumerics(const spec::ModelSpec& model, const spec::Source& source,
                         .max_k = k,
                         .max_n = n,
                         .exact_dimensions = true,
+                        .project_weight_shards = evidence.weight_shapes.empty() &&
+                                                 evidence.excluded_weight_shapes.empty(),
                         .incumbent_recipe = evidence.incumbent_recipe,
                         .weight_role = role});
                   };

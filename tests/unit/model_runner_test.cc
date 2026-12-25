@@ -1980,12 +1980,20 @@ TEST(DirectPipelinedModelRunnerTest, PipelinedGreedyDecodeWithPagedRowTableHitsA
   std::vector<std::int32_t> history{0, 1000, 2000, 3000, 4000};
   {
     const std::array<en::SegmentWork, 1> work{{{.tokens = history, .history = history}}};
+    std::array<std::optional<pl::StepShape>, 2> predictions{
+        Shape(pl::Phase::kPrefill, {Seg(0, 5, 3, 3)}),
+        Shape(pl::Phase::kPrefill, {Seg(0, 8, 2, 2)})};
+    auto ahead = runner->Predict(predictions, 2, false, false);
+    ASSERT_TRUE(ahead) << ahead.error();
+    const auto before = node.submission_lookaheads();
     auto pre = runner->RunStep({.shape = Shape(pl::Phase::kPrefill, {Seg(0, 0, 5, 5)}),
                                 .work = work,
                                 .step_bytes = {},
                                 .advance = true,
-                                .ahead = {}});
+                                .ahead = std::move(*ahead)});
     ASSERT_TRUE(pre.has_value()) << pre.error().what;
+    EXPECT_EQ(node.submission_lookaheads(), before + 1);
+    EXPECT_EQ(runner->lookahead_stats().built, 2U);
   }
 
   std::int32_t tok = 0;

@@ -469,6 +469,10 @@ base::Sha256Digest Graph::ComputeDigest() const {
       leaf.U64(b);
     }
     leaf.U8(t.segment);
+    if (t.weight_parts > 1) {
+      leaf.U32(t.weight_parts);
+      leaf.U8(t.weight_axis);
+    }
     // A plan constant's content digest, where it has one (its parameters
     // are otherwise zero, and then add nothing: the digests of graphs
     // without one are unchanged).

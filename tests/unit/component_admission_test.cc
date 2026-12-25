@@ -538,8 +538,11 @@ TEST(NumericalEvidenceScopeTest, SinkhornCarryCoversOnlyFloatingProjectionStorag
                                              .roles = {},
                                              .encodings = {}};
   const auto joins = [&](std::string_view role, fm::Encoding encoding) {
-    return rt::EvidenceJoinsSite(*record, rt::NumericalPipeline::kLlm, site, "hc.mix", role,
-                                 encoding, NumericalDevice());
+    // F32 and narrow floating storage have independent reports.
+    return std::ranges::any_of(records, [&](const auto& evidence) {
+      return rt::EvidenceJoinsSite(evidence, rt::NumericalPipeline::kLlm, site, "hc.mix", role,
+                                   encoding, NumericalDevice());
+    });
   };
   for (const auto encoding : {fm::Encoding::kF32, fm::Encoding::kF16, fm::Encoding::kBF16})
     EXPECT_TRUE(joins("fn", encoding));

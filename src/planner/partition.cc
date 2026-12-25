@@ -2726,6 +2726,10 @@ std::expected<TensorId, std::string> Partitioner::Leaf(TensorId src, std::size_t
     if (prod.key.op == Op::kWeight && lay.dim == 1) r.format.stacked = lay.bands;
     auto local_format = format::SliceFormat(r.format, lay.dim, parts);
     if (!local_format) return Refused("unaligned tensor slice");
+    if (prod.key.op == Op::kWeight) {
+      r.weight_parts = parts;
+      r.weight_axis = lay.dim;
+    }
     r.format = *local_format;
     r.format.shape = LocalShape(t.shape(), lay, parts);
   }

@@ -157,6 +157,9 @@ struct NumericalQualification {
   // Role-bound incumbent recipes keep their exact K/N over the accepted row
   // envelope. A measured one-shape candidate additionally fixes its rows.
   bool exact_dimensions = false;
+  // Admission can project the exact role dimensions through a TP split
+  // only for evidence without shape-specific inclusions or exclusions.
+  bool project_weight_shards = false;
   bool incumbent_recipe = false;
   std::uint16_t weight_role = UINT16_MAX;
   bool operator==(const NumericalQualification&) const = default;

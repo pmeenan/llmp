@@ -336,7 +336,7 @@ std::expected<FragmentOut, std::string> SinkhornEmit(Fragment& f) {
                        .narrowed = in.params.Flag("gather")};
   }
   const std::uint64_t rows = Desc(b, x).ne(2);
-  if (in.params.Flag("shifted") && f.carry_needed && hc == 4) {
+  if (in.params.Flag("shifted") && f.carry_needed && hc == 4 && ir::ShiftedHcCorridorRows(rows)) {
     ir::TensorId previous = f.pre_mix;
     if (!previous.valid()) {
       const auto one = b.Fill(Shape({1, rows}), 1.0F, format::Encoding::kF32);

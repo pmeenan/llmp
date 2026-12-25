@@ -185,12 +185,12 @@ NumericalQualifications::Bind(std::vector<NumericalQualification>&& entries,
     // Allocation-free canonical scalar text excludes C++ object padding.
     const base::json::FragmentSink sink = [&](std::string_view fragment) { hash.Update(fragment); };
     const base::json::Stream out(sink);
-    for (const auto scalar : std::array<std::uint64_t, 14>{
+    for (const auto scalar : std::array<std::uint64_t, 15>{
              static_cast<unsigned>(entry.change), entry.stage, entry.component,
              static_cast<unsigned>(entry.anchor.op), static_cast<unsigned>(entry.anchor.fused),
              entry.arch, entry.min_rows, entry.max_rows, entry.max_k, entry.max_n,
-             entry.exact_shape, entry.exact_dimensions, entry.incumbent_recipe,
-             entry.weight_role}) {
+             entry.exact_shape, entry.exact_dimensions, entry.project_weight_shards,
+             entry.incumbent_recipe, entry.weight_role}) {
       out.Number(scalar);
       out.Raw(" ");
     }

@@ -773,6 +773,59 @@ TEST(DecodeSelectedGrouped, RoutedGluFusesAtPrefillRowsOnly) {
   }
 }
 
+TEST(DecodeSelectedGrouped, StackedScaledNvfp4FeedsBf16Down) {
+  auto source = de::ResidentGroupedSelectedSource();
+  ASSERT_TRUE(source);
+  auto implementations = kg::Implementations();
+  const auto native = (*source)->Implementations();
+  implementations.insert(implementations.end(), native.begin(), native.end());
+  auto registry = ex::Registry::Create(implementations);
+  ASSERT_TRUE(registry) << registry.error().detail;
+  constexpr ir::WeightRef kDown{.component = 2, .role = 10, .expert_array = true};
+  for (const auto layout : {fmt::Layout::kSplit, fmt::Layout::kScaleAtoms}) {
+    ir::Builder b;
+    b.SetComponent(2);
+    const fmt::TensorFormat pair{.encoding = fmt::Encoding::kNvfp4,
+                                 .layout = layout,
+                                 .stacked = 2,
+                                 .shape = ir::ShapeOf({256, 256, 8})};
+    const fmt::TensorFormat down{.encoding = fmt::Encoding::kNvfp4,
+                                 .layout = layout,
+                                 .stacked = 1,
+                                 .shape = ir::ShapeOf({128, 256, 8})};
+    const auto x = b.Input(ir::Dense(fmt::Encoding::kF32, ir::ShapeOf({256, 64})));
+    const auto ids = b.Input(ir::Dense(fmt::Encoding::kI32, ir::ShapeOf({2, 64})));
+    const auto product =
+        b.MatMulId(b.Weight(pair, kWeight), b.Reshape(x, ir::ShapeOf({256, 1, 64})), ids);
+    const auto nb = b.tensor(product).nb;
+    const auto scaled = [&](std::uint64_t offset) {
+      const auto y = b.View(product, ir::ShapeOf({128, 2, 64}), nb, offset);
+      const auto sc = b.Input(ir::Dense(fmt::Encoding::kF32, ir::ShapeOf({8})));
+      const auto table = b.Repeat(b.Reshape(sc, ir::ShapeOf({1, 8, 1})), ir::ShapeOf({1, 8, 64}));
+      return b.Mul(y, b.GetRows(table, ids));
+    };
+    const auto gate = scaled(0);
+    const auto up = scaled(128 * nb[0]);
+    const auto act = b.Glu(gate, up, {.kind = ir::GluKind::kSwiGluClamp, .limit = 7.0F});
+    b.Output(b.MatMulId(b.Weight(down, kDown), act, ids));
+    auto graph = std::move(b).Finish();
+    ASSERT_TRUE(graph) << graph.error().detail;
+    const pl::DeviceFacts device{.device_class = "sm_121", .arch = 121, .features = ex::kBf16Mma};
+    auto plan = pl::Plan(std::move(*graph), *registry, device, {},
+                         {.written = kg::WrittenBytes, .within = kg::WithinRoot});
+    ASSERT_TRUE(plan) << plan.error().detail;
+    bool found = false;
+    for (const auto& node : plan->graph.nodes()) {
+      if (node.key != ir::Fused(ir::FusedKind::kMatMulIdGlu)) continue;
+      found = true;
+      EXPECT_EQ(node.nsrc, 6);
+      EXPECT_EQ(plan->graph.tensor(node.src[2]).format.encoding, fmt::Encoding::kBF16);
+      EXPECT_EQ(plan->graph.tensor(node.out[0]).format.encoding, fmt::Encoding::kBF16);
+    }
+    EXPECT_TRUE(found);
+  }
+}
+
 TEST(DecodeSelectedGrouped, RoutedAffinePrefillUsesBf16PipelineIntoCombine) {
   auto source = de::ResidentGroupedSelectedSource();
   ASSERT_TRUE(source);

@@ -12703,7 +12703,10 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
     }
     case FusedKind::kMatMulIdGlu: {
       const ir::TensorDesc& ids = desc(3);
-      const auto glu = n.Params<ir::MoeExpertsParams>().glu;
+      const auto params = n.Params<ir::MoeExpertsParams>();
+      if (params.stacked_gate_up || params.expert_scales)
+        return Refused("GGML routed GLU requires separate weights without expert scales");
+      const auto glu = params.glu;
       ggml_tensor* gate_bias = n.nsrc > 4 && n.src[4].valid() ? src(4) : nullptr;
       ggml_tensor* up_bias = n.nsrc > 5 && n.src[5].valid() ? src(5) : nullptr;
       const auto impl = Selected(id);

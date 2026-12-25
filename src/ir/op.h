@@ -818,6 +818,13 @@ struct HcNormPostParams {
   std::uint32_t streams = 0;
 };
 
+inline constexpr std::uint32_t kShiftedHcMinRows = 33;
+// Measured dispatch interval in docs/experiments/w7d2-kernels.md.
+inline constexpr std::uint32_t kShiftedHcMaxRows = 288;
+constexpr bool ShiftedHcCorridorRows(std::uint64_t rows) {
+  return rows >= kShiftedHcMinRows && rows <= kShiftedHcMaxRows;
+}
+
 struct SinkhornPreParams {
   std::uint32_t streams = 0;
   float eps = 0.0F;
@@ -1136,7 +1143,10 @@ struct MoeExpertsParams {
   // kMoeExperts only (zero elsewhere): ungated squared-ReLU experts
   // (up_experts [W, F, E] -> up_scale -> relu^2 -> down_experts [F, W, E]).
   bool ungated_relu2 = false;
-  std::array<std::uint8_t, 2> reserved{};
+  // kMatMulIdGlu only. Stacked products share one weight. Operands 4/5
+  // are multiplicative expert scales instead of additive biases when scaled.
+  bool stacked_gate_up = false;
+  bool expert_scales = false;
 };
 
 // fused.lstm's (op_traits.inc): one direction of PyTorch's nn.LSTM layer.

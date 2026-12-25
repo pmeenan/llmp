@@ -1480,7 +1480,7 @@ bool GroupedGluScreened(const execution::OperandFormat& w, std::uint32_t feature
 // only where screened (GroupedGluScreened).
 bool AcceptsGroupedGluImpl(const execution::CapabilityQuery& q, bool fp8_w8a8) {
   if (!Accepts(q)) return false;
-  if (Operand(q, 5) != nullptr) return false;
+  const auto* second_scale = Operand(q, 5);
   const auto* up_scale = Operand(q, 4);
   ir::MoeExpertsParams p{};
   if (q.params.size() < sizeof(p)) return false;
@@ -1497,6 +1497,11 @@ bool AcceptsGroupedGluImpl(const execution::CapabilityQuery& q, bool fp8_w8a8) {
                    gate->params.f16_activations || (q.features & execution::kHwFp8) == 0U))
     return false;
   const bool is_nvfp4 = gate->encoding == Encoding::kNvfp4;
+  if (p.expert_scales != (second_scale != nullptr) || (second_scale && !up_scale)) return false;
+  if ((p.stacked_gate_up || p.expert_scales) &&
+      (!is_nvfp4 ||
+       (p.glu.kind != ir::GluKind::kSwiGlu && p.glu.kind != ir::GluKind::kSwiGluClamp)))
+    return false;
   const bool is_mxfp8 = gate->encoding == Encoding::kMxfp8;
   const bool is_fp8 = gate->encoding == Encoding::kFp8Scaled;
   const bool is_bf16 = gate->encoding == Encoding::kBF16;
@@ -1511,7 +1516,7 @@ bool AcceptsGroupedGluImpl(const execution::CapabilityQuery& q, bool fp8_w8a8) {
               p.glu.limit > 0.0F && std::isfinite(p.glu.up_limit) && p.glu.up_limit > 0.0F);
     }
     if (is_nvfp4 && p.glu.kind != ir::GluKind::kRelu2) {
-      if (up_scale != nullptr) return false;
+      if (up_scale && !p.expert_scales) return false;
       if (p.glu.kind == ir::GluKind::kSwiGlu) return true;
       return std::isfinite(p.glu.limit) && p.glu.limit > 0.0F &&
              (p.glu.kind == ir::GluKind::kSwiGluClamp ||
@@ -1544,9 +1549,10 @@ bool AcceptsGroupedGluImpl(const execution::CapabilityQuery& q, bool fp8_w8a8) {
     return p.glu.kind == ir::GluKind::kSwiGlu;
   }();
   if (!glu_ok) return false;
-  if (up_scale != nullptr) {
-    if (!is_nvfp4 || up_scale->encoding != Encoding::kF32 || up_scale->layout != Layout::kDense ||
-        !Packed(*up_scale, 4))
+  for (const auto* scale : {up_scale, second_scale}) {
+    if (!scale) continue;
+    if (!is_nvfp4 || scale->encoding != Encoding::kF32 || scale->layout != Layout::kDense ||
+        !Packed(*scale, 4))
       return false;
   }
   const bool bf16_x = x->encoding == Encoding::kBF16;
@@ -1572,13 +1578,15 @@ bool AcceptsGroupedGluImpl(const execution::CapabilityQuery& q, bool fp8_w8a8) {
     if ((gate->ne[0] % 16) != 0 || (gate->ne[1] % 16) != 0) return false;
   } else {
     if (up->encoding != gate->encoding || up->layout != gate->layout ||
-        up->params != gate->params || up->ne != gate->ne || p.hidden != gate->ne[1])
+        up->params != gate->params || up->ne != gate->ne ||
+        gate->ne[1] != (p.stacked_gate_up ? 2ULL : 1ULL) * p.hidden)
       return false;
   }
-  if (up_scale != nullptr && up_scale->ne[0] != 0) {
-    const bool shape_e = up_scale->ne[0] == gate->ne[2] && up_scale->ne[1] == 1;
-    const bool shape_1e = up_scale->ne[0] == 1 && up_scale->ne[1] == gate->ne[2];
-    if ((!shape_e && !shape_1e) || up_scale->ne[2] != 1 || up_scale->ne[3] != 1) return false;
+  for (const auto* scale : {up_scale, second_scale}) {
+    if (!scale || !scale->ne[0]) continue;
+    const bool shape_e = scale->ne[0] == gate->ne[2] && scale->ne[1] == 1;
+    const bool shape_1e = scale->ne[0] == 1 && scale->ne[1] == gate->ne[2];
+    if ((!shape_e && !shape_1e) || scale->ne[2] != 1 || scale->ne[3] != 1) return false;
   }
   if ((is_nvfp4 || is_bf16) && ids->ne[1] < kGroupedGluMinRows) return false;
   if (!is_nvfp4 && !is_bf16 && !is_fitq && (bf16_x || bf16_out) && ids->ne[1] < kGroupedGluMinRows)
@@ -1601,7 +1609,7 @@ bool AcceptsGroupedGluImpl(const execution::CapabilityQuery& q, bool fp8_w8a8) {
                       ids->memory->nb[1] / 4 < ids->ne[0] || ids->memory->nb[1] / 4 > INT32_MAX))
     return false;
   return !out || out->ne[0] == 0 ||
-         out->ne == std::array{gate->ne[1], ids->ne[0], ids->ne[1], std::uint64_t{1}};
+         out->ne == std::array{std::uint64_t{p.hidden}, ids->ne[0], ids->ne[1], std::uint64_t{1}};
 }
 bool AcceptsGroupedGlu(const execution::CapabilityQuery& q) {
   return AcceptsGroupedGluImpl(q, false);

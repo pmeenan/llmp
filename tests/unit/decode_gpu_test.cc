@@ -8401,6 +8401,45 @@ TEST_F(DecodeGpuTest, Nvfp4GroupedPipeWideAndRelu2) {
             << "clamped SwiGLU at " << i;
       }
 
+      // One physical expert contains both halves. Use separate products as
+      // the reference, including row-dependent embedded tensor scales.
+      {
+        constexpr auto width = kNTotal / 2;
+        const Buffer products(pairs * kNTotal * sizeof(float));
+        auto stacked = glu;
+        stacked.first = 0;
+        stacked.outputs = stacked.y_stride = kNTotal;
+        stacked.y_bf16 = nullptr;
+        stacked.y = products.as<float>();
+        stacked.up_experts = nullptr;
+        ASSERT_TRUE(decode::RunGrouped(stacked, nullptr));
+        const std::vector<float> gs{1.5F, -0.25F, 3.0F, 0.125F};
+        const std::vector<float> us{-0.75F, 2.5F, 0.25F, 1.25F};
+        const Buffer gate_scale(gs), up_scale(us);
+        stacked.stacked_gate_up = true;
+        stacked.up_experts = stacked.experts;
+        stacked.gate_scale = gate_scale.as<float>();
+        stacked.up_scale = up_scale.as<float>();
+        stacked.outputs = stacked.y_stride = width;
+        stacked.y = nullptr;
+        stacked.y_bf16 = glu.y_bf16;
+        ASSERT_TRUE(decode::RunGroupedGlu(stacked, nullptr));
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        const auto source = products.Get<float>();
+        const auto got = glu_y.Get<std::uint16_t>();
+        for (std::size_t row = 0; row < pairs; ++row) {
+          const auto e = (pairs - 1 - row) / pairs_per_expert;
+          for (std::size_t j = 0; j < width; ++j) {
+            const auto i = row * kNTotal + j;
+            const float gate = std::min(source[i] * gs[e], glu.limit);
+            const float up = std::clamp(source[i + width] * us[e], -glu.limit, glu.limit);
+            const float expected = gate / (1.0F + std::exp(-gate)) * up;
+            ASSERT_NEAR(ref::Bf16ToF32(got[row * width + j]), expected,
+                        std::abs(expected) * 0.004F + 1e-7F);
+          }
+        }
+      }
+
       // Only expert zero's up table disagrees with its declared format.
       // Reverse scatter puts its untouched rows at the end.
       --up_ops[0].rows;
@@ -8549,6 +8588,14 @@ TEST_F(DecodeGpuTest, MultiCtaResidentRouteMatchesSingleCtaAndBuildsExactTileLis
     second.k = 128;
 
     auto run_route = [&](bool multi_cta) {
+      std::vector<float> gate(kExperts), up(kExperts);
+      for (std::uint32_t e = 0; e < kExperts; ++e) {
+        gate[e] = static_cast<float>(e + 1);
+        up[e] = -gate[e];
+      }
+      const Buffer gate_in(gate), up_in(up);
+      const Buffer gate_out(kGroups * sizeof(float)), up_out(kGroups * sizeof(float));
+      const Buffer active(kGroups * sizeof(std::uint32_t));
       const Buffer table(kGroups * sizeof(decode::Operand));
       const Buffer table2(kGroups * sizeof(decode::Operand));
       const Buffer offsets((kGroups + 1U) * sizeof(std::int32_t));
@@ -8582,9 +8629,22 @@ TEST_F(DecodeGpuTest, MultiCtaResidentRouteMatchesSingleCtaAndBuildsExactTileLis
           .tile_descs = tile_descs.as<decode::GroupedTileDesc>(),
           .tile_count = tile_count.as<std::uint32_t>(),
           .tile_m = kTileM,
-          .work_counts = multi_cta ? work_counts.as<std::int32_t>() : nullptr};
+          .second_scale_src = up_in.as<float>(),
+          .second_scales_out = up_out.as<float>(),
+          .gate_scale_src = gate_in.as<float>(),
+          .gate_scales_out = gate_out.as<float>(),
+          .work_counts = multi_cta ? work_counts.as<std::int32_t>() : nullptr,
+          .active_experts = active.as<std::uint32_t>()};
       EXPECT_TRUE(decode::PrepareResidentRoute(route, nullptr).has_value());
       EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+      const auto indices = active.Get<std::uint32_t>();
+      const auto gates = gate_out.Get<float>(), ups = up_out.Get<float>();
+      for (std::size_t i = 0; i < indices.size(); ++i) {
+        const auto e = indices[i];
+        EXPECT_TRUE(e < kExperts || e == UINT32_MAX);
+        EXPECT_EQ(gates[i], e < kExperts ? gate[e] : 0.0F);
+        EXPECT_EQ(ups[i], e < kExperts ? up[e] : 0.0F);
+      }
       return std::tuple{
           table.Get<decode::Operand>(),       table2.Get<decode::Operand>(),
           offsets.Get<std::int32_t>(),        pair_rows.Get<std::int32_t>(),

@@ -2746,10 +2746,21 @@ Status RunGroupedGlu(const GroupedProduct& p, Stream stream) {
       std::max<std::uint64_t>(4U, GroupedVectorRows(*id, static_cast<std::uint32_t>(k)));
   const bool vector_rows =
       (p.by_rows || p.force_vector) && p.rows_hint >= 1 && p.rows_hint <= vec_max;
+  const bool scaled_glu = p.gate_scale || (p.up_scale && !nvfp4_relu2);
+  if (scaled_glu || p.stacked_gate_up) {
+    if ((*id != DecoderId::kNvfp4Split && *id != DecoderId::kNvfp4Atoms) || vector_rows || k % 64 ||
+        (!p.x_bf16 && (!Aligned(p.x, 16) || p.x_stride % 4)) ||
+        (p.glu != static_cast<std::uint8_t>(ir::GluKind::kSwiGlu) &&
+         p.glu != static_cast<std::uint8_t>(ir::GluKind::kSwiGluClamp)) ||
+        (scaled_glu && (!p.gate_scale || !p.up_scale || !Aligned(p.gate_scale, alignof(float)))) ||
+        (p.stacked_gate_up &&
+         (p.first || p.outputs != p.format.shape.ne[1] / 2 || p.format.shape.ne[1] % 2)))
+      return Refused("grouped glu: invalid NVFP4 stacked or scaled pipe");
+  }
   if (!glu_ok || ((nvfp4_relu2 || bf16_relu2) && p.rows_hint < kGroupedGluMinRows) ||
       (!nvfp4_relu2 && !bf16_relu2 && !vector_rows && p.rows_hint < kGroupedGluMinRows) ||
       p.up_experts == nullptr || !Aligned(p.up_experts, alignof(Operand)) ||
-      (p.up_scale != nullptr && (!nvfp4_relu2 || !Aligned(p.up_scale, alignof(float)))))
+      (p.up_scale != nullptr && !Aligned(p.up_scale, alignof(float))))
     return Refused(
         std::format("grouped glu: supported GLU (or NVFP4 Relu2) from {} rows (or 1-8 vector rows) "
                     "with an up table",
@@ -2868,6 +2879,8 @@ Status RunGroupedGlu(const GroupedProduct& p, Stream stream) {
   a.limit = p.limit;
   a.up_limit = p.up_limit;
   a.up_scale = p.up_scale;
+  a.gate_scale = p.gate_scale;
+  if (p.stacked_gate_up) a.first2 = a.outputs;
   if (*id == DecoderId::kFp8ScaledSplit && p.fp8_w8a8 &&
       (fp8_relu2 || (!p.format.params.tensor_scale && !p.up_format.params.tensor_scale)) &&
       a.tile_rows == 64 && a.rows == 0) {

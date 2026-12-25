@@ -52,10 +52,14 @@ TEST(StepTransactionTest, LookaheadLowersOnWorkerWhileDriverSubmits) {
       },
       "prefill", 0,
       [&] {
+        EXPECT_EQ(std::this_thread::get_id(), driver);
+        EXPECT_EQ(submitter, driver);
+      },
+      nullptr,
+      [&] {
         compiler = std::this_thread::get_id();
         lowering.set_value();
-      },
-      nullptr, true);
+      });
   EXPECT_TRUE(posted);
   EXPECT_EQ(submitter, driver);
   EXPECT_NE(compiler, driver);
@@ -879,8 +883,8 @@ TEST(StepTransactionTest, AStepHookRunsAnotherStreamsStepsBeforeTheWait) {
       EXPECT_TRUE(node.Job({}, job(second.data(), 2, "second"), "the second step", 1));
       order.emplace_back("second done");
       // The outer hook is still active even though the inner hook was consumed.
-      EXPECT_TRUE(node.Job(
-          {}, job(second.data(), 3, "second again"), "nested prefill", 1, [] {}, nullptr, true));
+      EXPECT_TRUE(node.Job({}, job(second.data(), 3, "second again"), "nested prefill", 1, {},
+                           nullptr, [] {}));
     });
     EXPECT_TRUE(node.Job({}, job(first.data(), 1, "first"), "the first step", 0));
     order.emplace_back("first done");

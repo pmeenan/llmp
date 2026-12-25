@@ -494,13 +494,17 @@ struct GroupedProduct {
   // RunGroupedGlu: the up weight's experts (slot for slot with `experts`, of
   // up_format, the gate's decoder and shape), the GLU (ir::GluKind), its limits
   // (kSwiGluClamp / kSwiGluSoftcap), and an optional per-group F32 scalar scale
-  // applied before kRelu2 (length `experts_count`).
+  // applied before kRelu2, or paired gate/up scales before SwiGLU or its
+  // clamp (length `experts_count`, in compact descriptor order). Stacked
+  // weights retain their full descriptor and start up at the second half.
   const Operand* up_experts = nullptr;
   format::TensorFormat up_format{};
   std::uint8_t glu = 0;
   float limit = 0.0f;
   float up_limit = 0.0f;
   const float* up_scale = nullptr;
+  const float* gate_scale = nullptr;
+  bool stacked_gate_up = false;
   // RunGroupedCombine: initializes F32 y [outputs, tokens] with optional
   // shared * sigmoid(shared_gate) (or 0), then weighted F32 scatter-add
   // (red.add.f32) directly into F32 y.

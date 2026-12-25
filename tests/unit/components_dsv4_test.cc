@@ -376,6 +376,25 @@ TEST(ComponentsDsv4Test, SinkhornHyperConnectionsMatchTheirReferences) {
       Vector(hw),    Vector(1), Vector(1),       Matrix(Encoding::kF32, hw, mixes),
       Vector(mixes), Vector(3), Vector(kHcWidth)};
   Compare(*mix, mf, {}, RowSteps(), kTolerance, kTolerance, {.inputs = {.residual = true}});
+  auto shifted =
+      MakeInstance(mix_ref(false, {P("shifted", B(true))}), kHcFacts, Site::kLayer, 0, 2);
+  ASSERT_TRUE(shifted) << shifted.error();
+  for (const auto rows : {1U, 32U, 33U, 64U, 288U, 289U, 1024U}) {
+    auto built = BuildComponent(*shifted, {.segments = {Seg(0, rows, 0, 1024, 1)}}, mf, {},
+                                {.residual = true});
+    ASSERT_TRUE(built) << built.error();
+    const auto& nodes = built->step.graph.nodes();
+    const bool corridor = rows >= 33 && rows <= 288;
+    EXPECT_EQ(std::ranges::any_of(nodes,
+                                  [](const auto& n) {
+                                    return n.key == ir::Fused(ir::FusedKind::kSinkhornHcInit) &&
+                                           n.nsrc == 6;
+                                  }),
+              corridor);
+    EXPECT_EQ(std::ranges::any_of(
+                  nodes, [](const auto& n) { return n.key == ir::Primitive(ir::Op::kHcMix); }),
+              !corridor);
+  }
   // Small BF16 mixing parameters must be converted before taking F32 views.
   const auto check_arithmetic = [](const Instance& instance, const auto& formats,
                                    const Step& step) {

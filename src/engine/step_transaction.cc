@@ -439,9 +439,8 @@ struct StepTransaction::Frame {
   ModelRunner::Plans::Entry* upcoming = nullptr;
   ModelRunner::Plans::Entry* deferred_recording = nullptr;
   Copies upcoming_copies, upcoming_outputs;
-  bool funded = false;
   StepReport report;
-  std::function<void()> meanwhile;
+  std::function<void()> meanwhile, lower;
   std::vector<Saving> saving;
   bool wrote = false, unknown = false, own_wrote = false;
   bool own_program_unknown = false;
@@ -2133,7 +2132,7 @@ std::expected<void, StepRefusal> StepTransaction::PrepareLookahead(Frame& frame)
   auto& upcoming = frame.upcoming;
   auto& upcoming_copies = frame.upcoming_copies;
   auto& upcoming_outputs = frame.upcoming_outputs;
-  auto& funded = frame.funded;
+  bool funded = false;
   auto& meanwhile = frame.meanwhile;
   const StepAhead& ahead = request.ahead;
   const auto shapes = ahead.shapes();
@@ -2318,28 +2317,10 @@ std::expected<void, StepRefusal> StepTransaction::PrepareLookahead(Frame& frame)
       std::ranges::any_of(runner_.row_tables_, [](const auto& t) {
         return t && (t->pending_prefetch_plan.has_value() || t->prefetch_ahead.active());
       });
-  meanwhile = (funded || any_row_prefetch) ? std::function<void()>([this, &frame, funded] {
-    const auto pump_prefetches = [&]() {
-      for (auto& table : runner_.row_tables_) {
-        if (table && table->prefetch_ahead.active()) {
-          if (table->prefetch_ahead.Pump()) {
-            table->prefetch_ready = table->prefetch_ahead.succeeded();
-            if (!table->prefetch_ready) {
-              table->prefetch_age = 0;
-            }
-          }
-        }
-      }
-    };
-    if (runner_.deferred_ple_prefetch_.active) {
-      const auto deferred = runner_.deferred_ple_prefetch_;
-      runner_.deferred_ple_prefetch_ = {};
-      PrefetchUpcomingPleRows(runner_, deferred.stage, deferred.tokens, deferred.current_end,
-                              deferred.upcoming_rows);
-    }
-    BeginPendingPlePrefetches(runner_);
-    pump_prefetches();
-    if (funded) {
+  // Lowering reads immutable row addresses and capacities only. Landing,
+  // cache and prefetch state stay on the submitting driver.
+  if (funded)
+    frame.lower = [this, &frame] {
       for (std::size_t k = 0; k < lookahead_->count; ++k) {
         auto& slot = lookahead_->slots[k];
         if (!slot.build || !slot.future) continue;
@@ -2358,15 +2339,35 @@ std::expected<void, StepRefusal> StepTransaction::PrepareLookahead(Frame& frame)
         runner_.lookahead_.built += built;
         frame.report.built_ahead += built;
         runner_.lookahead_.build_seconds += slot.future->seconds();
-        pump_prefetches();
       }
-    }
-    // Drain all active upcoming-chunk PLE prefetches concurrently via WaitAll
-    // while the current chunk executes on the GPU so all row-table io_uring
-    // rings stay saturated in parallel.
-    DrainActivePlePrefetches(runner_);
-  })
-                                           : std::function<void()>{};
+    };
+  if (frame.lower && shape.phase != pl::Phase::kPrefill) meanwhile = std::exchange(frame.lower, {});
+  if (any_row_prefetch)
+    meanwhile = [this, lower = std::move(meanwhile)] {
+      const auto pump_prefetches = [&]() {
+        for (auto& table : runner_.row_tables_) {
+          if (table && table->prefetch_ahead.active()) {
+            if (table->prefetch_ahead.Pump()) {
+              table->prefetch_ready = table->prefetch_ahead.succeeded();
+              if (!table->prefetch_ready) {
+                table->prefetch_age = 0;
+              }
+            }
+          }
+        }
+      };
+      if (runner_.deferred_ple_prefetch_.active) {
+        const auto deferred = runner_.deferred_ple_prefetch_;
+        runner_.deferred_ple_prefetch_ = {};
+        PrefetchUpcomingPleRows(runner_, deferred.stage, deferred.tokens, deferred.current_end,
+                                deferred.upcoming_rows);
+      }
+      BeginPendingPlePrefetches(runner_);
+      pump_prefetches();
+      // Keep storage in flight during synchronous lowering.
+      if (lower) lower();
+      DrainActivePlePrefetches(runner_);
+    };
 
   return {};
 }
@@ -3182,7 +3183,13 @@ void StepTransaction::Queue(Frame& frame) {
       // Pre-launch step t+1 onto the stream WHILE step t is executing on GPU!
       (void)TryPrelaunchPipelined(runner_, entry, shape, request, /*next_slot=*/1);
     }
-    posted = runner_.node_.AwaitDirectJob(*submitted, "a model step", meanwhile, &job_report);
+    posted = runner_.node_.AwaitDirectJob(
+        *submitted, "a model step",
+        [&] {
+          if (meanwhile) meanwhile();
+          if (frame.lower) frame.lower();
+        },
+        &job_report);
     if (!posted) {
       (void)runner_.DrainPipelined(/*discard_if_ran=*/true);
     }
@@ -3416,11 +3423,7 @@ void StepTransaction::Queue(Frame& frame) {
         }
         return sc::JobResult::kQueued;
       },
-      "a model step", runner_.stream_, active_meanwhile, &job_report,
-      // Only pure host lowering can run alongside submission. Cache insertion,
-      // retirement and row prefetch still need the normal post-launch hook.
-      frame.funded && shape.phase == pl::Phase::kPrefill && !has_pending_cache_insert &&
-          !has_retired_graphs && runner_.row_tables_.empty());
+      "a model step", runner_.stream_, active_meanwhile, &job_report, frame.lower);
   if (has_pending_cache_insert) {
     if (posted && failure.empty()) {
       drain_ple_cache_inserts();

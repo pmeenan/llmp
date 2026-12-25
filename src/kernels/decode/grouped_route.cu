@@ -180,6 +180,7 @@ __global__ void __launch_bounds__(kThreads) RouteKernel(const ResidentRoute r) {
                                             r.third_tensor_scale_pitch, r.third_biases_pitch,
                                             r.third_input_order_pitch, e);
     if (r.second_scales_out != nullptr) r.second_scales_out[c] = r.second_scale_src[e];
+    if (r.gate_scales_out != nullptr) r.gate_scales_out[c] = r.gate_scale_src[e];
     if (emit_tiles) {
       const auto cnt = static_cast<std::uint32_t>(count[e]);
       for (std::uint32_t off = 0; off < cnt; off += r.tile_m) {
@@ -202,6 +203,7 @@ __global__ void __launch_bounds__(kThreads) RouteKernel(const ResidentRoute r) {
     if (r.second_descriptors != nullptr) r.second_descriptors[g] = Operand{};
     if (r.third_descriptors != nullptr) r.third_descriptors[g] = Operand{};
     if (r.second_scales_out != nullptr) r.second_scales_out[g] = 0.0F;
+    if (r.gate_scales_out != nullptr) r.gate_scales_out[g] = 0.0F;
   }
   if (threadIdx.x == 0 && used_groups == 0U) {
     r.offsets[r.groups] = 0;
@@ -306,6 +308,7 @@ __global__ void __launch_bounds__(kThreads) RouteCompactAndTilesKernel(const Res
                                             r.third_input_order_pitch, e);
     }
     if (r.second_scales_out != nullptr) r.second_scales_out[c] = r.second_scale_src[e];
+    if (r.gate_scales_out != nullptr) r.gate_scales_out[c] = r.gate_scale_src[e];
     if (emit_tiles) {
       const auto ucnt = static_cast<std::uint32_t>(cnt);
       for (std::uint32_t off = 0; off < ucnt; off += r.tile_m) {
@@ -328,6 +331,7 @@ __global__ void __launch_bounds__(kThreads) RouteCompactAndTilesKernel(const Res
     if (r.second_descriptors != nullptr) r.second_descriptors[g] = Operand{};
     if (r.third_descriptors != nullptr) r.third_descriptors[g] = Operand{};
     if (r.second_scales_out != nullptr) r.second_scales_out[g] = 0.0F;
+    if (r.gate_scales_out != nullptr) r.gate_scales_out[g] = 0.0F;
   }
   if (threadIdx.x == 0 && used_groups == 0U) {
     r.offsets[r.groups] = 0;
@@ -395,7 +399,8 @@ Status PrepareResidentRoute(const ResidentRoute& r, Stream stream) {
        r.third_y_stride < r.third_y_outputs) ||
       ((r.tile_descs != nullptr) != (r.tile_count != nullptr)) ||
       (r.tile_descs != nullptr && r.tile_m == 0) ||
-      ((r.second_scale_src != nullptr) != (r.second_scales_out != nullptr)))
+      ((r.second_scale_src != nullptr) != (r.second_scales_out != nullptr)) ||
+      ((r.gate_scale_src != nullptr) != (r.gate_scales_out != nullptr)))
     return std::unexpected(std::format("grouped route: {} experts, {} used of {} tokens, {} groups",
                                        r.experts, r.used, r.tokens, r.groups));
   auto* const s = static_cast<cudaStream_t>(stream);
