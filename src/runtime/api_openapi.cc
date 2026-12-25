@@ -410,6 +410,10 @@ std::string ModelCapabilitiesJson(const ModelInfo& m) {
     outputs = {"video"};
   } else if (m.embedding) {
     outputs = {"embeddings"};
+  } else if (m.rerank || m.moderation) {
+    outputs.clear();
+    if (m.rerank) outputs.emplace_back("rerank");
+    if (m.moderation) outputs.emplace_back("moderation");
   } else if (m.decision) {
     if (m.vision) inputs.emplace_back("image");
     if (m.audio) inputs.emplace_back("audio");
@@ -429,7 +433,11 @@ std::string ModelCapabilitiesJson(const ModelInfo& m) {
   if (m.embedding) {
     endpoints.emplace_back("/v1/embeddings");
     endpoints.emplace_back("/api/embed");
+    endpoints.emplace_back("/embed");
+    endpoints.emplace_back("/v2/embed");
   }
+  if (m.rerank) endpoints.insert(endpoints.end(), {"/v1/rerank", "/v2/rerank", "/rerank"});
+  if (m.moderation) endpoints.emplace_back("/v1/moderations");
   if (m.decision) endpoints.emplace_back("/v1/systemone");
   if (m.image) {
     endpoints.emplace_back("/v1/images/generations");
@@ -445,11 +453,11 @@ std::string ModelCapabilitiesJson(const ModelInfo& m) {
   if (m.video) endpoints.emplace_back("/v1/videos");
   return std::format(
       R"({{"modalities":{{"input":{},"output":{}}},"streaming":{},"tools":{},"reasoning":{},)"
-      R"("json_schema":{},"vision":{},"audio":{},"fim":{},"endpoints":{}}})",
+      R"("json_schema":{},"vision":{},"audio":{},"fim":{},"rerank":{},"moderation":{},"endpoints":{}}})",
       JsonStringArray(inputs), JsonStringArray(outputs), (m.chat || m.speech) ? "true" : "false",
       (m.chat && m.tools) ? "true" : "false", (m.chat && m.thinking) ? "true" : "false",
       m.chat ? "true" : "false", m.vision ? "true" : "false", m.audio ? "true" : "false",
-      m.fim ? "true" : "false", JsonStringArray(endpoints));
+      m.fim ? "true" : "false", m.rerank, m.moderation, JsonStringArray(endpoints));
 }
 
 std::string CatalogCapabilitiesJson(std::string_view modality) {
@@ -1199,6 +1207,7 @@ std::string RootDiscoveryJson(std::string_view base_url, std::string_view versio
       R"json("sd_samplers":"/sdapi/v1/samplers","sd_schedulers":"/sdapi/v1/schedulers",)json"
       R"json("ollama_chat":"/api/chat","ollama_generate":"/api/generate",)json"
       R"json("ollama_embed":"/api/embed","ollama_ps":"/api/ps",)json"
+      R"json("rerank":"/v1/rerank","moderations":"/v1/moderations","tei_embed":"/embed","tei_rerank":"/rerank","cohere_embed":"/v2/embed","cohere_rerank":"/v2/rerank",)json"
       R"json("messages":"/v1/messages","embeddings":"/v1/embeddings","systemone":"/v1/systemone",)json"
       R"json("images_generations":"/v1/images/generations","audio_speech":"/v1/audio/speech",)json"
       R"json("audio_transcriptions":"/v1/audio/transcriptions","videos":"/v1/videos",)json"
@@ -1332,7 +1341,7 @@ std::string OpenApiJson(std::string_view base_url, std::string_view version, boo
   const std::string sec_clause = auth_required ? R"json(,"security":[{"bearerAuth":[]}])json" : "";
   out += std::format(
       R"json({{"openapi":"3.1.0","info":{{"title":"llmpalooza API","version":{},)json"
-      R"json("description":"Native multi-model local inference and control API. Pass \"model\": \"default\" (or omit \"model\") on any inference route to use client.default_model or automatically fall back to the first installed model compatible with that route."}},)json"
+      R"json("description":"Native multi-model local inference and control API. Pass \"model\": \"default\" (or omit \"model\") where optional to use client.default_model or a compatible installed model. Rerank and moderation require an unambiguous fallback."}},)json"
       R"json("servers":[{{"url":{}}}],)json"
       R"json("components":{{"securitySchemes":{{"bearerAuth":{{"type":"http","scheme":"bearer"}}}},)json"
       R"json("schemas":{{)json"
@@ -1534,6 +1543,32 @@ std::string OpenApiJson(std::string_view base_url, std::string_view version, boo
       std::format(
           R"json({{"post":{{"summary":"llama.cpp-compatible infill endpoint"{},"requestBody":{{"required":true,"content":{{"application/json":{{"schema":{{"$ref":"#/components/schemas/CompletionRequest"}}}}}}}},"responses":{{"200":{{"description":"Infill completion"}}}}}}}})json",
           sec_clause));
+  const auto text_op = [&](std::string_view path, std::string_view summary,
+                           std::string_view schema) {
+    add_op(
+        first, path,
+        std::format(
+            R"json({{"post":{{"summary":{}{},"requestBody":{{"required":true,"content":{{"application/json":{{"schema":{}}}}}}},"responses":{{"200":{{"description":{}}},"400":{{"description":"Invalid input or incompatible model"}}}}}}}})json",
+            Quoted(summary), sec_clause, schema, Quoted(summary)));
+  };
+  text_op(
+      "/v1/rerank", "Rank documents",
+      R"json({"type":"object","required":["model","query","documents"],"properties":{"model":{"$ref":"#/components/schemas/ModelRef"},"query":{"type":"string","minLength":1},"documents":{"oneOf":[{"type":"string","minLength":1},{"type":"array","items":{"oneOf":[{"type":"string","minLength":1},{"type":"object","required":["text"],"properties":{"text":{"type":"string","minLength":1}},"additionalProperties":false}]},"minItems":1}]},"top_n":{"anyOf":[{"type":"integer","minimum":0,"description":"Zero returns all results."},{"type":"null"}]},"return_documents":{"anyOf":[{"type":"boolean"},{"type":"null"}]},"user":{"anyOf":[{"type":"string"},{"type":"null"}]}},"additionalProperties":false})json");
+  text_op(
+      "/v2/rerank", "Cohere rerank",
+      R"json({"type":"object","required":["model","query","documents"],"properties":{"model":{"$ref":"#/components/schemas/ModelRef"},"query":{"type":"string","minLength":1},"documents":{"type":"array","items":{"type":"string","minLength":1},"minItems":1},"top_n":{"anyOf":[{"type":"integer","minimum":1},{"type":"null"}]},"return_documents":{"anyOf":[{"type":"boolean"},{"type":"null"}]}},"additionalProperties":false})json");
+  text_op(
+      "/rerank", "TEI rerank",
+      R"json({"type":"object","required":["query","texts"],"properties":{"model":{"anyOf":[{"$ref":"#/components/schemas/ModelRef"},{"type":"null"}]},"query":{"type":"string","minLength":1},"texts":{"type":"array","items":{"type":"string","minLength":1},"minItems":1},"return_text":{"anyOf":[{"type":"boolean"},{"type":"null"}]},"raw_scores":{"anyOf":[{"type":"boolean"},{"type":"null"}]},"truncate":{"anyOf":[{"type":"boolean","default":true},{"type":"null"}]},"truncation_direction":{"anyOf":[{"enum":["Left","left","Right","right"],"default":"Right"},{"type":"null"}]}},"additionalProperties":false})json");
+  text_op(
+      "/v1/moderations", "Moderate text",
+      R"json({"type":"object","required":["input"],"properties":{"model":{"anyOf":[{"$ref":"#/components/schemas/ModelRef"},{"type":"null"}]},"input":{"oneOf":[{"type":"string","minLength":1},{"type":"array","items":{"type":"string","minLength":1},"minItems":1}]}},"additionalProperties":false})json");
+  text_op(
+      "/embed", "TEI embeddings",
+      R"json({"type":"object","required":["inputs"],"properties":{"model":{"anyOf":[{"$ref":"#/components/schemas/ModelRef"},{"type":"null"}]},"inputs":{"oneOf":[{"type":"string","minLength":1},{"type":"array","items":{"type":"string","minLength":1},"minItems":1}]},"normalize":{"anyOf":[{"type":"boolean"},{"type":"null"}]},"truncate":{"anyOf":[{"type":"boolean","default":true},{"type":"null"}]},"truncation_direction":{"anyOf":[{"enum":["Left","left","Right","right"],"default":"Right"},{"type":"null"}]},"dimensions":{"anyOf":[{"type":"integer","minimum":1},{"type":"null"}]},"prompt_name":{"type":"null"}},"additionalProperties":false})json");
+  text_op(
+      "/v2/embed", "Cohere embeddings",
+      R"json({"type":"object","required":["model","texts"],"properties":{"model":{"$ref":"#/components/schemas/ModelRef"},"texts":{"type":"array","items":{"type":"string","minLength":1},"minItems":1},"input_type":{"anyOf":[{"enum":["search_query","search_document","classification","clustering"],"description":"Validated and reported as ignored. No task prefix is applied."},{"type":"null"}]},"embedding_types":{"anyOf":[{"const":["float"]},{"type":"null"}]},"truncate":{"anyOf":[{"enum":["NONE","START","END"],"default":"END"},{"type":"null"}]},"output_dimension":{"anyOf":[{"type":"integer","minimum":1},{"type":"null"}]}},"additionalProperties":false})json");
   add_op(
       first, "/v1/embeddings",
       std::format(

@@ -11,6 +11,7 @@
 #include <expected>
 #include <format>
 #include <limits>
+#include <numeric>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -52,11 +53,8 @@ std::string EncodeBase64Float32(std::span<const float> values) {
   return out;
 }
 
-}  // namespace
-
-std::expected<EmbeddingRequest, Error> ParseEmbeddingRequest(std::string_view body,
-                                                             RequestMemory* memory) {
-  MemoryCharge charge;
+std::expected<json::Document, Error> TextBody(std::string_view body, RequestMemory* memory,
+                                              MemoryCharge& charge) {
   if (memory != nullptr) {
     const std::uint64_t working =
         std::uint64_t{json::ParseWorkingBytes(body)} + (std::uint64_t{2} * body.size());
@@ -78,58 +76,321 @@ std::expected<EmbeddingRequest, Error> ParseEmbeddingRequest(std::string_view bo
     return Bad("the body must be a JSON object");
   }
 
+  return std::move(*document);
+}
+
+std::expected<std::vector<std::string>, Error> Texts(json::Value v, std::string_view field,
+                                                     RequestMemory* memory, MemoryCharge& charge,
+                                                     bool single, bool objects,
+                                                     bool allow_empty = false) {
+  if (!(single && v.is_string()) && (!v.is_array() || v.size() == 0))
+    return Bad(std::format("{} must contain at least one text", field), std::string(field));
+  const auto count = v.is_string() ? std::size_t{1} : v.size();
+  if (auto e = ChargeParser(memory, charge, count * sizeof(std::string), "text array"))
+    return std::unexpected(*e);
+  std::vector<std::string> texts;
+  texts.reserve(count);
+  for (std::size_t i = 0; i < count; ++i) {
+    auto item = v.is_string() ? v : v.at(i);
+    if (objects && item.is_object() && item.size() == 1 && item.key(0) == "text")
+      item = item.member(0);
+    if (!item.is_string() || (!allow_empty && item.string().empty()))
+      return Bad(
+          std::format("{}[{}] must be a {}string", field, i, allow_empty ? "" : "non-empty "),
+          std::string(field));
+    if (auto e = ChargeParser(memory, charge, item.string().size(), "text input"))
+      return std::unexpected(*e);
+    texts.emplace_back(item.string());
+  }
+  return texts;
+}
+
+std::expected<Truncation, Error> TeiDirection(json::Value v) {
+  if (!v.is_string()) return Bad("truncation_direction must be a string", "truncation_direction");
+  if (v.string() == "Left" || v.string() == "left") return Truncation::kStart;
+  if (v.string() == "Right" || v.string() == "right") return Truncation::kEnd;
+  return Bad("expected Left or Right", "truncation_direction");
+}
+
+std::string CohereMeta(std::string_view unit, std::uint64_t count) {
+  return R"(,"meta":{"api_version":{"version":"2"},"billed_units":{)" + Quoted(unit) + ":" +
+         std::to_string(count) + "}}}";
+}
+
+std::unexpected<Error> InvalidOutput() {
+  return std::unexpected(Error{.status = 500,
+                               .type = "server_error",
+                               .message = "invalid backend output",
+                               .param = {},
+                               .code = "server_error"});
+}
+
+std::uint64_t TextBytes(const std::vector<std::string>& texts) {
+  std::uint64_t bytes = texts.capacity() * sizeof(std::string);
+  for (const auto& text : texts) bytes += text.capacity();
+  return bytes;
+}
+
+}  // namespace
+
+std::expected<RerankRequest, Error> ParseRerankRequest(std::string_view body, RequestMemory& memory,
+                                                       TextProtocol protocol) {
+  MemoryCharge charge;
+  auto doc = TextBody(body, &memory, charge);
+  if (!doc) return std::unexpected(doc.error());
+  auto root = doc->root();
+  RerankRequest r;
+  r.protocol = protocol;
+  const bool tei = protocol == TextProtocol::kTei;
+  const bool v1 = protocol == TextProtocol::kOpenAI;
+  bool truncate = !v1;
+  auto direction = Truncation::kEnd;
+  if (tei) r.model = DefaultModelScope::Current();
+  for (std::size_t i = 0; i < root.size(); ++i) {
+    auto key = root.key(i);
+    auto v = root.member(i);
+    if (v.is_null() &&
+        ((tei && (key == "model" || key == "return_text" || key == "raw_scores" ||
+                  key == "truncate" || key == "truncation_direction")) ||
+         (!tei && (key == "top_n" || key == "return_documents")) || (v1 && key == "user")))
+      continue;
+    if (key == "model") {
+      if (!v.is_string() || v.string().empty() || v.string().size() > kMaxModelBytes)
+        return Bad("model must be a non-empty string within the model name limit", "model");
+      r.model = v.string();
+    } else if (key == "query") {
+      if (!v.is_string() || v.string().empty())
+        return Bad("query must be a non-empty string", "query");
+      if (auto e = ChargeParser(&memory, charge, v.string().size(), "query"))
+        return std::unexpected(*e);
+      r.query = v.string();
+    } else if (key == (tei ? "texts" : "documents")) {
+      if (!r.documents.empty()) return Bad("duplicate document list", std::string(key));
+      auto texts = Texts(v, key, &memory, charge, v1, v1);
+      if (!texts) return std::unexpected(texts.error());
+      r.documents = std::move(*texts);
+    } else if (!tei && key == "top_n") {
+      auto n = v.int64();
+      if (!n || *n < 0 || (!v1 && *n == 0))
+        return Bad(v1 ? "top_n must be a nonnegative integer" : "top_n must be a positive integer",
+                   "top_n");
+      if (*n == 0) {
+        r.top_n.reset();
+        continue;
+      }
+      r.top_n = static_cast<std::size_t>(*n);
+    } else if (key == (tei ? "return_text" : "return_documents")) {
+      if (!v.is_bool()) return Bad("expected boolean", std::string(key));
+      r.return_documents = v.boolean();
+    } else if (tei && (key == "raw_scores" || key == "truncate")) {
+      if (!v.is_bool()) return Bad("expected boolean", std::string(key));
+      if (key == "raw_scores")
+        r.raw_scores = v.boolean();
+      else
+        truncate = v.boolean();
+    } else if (tei && key == "truncation_direction") {
+      auto parsed = TeiDirection(v);
+      if (!parsed) return std::unexpected(parsed.error());
+      direction = *parsed;
+    } else if (v1 && key == "user") {
+      if (!v.is_string()) return Bad("user must be a string", "user");
+    } else
+      return Bad("unsupported rerank option", std::string(key));
+  }
+  r.truncate = truncate ? direction : Truncation::kNone;
+  if (r.model.empty()) return Bad("specify a reranking model", "model");
+  if (r.query.empty()) return Bad("query is required", "query");
+  if (r.documents.empty()) return Bad("documents are required", tei ? "texts" : "documents");
+  return r;
+}
+
+std::expected<ModerationRequest, Error> ParseModerationRequest(std::string_view body,
+                                                               RequestMemory& memory) {
+  MemoryCharge charge;
+  auto doc = TextBody(body, &memory, charge);
+  if (!doc) return std::unexpected(doc.error());
+  auto root = doc->root();
+  ModerationRequest r;
+  r.model = DefaultModelScope::Current();
+  for (std::size_t i = 0; i < root.size(); ++i) {
+    auto key = root.key(i);
+    auto v = root.member(i);
+    if (key == "model" && v.is_null()) continue;
+    if (key == "model") {
+      if (!v.is_string() || v.string().empty() || v.string().size() > kMaxModelBytes)
+        return Bad("model must be a non-empty string within the model name limit", "model");
+      r.model = v.string();
+    } else if (key == "input") {
+      if (!r.inputs.empty()) return Bad("duplicate input", "input");
+      auto texts = Texts(v, key, &memory, charge, true, false);
+      if (!texts) return std::unexpected(texts.error());
+      r.inputs = std::move(*texts);
+    } else
+      return Bad("unsupported moderation option", std::string(key));
+  }
+  if (r.model.empty()) return Bad("specify a moderation model", "model");
+  if (r.inputs.empty()) return Bad("input is required", "input");
+  return r;
+}
+
+std::uint64_t RequestBytes(const RerankRequest& r) {
+  return sizeof(r) + r.model.capacity() + r.query.capacity() + TextBytes(r.documents);
+}
+std::uint64_t RequestBytes(const ModerationRequest& r) {
+  return sizeof(r) + r.model.capacity() + TextBytes(r.inputs);
+}
+
+std::expected<std::string, Error> RerankJson(std::string_view id, const RerankRequest& r,
+                                             const RerankResult& result) {
+  const auto& scores = result.scores;
+  if (scores.size() != r.documents.size() ||
+      !std::ranges::all_of(scores, [](float s) { return std::isfinite(s); }))
+    return InvalidOutput();
+  std::vector<std::size_t> order(scores.size());
+  std::iota(order.begin(), order.end(), 0);
+  const auto count = std::min(order.size(), r.top_n.value_or(order.size()));
+  std::partial_sort(
+      order.begin(), order.begin() + static_cast<std::ptrdiff_t>(count), order.end(),
+      [&](auto a, auto b) { return scores[a] == scores[b] ? a < b : scores[a] > scores[b]; });
+  const bool tei = r.protocol == TextProtocol::kTei;
+  std::string out;
+  if (!tei) {
+    out = R"({"id":)" + Quoted(id);
+    if (r.protocol == TextProtocol::kOpenAI) out += R"(,"model":)" + Quoted(r.model);
+    out += R"(,"results":)";
+  }
+  out += '[';
+  for (std::size_t j = 0; j < count; ++j) {
+    auto i = order[j];
+    if (j) out += ',';
+    out += std::format(R"({{"index":{},"{}":{})", i, tei ? "score" : "relevance_score", scores[i]);
+    if (r.return_documents) {
+      if (tei)
+        out += R"(,"text":)" + Quoted(r.documents[i]);
+      else
+        out += R"(,"document":{"text":)" + Quoted(r.documents[i]) + "}";
+    }
+    out += '}';
+  }
+  out += ']';
+  if (tei) return out;
+  if (r.protocol == TextProtocol::kCohere)
+    return out + CohereMeta("search_units", result.search_units);
+  return out + std::format(R"(,"usage":{{"prompt_tokens":{},"total_tokens":{}}}}})",
+                           result.prompt_tokens, result.prompt_tokens);
+}
+
+std::expected<std::string, Error> ModerationJson(std::string_view id, const ModerationRequest& r,
+                                                 const ModerationResult& result) {
+  if (result.results.size() != r.inputs.size()) return InvalidOutput();
+  std::string out = R"({"id":)" + Quoted(id) + R"(,"model":)" + Quoted(r.model) + R"(,"results":[)";
+  for (const auto& verdict : result.results) {
+    if (verdict.categories.empty()) return InvalidOutput();
+    if (out.back() != '[') out += ',';
+    out += std::format(R"({{"flagged":{},"categories":{{)", verdict.flagged);
+    std::string scores;
+    for (const auto& [name, c] : verdict.categories) {
+      if (name.empty() || !(c.score >= 0 && c.score <= 1)) return InvalidOutput();
+      if (!scores.empty()) {
+        out += ',';
+        scores += ',';
+      }
+      out += Quoted(name) + ":" + std::format("{}", c.flagged);
+      scores += Quoted(name) + ":" + std::format("{}", c.score);
+    }
+    out += R"(},"category_scores":{)" + scores + "}}";
+  }
+  return out + "]}";
+}
+
+std::expected<EmbeddingRequest, Error> ParseEmbeddingRequest(std::string_view body,
+                                                             RequestMemory* memory,
+                                                             TextProtocol protocol) {
+  MemoryCharge charge;
+  auto document = TextBody(body, memory, charge);
+  if (!document) return std::unexpected(document.error());
+  auto root = document->root();
+  const bool tei = protocol == TextProtocol::kTei;
+  const bool cohere = protocol == TextProtocol::kCohere;
+  const auto field = tei ? "inputs" : cohere ? "texts" : "input";
   EmbeddingRequest request;
+  request.protocol = protocol;
   Ignored ignored(request.ignored);
+  bool truncate = true;
+  auto direction = Truncation::kEnd;
+  if (cohere) request.truncate = Truncation::kEnd;
   bool has_model = false;
   bool has_input = false;
 
   for (std::size_t k = 0; k < root.size(); ++k) {
     const std::string_view key = root.key(k);
     const json::Value v = root.member(k);
+    if (v.is_null() &&
+        ((tei && (key == "model" || key == "normalize" || key == "truncate" ||
+                  key == "truncation_direction" || key == "prompt_name" || key == "dimensions")) ||
+         (cohere && (key == "truncate" || key == "input_type" || key == "embedding_types" ||
+                     key == "output_dimension"))))
+      continue;
     if (key == "model") {
       if (!v.is_string() || v.string().empty() || v.string().size() > kMaxModelBytes) {
         return Bad(std::format("model must be a string of 1 to {} bytes", kMaxModelBytes), "model");
       }
       request.model = std::string(v.string());
       has_model = true;
-    } else if (key == "input") {
-      if (has_input) {
-        return Bad("duplicate input field", "input");
-      }
+    } else if (key == field) {
+      if (has_input) return Bad("duplicate input", field);
       has_input = true;
-      if (v.is_string()) {
-        if (auto err = ChargeParser(memory, charge, sizeof(std::string) + v.string().size(),
-                                    "embedding input")) {
-          return std::unexpected(*err);
-        }
-        request.inputs.emplace_back(v.string());
-      } else if (v.is_array()) {
-        if (v.size() == 0) {
-          return Bad("input array must not be empty", "input");
-        }
-        if (v.size() > std::numeric_limits<std::uint64_t>::max() / sizeof(std::string)) {
-          return Bad("input array is too large", "input");
-        }
-        if (auto err = ChargeParser(memory, charge,
-                                    static_cast<std::uint64_t>(v.size()) * sizeof(std::string),
-                                    "embedding input array")) {
-          return std::unexpected(*err);
-        }
-        request.inputs.reserve(v.size());
-        for (std::size_t i = 0; i < v.size(); ++i) {
-          const json::Value item = v.at(i);
-          if (!item.is_string()) {
-            return Bad(std::format("input[{}] must be a string", i), "input");
-          }
-          if (auto err = ChargeParser(memory, charge, item.string().size(), "embedding input")) {
-            return std::unexpected(*err);
-          }
-          request.inputs.emplace_back(item.string());
-        }
-      } else {
-        return Bad("input must be a string or a non-empty array of strings", "input");
+      auto texts = Texts(v, key, memory, charge, !cohere, false, !tei && !cohere);
+      if (!texts) return std::unexpected(texts.error());
+      request.inputs = std::move(*texts);
+    } else if (tei && (key == "normalize" || key == "truncate")) {
+      if (!v.is_bool()) return Bad("expected boolean", std::string(key));
+      if (key == "normalize")
+        request.normalize = v.boolean();
+      else
+        truncate = v.boolean();
+    } else if (tei && key == "truncation_direction") {
+      auto parsed = TeiDirection(v);
+      if (!parsed) return std::unexpected(parsed.error());
+      direction = *parsed;
+    } else if (tei && key == "prompt_name") {
+      if (!v.is_string()) return Bad("prompt_name must be a string", "prompt_name");
+      return Bad("named prompts are unsupported", "prompt_name");
+    } else if (cohere && key == "truncate") {
+      if (!v.is_string()) return Bad("truncate must be a string", "truncate");
+      if (v.string() == "START")
+        request.truncate = Truncation::kStart;
+      else if (v.string() == "END")
+        request.truncate = Truncation::kEnd;
+      else if (v.string() == "NONE")
+        request.truncate = Truncation::kNone;
+      else
+        return Bad("invalid truncate", "truncate");
+    } else if (cohere && key == "input_type") {
+      if (!v.is_string()) return Bad("input_type must be a string", "input_type");
+      if (v.string() != "search_query" && v.string() != "search_document" &&
+          v.string() != "classification" && v.string() != "clustering")
+        return Bad("invalid input_type", "input_type");
+      request.input_type = v.string();
+      ignored.Add("", key);
+    } else if (cohere && key == "embedding_types") {
+      if (!v.is_array())
+        return Bad("embedding_types must be an array of strings", "embedding_types");
+      for (std::size_t i = 0; i < v.size(); ++i)
+        if (!v.at(i).is_string())
+          return Bad("embedding_types must be an array of strings", "embedding_types");
+      if (v.size() != 1 || v.at(0).string() != "float")
+        return Bad("only float embeddings are supported", "embedding_types");
+    } else if (key == (cohere ? "output_dimension" : "dimensions")) {
+      if (v.is_null()) continue;
+      const auto n = v.int64();
+      if (!n || *n < 1 || std::cmp_greater(*n, std::numeric_limits<std::uint32_t>::max())) {
+        return Bad(std::format("{} must be a positive integer", key), std::string(key));
       }
-    } else if (key == "encoding_format") {
+      request.dimensions = static_cast<std::uint32_t>(*n);
+    } else if (tei || cohere)
+      return Bad("unsupported embedding option", std::string(key));
+    else if (key == "encoding_format") {
       if (v.is_null()) continue;
       if (!v.is_string()) {
         return Bad(R"(encoding_format must be "float" or "base64")", "encoding_format");
@@ -141,13 +402,6 @@ std::expected<EmbeddingRequest, Error> ParseEmbeddingRequest(std::string_view bo
       } else {
         return Bad(R"(encoding_format must be "float" or "base64")", "encoding_format");
       }
-    } else if (key == "dimensions") {
-      if (v.is_null()) continue;
-      const auto n = v.int64();
-      if (!n || *n < 1 || std::cmp_greater(*n, std::numeric_limits<std::uint32_t>::max())) {
-        return Bad("dimensions must be a positive integer", "dimensions");
-      }
-      request.dimensions = static_cast<std::uint32_t>(*n);
     } else if (key == "user") {
       if (!v.is_null() && !v.is_string()) {
         return Bad("user must be a string", "user");
@@ -157,6 +411,8 @@ std::expected<EmbeddingRequest, Error> ParseEmbeddingRequest(std::string_view bo
     }
   }
 
+  if (tei) request.truncate = truncate ? direction : Truncation::kNone;
+  if (!has_model && cohere) return Bad("model is required", "model");
   if (!has_model) {
     const std::string_view fallback = DefaultModelScope::Current();
     if (!fallback.empty()) {
@@ -167,23 +423,22 @@ std::expected<EmbeddingRequest, Error> ParseEmbeddingRequest(std::string_view bo
     }
   }
   if (!has_input || request.inputs.empty()) {
-    return Bad("input is required", "input");
+    return Bad(std::format("{} is required", field), field);
   }
   return request;
 }
 
 std::uint64_t RequestBytes(const EmbeddingRequest& request) {
-  std::uint64_t bytes = sizeof(EmbeddingRequest) + request.model.capacity();
-  bytes += request.inputs.capacity() * sizeof(std::string);
-  for (const std::string& s : request.inputs) bytes += s.capacity();
-  bytes += request.ignored.capacity() * sizeof(std::string);
-  for (const std::string& s : request.ignored) bytes += s.capacity();
-  return bytes;
+  return sizeof(request) + request.model.capacity() + request.input_type.capacity() +
+         TextBytes(request.inputs) + TextBytes(request.ignored);
 }
 
 std::expected<std::string, Error> EmbeddingJson(std::string_view model,
                                                 const EmbeddingRequest& request,
-                                                const EmbeddingResult& result) {
+                                                const EmbeddingResult& result,
+                                                std::string_view id) {
+  if (result.embeddings.size() != request.inputs.size()) return InvalidOutput();
+  const bool openai = request.protocol == TextProtocol::kOpenAI && !request.ollama;
   for (const auto& vec : result.embeddings) {
     for (const float v : vec) {
       if (!std::isfinite(v)) {
@@ -197,10 +452,15 @@ std::expected<std::string, Error> EmbeddingJson(std::string_view model,
   }
   std::string out;
   out.reserve(128 + (result.embeddings.size() * 256));
-  out += request.ollama ? R"({"embeddings":[)" : R"({"object":"list","data":[)";
+  if (request.protocol == TextProtocol::kTei)
+    out += '[';
+  else if (request.protocol == TextProtocol::kCohere)
+    out = R"({"id":)" + Quoted(id) + R"(,"embeddings":{"float":[)";
+  else
+    out += request.ollama ? R"({"embeddings":[)" : R"({"object":"list","data":[)";
   for (std::size_t i = 0; i < result.embeddings.size(); ++i) {
     if (i > 0) out += ',';
-    if (!request.ollama) {
+    if (openai) {
       out += R"({"object":"embedding","index":)";
       out += std::to_string(i);
       out += ",\"embedding\":";
@@ -215,7 +475,16 @@ std::expected<std::string, Error> EmbeddingJson(std::string_view model,
       }
       out += ']';
     }
-    if (!request.ollama) out += '}';
+    if (openai) out += '}';
+  }
+  if (request.protocol == TextProtocol::kTei) return out + "]";
+  if (request.protocol == TextProtocol::kCohere) {
+    out += R"(]},"texts":[)";
+    for (const auto& text : request.inputs) {
+      if (out.back() != '[') out += ',';
+      out += Quoted(text);
+    }
+    return out + "]" + CohereMeta("input_tokens", result.prompt_tokens);
   }
   out += "],\"model\":";
   out += Quoted(model);

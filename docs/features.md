@@ -283,7 +283,8 @@ and the first three additions; D-044 completes this triage.
 | JSON/schema-constrained output and strict tool arguments | confirmed | Owner approved 2026-09-22, D-043: standard response_format JSON-object/schema and strict tools plus vLLM structured_outputs.json; documented subset, explicit unsupported/incomplete handling; M7, with the daily-driver models |
 | Regex/grammar constrained-output extensions | deferred | Owner approved 2026-09-22, D-043: revisit for a concrete client requirement, earliest after validated JSON/schema support; no automatic milestone delivery |
 | Per-model reasoning output/control contract | confirmed | Owner approved 2026-09-22, D-043: protocol-compatible reasoning/final/tool fields and streaming, including vLLM reasoning; advertise model-supported controls and reject unsupported settings; M7, with the daily-driver models |
-| Reranking alongside embeddings | confirmed | Owner approved 2026-09-22, D-044: existing rerank/v1/v2 contracts where supported, tested with unmodified retrieval clients and validated models; M10 |
+| Text moderation | confirmed | M4.1 `/v1/moderations` contract and discovery, native guardrail models and qualification pending |
+| Reranking alongside embeddings | confirmed | Owner approved 2026-09-22, D-044: existing rerank/v1/v2 contracts where supported, M4.1 HTTP and backend contracts implemented, native weights and unmodified client validation pending |
 | Prometheus metrics and compatible health/load queries | confirmed | Owner approved 2026-09-22, D-044: /metrics, compatible queries, metric names reused only with matching meaning; paging measurements separate, bounded labels and authorization; M6 |
 | Raw Completions and bounded token/logprob diagnostics | confirmed | Owner approved 2026-09-22, D-044: OpenAI-compatible /v1/completions, standard log-probability fields and bounded vLLM-compatible token diagnostics; M10 |
 | LoRA adapters | deferred | Owner approved deferral 2026-09-22, D-044: concrete adapter workload required; earliest M9 planning after validated base-model execution, not automatic delivery |
@@ -346,7 +347,7 @@ clients generate images) are in
 | Speech recognition (`/v1/audio/transcriptions`) | confirmed | D-101, M3.5: on the audio carrier, for Open WebUI's and LibreChat's voice input |
 | Google Gemini API (`generateContent`, streaming, `countTokens`, models) | confirmed | D-101, M5: for Gemini CLI and the google-genai SDKs by base URL; HTTPS off loopback |
 | Fill-in-the-middle code completion (`suffix`, `/v1/fim/completions`, `/infill`) | confirmed | D-101, M5 (Ollama's `suffix` with the M10 profile): Continue, Tabby, Twinny, llama.vscode, Zed edit predictions; models with FIM tokens confirmed at entry |
-| Embedding and rerank client shapes (TEI `/embed` and `/rerank`, Cohere `/v2/embed`, Ollama `/api/embed`, Cohere and Jina rerank) | confirmed | D-101, Ollama `/api/embed` in M4.1, remaining shapes in M10 with the pooled outputs |
+| Embedding and rerank client shapes (TEI `/embed` and `/rerank`, Cohere `/v2/embed`, Ollama `/api/embed`, Cohere and Jina rerank) | confirmed | D-101, M4.1 text adapters share embedding dispatch. Reranking requires a registered backend |
 | Responses hosted `image_generation` tool; `/v1/images/variations` | rejected | Owner approved exclusion 2026-10-02, D-101: no client sends the tool to a custom provider; variations are retired upstream |
 
 ## Platforms

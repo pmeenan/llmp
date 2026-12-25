@@ -19,6 +19,7 @@
 #include <ranges>
 #include <span>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -589,16 +590,18 @@ void Server::Serve(Pending& pending, int wake_fd, const std::function<bool()>& o
     Progress(Phase::kIdle, 0);
     return;
   }
-  if (pending.embedding) {
-    // Embedding requests to one model batch (rule 11), as decisions do.
+  // Gather only peers for the same operation and model. Each member retains
+  // its own protocol, cancellation state and response.
+  const auto text_batch = [&]<class Request>(std::optional<Request> Pending::* field,
+                                             std::size_t capacity, auto batch,
+                                             std::string_view operation) {
     std::deque<Pending> peers;
-    const auto capacity = backend_.EmbeddingBatchCapacity(pending.embedding->model);
+    const auto& model = (pending.*field)->model;
     std::vector<std::optional<std::string>> peer_recovered;
     {
       const std::scoped_lock lock(mutex_);
       for (auto at = queue_.begin(); at != queue_.end() && 1 + peers.size() < capacity;) {
-        if (at->embedding && at->embedding->model == pending.embedding->model &&
-            !at->channel->gone) {
+        if ((*at).*field && ((*at).*field)->model == model && !at->channel->gone) {
           at->channel->queued = false;
           running_.push_back(at->channel);
           at->started = Clock::now();
@@ -614,59 +617,92 @@ void Server::Serve(Pending& pending, int wake_fd, const std::function<bool()>& o
     std::vector<Pending*> members{&pending};
     for (auto& peer : peers) members.push_back(&peer);
     std::deque<Stream> streams;
-    std::vector<const EmbeddingRequest*> requests;
+    std::vector<const Request*> requests;
     std::vector<Exchange*> exchanges;
     std::vector<Clock::time_point> starts;
     for (auto* member : members) {
-      if (!member->embedding) continue;
       starts.push_back(member->started.value_or(started));
       streams.emplace_back(*this, *member, wake_fd, on_wake, starts.back());
-      requests.push_back(&*member->embedding);
+      requests.push_back(&*(member->*field));
       exchanges.push_back(&streams.back());
     }
-    auto results = backend_.EmbedBatch(requests, exchanges);
+    auto results = (backend_.*batch)(requests, exchanges);
     for (std::size_t i = 0; i < members.size(); ++i) {
       auto& member = *members[i];
-      if (!member.embedding) continue;
-      const auto result =
+      const auto& request = *(member.*field);
+      auto result =
           i < results.size()
               ? std::move(results[i])
-              : std::expected<EmbeddingResult, Error>(std::unexpected(server_detail::Refusal(
-                    500, "the embedding batch returned no result", "server_error")));
+              : typename decltype(results)::value_type(std::unexpected(server_detail::Refusal(
+                    500, "the backend batch returned no result", "server_error")));
+      if (!exchanges[i]->Continue())
+        result = std::unexpected(server_detail::Refusal(499, "request cancelled", "cancelled"));
       int status = result ? 200 : result.error().status;
       std::string body;
-      if (result) {
-        auto serialized = EmbeddingJson(member.embedding->ollama ? member.channel->requested_model
-                                        : result->model.empty()  ? member.embedding->model
-                                                                 : result->model,
-                                        *member.embedding, *result);
-        if (serialized) {
-          body = std::move(*serialized);
-          if (member.embedding->ollama) {
-            const auto parts = member.breakdown.Finish(member.channel->queued_at, Clock::now());
-            body.pop_back();
-            body += std::format(R"(,"total_duration":{:.0f},"load_duration":{:.0f}}})",
-                                parts.wall * 1e9, parts.paging * 1e9);
+      if constexpr (std::is_same_v<Request, EmbeddingRequest>) {
+        if (result) {
+          auto serialized = EmbeddingJson(member.embedding->ollama ? member.channel->requested_model
+                                          : result->model.empty()  ? member.embedding->model
+                                                                   : result->model,
+                                          *member.embedding, *result, member.channel->id);
+          if (serialized) {
+            body = std::move(*serialized);
+            if (member.embedding->ollama) {
+              const auto parts = member.breakdown.Finish(member.channel->queued_at, Clock::now());
+              body.pop_back();
+              body += std::format(R"(,"total_duration":{:.0f},"load_duration":{:.0f}}})",
+                                  parts.wall * 1e9, parts.paging * 1e9);
+            }
+          } else {
+            status = serialized.error().status;
+            body = member.embedding->ollama ? OllamaErrorJson(serialized.error().message)
+                                            : ErrorJson(serialized.error());
           }
         } else {
-          status = serialized.error().status;
-          body = member.embedding->ollama ? OllamaErrorJson(serialized.error().message)
-                                          : ErrorJson(serialized.error());
+          body = member.embedding->ollama ? OllamaErrorJson(result.error().message)
+                                          : ErrorJson(result.error());
         }
+        RecordKeepAlive(*member.channel, status);
       } else {
-        body = member.embedding->ollama ? OllamaErrorJson(result.error().message)
-                                        : ErrorJson(result.error());
+        auto serialized = [&]() -> std::expected<std::string, Error> {
+          if (!result) return std::unexpected(result.error());
+          if constexpr (std::is_same_v<Request, RerankRequest>)
+            return RerankJson(member.channel->id, request, *result);
+          else
+            return ModerationJson(member.channel->id, request, *result);
+        }();
+        status = serialized ? 200 : serialized.error().status;
+        body = serialized ? std::move(*serialized) : ErrorJson(serialized.error());
       }
-      RecordKeepAlive(*member.channel, status);
       Respond(member, status, server_detail::kJson, std::move(body));
-      Log(std::format("request {}: {} {} (embeddings, a batch of {}), {} vectors, {:.3f} s",
-                      member.channel->id, member.embedding->model, status, members.size(),
-                      result ? result->embeddings.size() : 0, Seconds(Clock::now() - starts[i])));
+      const auto count = [&]() -> std::size_t {
+        if (!result) return 0;
+        if constexpr (std::is_same_v<Request, EmbeddingRequest>)
+          return result->embeddings.size();
+        else if constexpr (std::is_same_v<Request, RerankRequest>)
+          return result->scores.size();
+        else
+          return result->results.size();
+      }();
+      Log(std::format("request {}: {} {} ({}, a batch of {}), {} {}, {:.3f} s", member.channel->id,
+                      model, status, operation, members.size(), count,
+                      std::is_same_v<Request, EmbeddingRequest> ? "vectors" : "results",
+                      Seconds(Clock::now() - starts[i])));
     }
     backend_.AfterResponse();
     Progress(Phase::kIdle, 0);
-    return;
-  }
+  };
+  if (pending.rerank)
+    return text_batch(&Pending::rerank, backend_.RerankBatchCapacity(pending.rerank->model),
+                      &Backend::RerankBatch, "rerank");
+  if (pending.moderation)
+    return text_batch(&Pending::moderation,
+                      backend_.ModerationBatchCapacity(pending.moderation->model),
+                      &Backend::ModerateBatch, "moderation");
+  if (pending.embedding)
+    return text_batch(&Pending::embedding,
+                      backend_.EmbeddingBatchCapacity(pending.embedding->model),
+                      &Backend::EmbedBatch, "embeddings");
   if (pending.image_gen) {
     // Image requests to one model batch (rule 11, slice IMGB), as decisions
     // do: the queued requests to this request's model join it, up to what

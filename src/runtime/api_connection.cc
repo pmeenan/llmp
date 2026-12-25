@@ -542,6 +542,10 @@ bool ModelCompatibleWithRoute(const ModelInfo& m, Route route) {
       return m.decision;
     case Route::kEmbeddings:
       return m.embedding;
+    case Route::kRerank:
+      return m.rerank;
+    case Route::kModeration:
+      return m.moderation;
     case Route::kImageGeneration:
     case Route::kImageEdit:
     case Route::kSdTxt2Img:
@@ -588,6 +592,16 @@ std::string_view DefaultModelForRoute(std::span<const ModelInfo> models, Route r
         if (m.decision) return m.name;
       }
       return {};
+    case Route::kRerank:
+    case Route::kModeration: {
+      std::string_view only;
+      for (const auto& m : models) {
+        if (!ModelCompatibleWithRoute(m, route)) continue;
+        if (!only.empty()) return {};
+        only = m.name;
+      }
+      return only;
+    }
     case Route::kEmbeddings:
       for (const ModelInfo& m : models) {
         if (m.embedding) return m.name;
@@ -2479,15 +2493,18 @@ std::optional<Server::HeadRefusal> Server::Screen(const Connection& c,
       request.path != "/infill" && request.path != "/v1/messages" &&
       request.path != "/v1/messages/count_tokens" && request.path != "/v1/responses" &&
       request.path != "/v1/systemone" && request.path != "/v1/embeddings" &&
-      request.path != "/v1/images/generations" && request.path != "/v1/images/edits" &&
-      request.path != "/v1/audio/speech" && request.path != "/v1/audio/transcriptions" &&
-      request.path != "/sdapi/v1/txt2img" && request.path != "/sdapi/v1/img2img" &&
-      request.path != "/v1/videos") {
+      request.path != "/embed" && request.path != "/v2/embed" && request.path != "/rerank" &&
+      request.path != "/v1/rerank" && request.path != "/v2/rerank" &&
+      request.path != "/v1/moderations" && request.path != "/v1/images/generations" &&
+      request.path != "/v1/images/edits" && request.path != "/v1/audio/speech" &&
+      request.path != "/v1/audio/transcriptions" && request.path != "/sdapi/v1/txt2img" &&
+      request.path != "/sdapi/v1/img2img" && request.path != "/v1/videos") {
     return refuse(Refusal(
         404,
         "no such route; this runtime serves /v1/chat/completions, "
         "/tokenize, /detokenize, /v1/completions, /v1/messages, /v1/responses, /v1/systemone, "
-        "/v1/embeddings, /v1/images/generations, "
+        "/v1/embeddings, /embed, /v2/embed, /rerank, /v1/rerank, /v2/rerank, /v1/moderations, "
+        "/v1/images/generations, "
         "/v1/images/edits, /v1/audio/speech, /v1/audio/transcriptions, "
         "/sdapi/v1/txt2img, /sdapi/v1/img2img, /v1/videos and /v1/models"));
   }
@@ -3458,6 +3475,8 @@ void Server::OnRequest(Connection& c, http::Request request) {
   } else {
     parse->client_default_model = std::string(DefaultModelForRoute(models_, route));
   }
+  if (request.path == "/embed" || request.path == "/rerank") parse->protocol = TextProtocol::kTei;
+  if (request.path.starts_with("/v2/")) parse->protocol = TextProtocol::kCohere;
   parse->model_aliases = options_.model_aliases;
   if (const auto gem = MatchGeminiPath(request.path)) {
     parse->gemini_model = std::string(gem->model);
@@ -3949,6 +3968,8 @@ void Server::OnParsed(Connection& c, Parse& parse) {
       if (literal) literal->options.model = resolved;
       if (systemone) systemone->model = resolved;
       if (embedding) embedding->model = resolved;
+      if (parse.rerank) parse.rerank->model = resolved;
+      if (parse.moderation) parse.moderation->model = resolved;
       if (image_gen) image_gen->model = resolved;
       if (audio_speech) audio_speech->model = resolved;
       if (audio_transcription) audio_transcription->model = resolved;
@@ -4036,11 +4057,15 @@ void Server::OnParsed(Connection& c, Parse& parse) {
   if ((route == Route::kAudioSpeech && !model->speech) ||
       (route == Route::kAudioTranscription && !model->transcription) ||
       (route == Route::kSystemOne && !model->decision) ||
+      (route == Route::kRerank && !model->rerank) ||
+      (route == Route::kModeration && !model->moderation) ||
       (route == Route::kEmbeddings && !model->embedding)) {
     const std::string_view kind = [&]() -> std::string_view {
       if (route == Route::kAudioSpeech) return "speech synthesis";
       if (route == Route::kAudioTranscription) return "audio transcription";
       if (route == Route::kEmbeddings) return "embedding";
+      if (route == Route::kRerank) return "reranking";
+      if (route == Route::kModeration) return "moderation";
       return "schema decision";
     }();
     Error error = Refusal(400, std::format("The requested model is not a {} pipeline", kind),
@@ -4309,6 +4334,8 @@ void Server::OnParsed(Connection& c, Parse& parse) {
         pending.literal = std::move(literal);
         pending.systemone = std::move(systemone);
         pending.embedding = std::move(embedding);
+        pending.rerank = std::move(parse.rerank);
+        pending.moderation = std::move(parse.moderation);
         pending.image_gen = std::move(image_gen);
         pending.audio_speech = std::move(audio_speech);
         pending.audio_transcription = std::move(audio_transcription);

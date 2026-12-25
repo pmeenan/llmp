@@ -248,7 +248,7 @@ struct RouteDescriptor {
   bool is_image_edit;
 };
 
-inline constexpr std::array<RouteDescriptor, 22> kRouteDescriptors = {{
+inline constexpr std::array<RouteDescriptor, 24> kRouteDescriptors = {{
     {.route = Route::kChat,
      .id_prefix = "chatcmpl-",
      .stream_route = StreamRoute::kChatCompletions,
@@ -394,6 +394,24 @@ inline constexpr std::array<RouteDescriptor, 22> kRouteDescriptors = {{
      .allows_stream = false,
      .is_sd_webui = false,
      .is_image_edit = false},
+    {.route = Route::kRerank,
+     .id_prefix = "rank-",
+     .stream_route = StreamRoute::kChatCompletions,
+     .cooperative = false,
+     .needs_dispatcher_slot = true,
+     .requires_text_model = false,
+     .allows_stream = false,
+     .is_sd_webui = false,
+     .is_image_edit = false},
+    {.route = Route::kModeration,
+     .id_prefix = "modr-",
+     .stream_route = StreamRoute::kChatCompletions,
+     .cooperative = false,
+     .needs_dispatcher_slot = true,
+     .requires_text_model = false,
+     .allows_stream = false,
+     .is_sd_webui = false,
+     .is_image_edit = false},
     {.route = Route::kGeminiGenerate,
      .id_prefix = "gem-",
      .stream_route = StreamRoute::kGemini,
@@ -484,7 +502,10 @@ inline std::optional<Route> ClassifyPostRoute(std::string_view path) {
   if (path == "/v1/audio/speech") return Route::kAudioSpeech;
   if (path == "/v1/audio/transcriptions") return Route::kAudioTranscription;
   if (path == "/v1/videos") return Route::kVideoJob;
-  if (path == "/v1/embeddings") return Route::kEmbeddings;
+  if (path == "/v1/moderations") return Route::kModeration;
+  if (path == "/rerank" || path == "/v1/rerank" || path == "/v2/rerank") return Route::kRerank;
+  if (path == "/v1/embeddings" || path == "/embed" || path == "/v2/embed")
+    return Route::kEmbeddings;
   if (const auto gem = MatchGeminiPath(path)) {
     if (gem->endpoint == GeminiEndpoint::kGenerateContent) return Route::kGeminiGenerate;
     if (gem->endpoint == GeminiEndpoint::kStreamGenerateContent) {
@@ -1009,6 +1030,7 @@ struct Server::Parse {
   std::shared_ptr<Channel> channel;
   Route route = Route::kChat;
   std::string default_model;
+  TextProtocol protocol = TextProtocol::kOpenAI;
   std::string client_default_model;
   std::map<std::string, std::string> model_aliases;
   std::string gemini_model;
@@ -1030,6 +1052,8 @@ struct Server::Parse {
   std::optional<CompletionRequest> literal;
   std::optional<SystemOneRequest> systemone;
   std::optional<EmbeddingRequest> embedding;
+  std::optional<RerankRequest> rerank;
+  std::optional<ModerationRequest> moderation;
   std::optional<ImageGenerationRequest> image_gen;
   std::optional<AudioSpeechRequest> audio_speech;
   std::optional<AudioTranscriptionRequest> audio_transcription;
@@ -1158,11 +1182,34 @@ struct Server::Parse {
         }
         break;
       }
+      case Route::kRerank: {
+        auto raw = ParseRerankRequest(input, memory, protocol);
+        if (raw) {
+          rerank = std::move(*raw);
+          parsed = ChatRequest{};
+          parsed->model = rerank->model;
+        } else {
+          parsed = std::unexpected(raw.error());
+        }
+        break;
+      }
+      case Route::kModeration: {
+        auto raw = ParseModerationRequest(input, memory);
+        if (raw) {
+          moderation = std::move(*raw);
+          parsed = ChatRequest{};
+          parsed->model = moderation->model;
+        } else {
+          parsed = std::unexpected(raw.error());
+        }
+        break;
+      }
       case Route::kEmbeddings: {
-        auto raw = ParseEmbeddingRequest(input, &memory);
+        auto raw = ParseEmbeddingRequest(input, &memory, protocol);
         if (raw) {
           embedding = std::move(*raw);
           embedding->ollama = channel->ollama == Ollama::kEmbed;
+          if (embedding->ollama) embedding->truncate = Truncation::kEnd;
           ChatRequest req;
           req.model = embedding->model;
           parsed = std::move(req);
@@ -1263,6 +1310,8 @@ struct Server::Parse {
         if (audio_speech) return RequestBytes(*audio_speech);
         if (systemone) return RequestBytes(*systemone);
         if (embedding) return RequestBytes(*embedding);
+        if (rerank) return RequestBytes(*rerank);
+        if (moderation) return RequestBytes(*moderation);
         if (literal) return RequestBytes(*literal);
         return RequestBytes(*parsed);
       }();
@@ -1271,6 +1320,8 @@ struct Server::Parse {
         literal.reset();
         systemone.reset();
         embedding.reset();
+        rerank.reset();
+        moderation.reset();
         image_gen.reset();
         audio_speech.reset();
         audio_transcription.reset();
@@ -1281,6 +1332,8 @@ struct Server::Parse {
       literal.reset();
       systemone.reset();
       embedding.reset();
+      rerank.reset();
+      moderation.reset();
       image_gen.reset();
       audio_speech.reset();
       audio_transcription.reset();

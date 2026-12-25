@@ -1276,7 +1276,11 @@ std::vector<std::expected<api::EmbeddingResult, api::Error>> NodeBackend::EmbedB
     p.sequences.reserve(requests[i]->inputs.size());
     std::optional<api::Error> err;
     for (const std::string& text : requests[i]->inputs) {
-      auto toks = emb->TokenizeInput(text);
+      if (!exchanges[i]->Continue()) {
+        err = Failure(499, "embedding cancelled during tokenization", "cancelled");
+        break;
+      }
+      auto toks = emb->TokenizeInput(text, requests[i]->truncate);
       if (!toks) {
         err = toks.error();
         break;
@@ -1329,6 +1333,7 @@ std::vector<std::expected<api::EmbeddingResult, api::Error>> NodeBackend::EmbedB
   // requests execute in one batched wave and truncate/normalize per sequence.
   std::vector<std::vector<std::int32_t>> all_seqs;
   std::vector<std::optional<std::uint32_t>> all_dims;
+  std::vector<std::uint8_t> normalize;
   std::vector<std::pair<std::size_t, std::size_t>> slices;
   slices.reserve(live.size());
   for (const auto i : live) {
@@ -1338,13 +1343,14 @@ std::vector<std::expected<api::EmbeddingResult, api::Error>> NodeBackend::EmbedB
     for (auto& seq : prep->sequences) {
       all_seqs.push_back(std::move(seq));
       all_dims.push_back(requests[i]->dimensions);
+      normalize.push_back(requests[i]->normalize);
     }
     slices.emplace_back(start, all_seqs.size() - start);
   }
   const auto go_on = [&] {
     return std::ranges::any_of(live, [&](std::size_t i) { return exchanges[i]->Continue(); });
   };
-  auto vectors = emb->EmbedTokens(all_seqs, all_dims, go_on);
+  auto vectors = emb->EmbedTokens(all_seqs, all_dims, go_on, normalize);
   if (!vectors) {
     std::optional<api::Error> hung;
     if (server_.node().TakeHangCancelled())

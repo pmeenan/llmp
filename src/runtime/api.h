@@ -419,7 +419,57 @@ struct SystemOneResult {
 
 enum class EmbeddingFormat : std::uint8_t { kFloat, kBase64 };
 
+enum class TextProtocol : std::uint8_t { kOpenAI, kTei, kCohere };
+enum class Truncation : std::uint8_t { kNone, kStart, kEnd };
+
+struct RerankRequest {
+  TextProtocol protocol = TextProtocol::kOpenAI;
+  std::string model;
+  std::string query;
+  std::vector<std::string> documents;
+  std::optional<std::size_t> top_n;
+  bool return_documents = false;
+  bool raw_scores = false;
+  Truncation truncate = Truncation::kNone;
+};
+struct RerankResult {
+  // One finite score per document in input order, raw only when requested.
+  std::vector<float> scores;
+  std::uint64_t prompt_tokens = 0;
+  std::uint64_t search_units = 0;  // Cohere usage supplied by the backend.
+};
+struct ModerationRequest {
+  std::string model;
+  std::vector<std::string> inputs;
+};
+struct ModerationCategory {
+  bool flagged;
+  float score;
+};
+struct ModerationVerdict {
+  bool flagged;
+  std::map<std::string, ModerationCategory> categories;
+};
+struct ModerationResult {
+  std::vector<ModerationVerdict> results;
+};
+std::expected<RerankRequest, Error> ParseRerankRequest(std::string_view body, RequestMemory& memory,
+                                                       TextProtocol protocol);
+std::expected<ModerationRequest, Error> ParseModerationRequest(std::string_view body,
+                                                               RequestMemory& memory);
+std::uint64_t RequestBytes(const RerankRequest& request);
+std::uint64_t RequestBytes(const ModerationRequest& request);
+std::expected<std::string, Error> RerankJson(std::string_view id, const RerankRequest& request,
+                                             const RerankResult& result);
+std::expected<std::string, Error> ModerationJson(std::string_view id,
+                                                 const ModerationRequest& request,
+                                                 const ModerationResult& result);
+
 struct EmbeddingRequest {
+  TextProtocol protocol = TextProtocol::kOpenAI;
+  bool normalize = true;
+  Truncation truncate = Truncation::kNone;
+  std::string input_type;
   bool ollama = false;
   std::string model;
   std::vector<std::string> inputs;
@@ -434,12 +484,14 @@ struct EmbeddingResult {
   std::uint32_t prompt_tokens = 0;
 };
 
-std::expected<EmbeddingRequest, Error> ParseEmbeddingRequest(std::string_view body,
-                                                             RequestMemory* memory = nullptr);
+std::expected<EmbeddingRequest, Error> ParseEmbeddingRequest(
+    std::string_view body, RequestMemory* memory = nullptr,
+    TextProtocol protocol = TextProtocol::kOpenAI);
 std::uint64_t RequestBytes(const EmbeddingRequest& request);
 std::expected<std::string, Error> EmbeddingJson(std::string_view model,
                                                 const EmbeddingRequest& request,
-                                                const EmbeddingResult& result);
+                                                const EmbeddingResult& result,
+                                                std::string_view id = {});
 
 struct SystemOneRenderedPrompt {
   std::string text;
@@ -1041,6 +1093,7 @@ struct ModelInfo {
   bool video = false;          // true: a video generation pipeline
   bool decision = false;       // true: a schema decision (/v1/systemone) pipeline
   bool rerank = false;
+  bool moderation = false;
   bool embedding = false;  // true: an embedding (/v1/embeddings) pipeline
   bool vision = false;     // true: multimodal vision input supported
   bool tools = true;       // true: tool calling supported on chat route

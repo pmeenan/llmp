@@ -85,7 +85,7 @@ llmpalooza requirements informed by the linked protocol references.
 | `GET /llmp/v1/models`, `GET /llmp/v1/models/{id}` | Added in M3.11 Wave 5 (optional-auth): active + imported model inventory across the configured store (distinct from OpenAI-compatible `GET /v1/models`). |
 | `GET /llmp/v1/catalog`, `GET /llmp/v1/catalog/{id}` | Added in M3.11 Wave 5 (optional-auth): curated qualified model catalog cross-referenced against installed models and the local checkpoint archive (`huggingface_url`, `installed`, `archived`). |
 | `GET /llmp/v1/archive`, `GET /llmp/v1/archive/{repo...}` | Added in M3.11 Wave 5 (optional-auth): checkpoint archive discovery (returns `200 OK` with `"available":false` when unset or unmounted). |
-| `GET /v1/models`, `GET /v1/models/{id}` | List of configured, supported model IDs, including unloaded models, in the OpenAI shape by default and in the Anthropic list shape (from M3.5, with Messages, [plan](plan.md)) when the request carries `anthropic-version` or `x-api-key`. Claude Code's opt-in discovery sends `x-api-key` only when an API key or helper is configured and a bare bearer `Authorization` otherwise; both shapes carry `data[].id`, `display_name` and `description`, which is all Claude Code reads, so a missed discriminator cannot break discovery. Answered from the catalog with no I/O and no redirect, inside Claude Code's 3 s bound. Entries carry `display_name` and `description` naming the actual model behind an alias. Listing does not load weights or promise admission. Entries carry the D-046 OpenRouter metadata fields (`context_length`, `architecture`, `top_provider.max_completion_tokens`, `supported_parameters`, `default_parameters`, `per_request_limits`, `hugging_face_id`) plus M3.11 Wave 5 enrichments (`default`, `aliases`, `format`, `max_slots`, `capabilities` with `modalities`/`streaming`/`tools`/`reasoning`/`json_schema`/`vision`/`audio`/`fim`/`decision_layouts`/`endpoints`, `source_repo`, and `huggingface_url`) with values from the artifact, configured limits and the implemented profile only; pricing and uptime are omitted. Passing `"model": "default"` (or omitting `model`) on inference routes resolves to `client.default_model`, or falls back to the first compatible installed model. |
+| `GET /v1/models`, `GET /v1/models/{id}` | List of configured, supported model IDs, including unloaded models, in the OpenAI shape by default and in the Anthropic list shape (from M3.5, with Messages, [plan](plan.md)) when the request carries `anthropic-version` or `x-api-key`. Claude Code's opt-in discovery sends `x-api-key` only when an API key or helper is configured and a bare bearer `Authorization` otherwise; both shapes carry `data[].id`, `display_name` and `description`, which is all Claude Code reads, so a missed discriminator cannot break discovery. Answered from the catalog with no I/O and no redirect, inside Claude Code's 3 s bound. Entries carry `display_name` and `description` naming the actual model behind an alias. Listing does not load weights or promise admission. Entries carry the D-046 OpenRouter metadata fields (`context_length`, `architecture`, `top_provider.max_completion_tokens`, `supported_parameters`, `default_parameters`, `per_request_limits`, `hugging_face_id`) plus M3.11 Wave 5 enrichments (`default`, `aliases`, `format`, `max_slots`, `capabilities` with `modalities`/`streaming`/`tools`/`reasoning`/`json_schema`/`vision`/`audio`/`fim`/`decision_layouts`/`endpoints`, `source_repo`, and `huggingface_url`) with values from the artifact, configured limits and the implemented profile only; pricing and uptime are omitted. Passing `"model": "default"` (or omitting `model`) on inference routes resolves to `client.default_model`, or falls back to the first compatible installed model, subject to the [retrieval and moderation rules](#retrieval-and-moderation-m41-b2). |
 | `POST /v1/chat/completions` | Text conversations, `file` parts with inline `file_data` or a local `file_id` in user messages: plain text (DocIn-1) or a PDF read page by page from its text layer (DocIn-2b; encrypted PDFs and image-only PDFs on a model without images refuse with `400`) and, for a model that takes images, each page also drawn as an image after its text (DocIn-2c), function tools and tool results (on M3's chat route from M3.5, [plan](plan.md); M5 re-verifies them in acceptance case 2), JSON responses and SSE streaming. Image, audio and video content parts arrive on M3's chat route in M3.5 (D-101) and carry over. |
 | `POST /v1/responses` | Text input/history, instructions, function calls/results, JSON responses and SSE streaming; stateless full-history operation. `input_image` parts for models validated for images (D-101). |
 | `POST /v1/messages` | On the runtime from M3.5 with the Claude Code profile ([plan](plan.md)); M5 re-verifies it. Messages accepts text and system blocks, tools and results, JSON responses and SSE streaming. Plain-text `document` blocks use `text`, `base64` or `content` sources (DocIn-1). A `base64` PDF yields one framed document per page (DocIn-2b), including the page image for vision models (DocIn-2c). Local `file` sources accept a `file_id` for documents and images. Encrypted PDFs, image-only PDFs on models without vision and `url` sources return 400. Honor supported version semantics and handle the beta query independently of routing. `image` blocks for models validated for images (D-101). |
@@ -116,7 +116,7 @@ travels in an extension header (D-045).
 - **OpenCode chat-only `/v1/models` filtering:** When `GET /v1/models` detects
   OpenCode (`User-Agent`, `X-Title`, `Referer`, or `HTTP-Referer` containing
   `opencode`), or receives `X-Llmp-Models-Filter: chat` or `?filter=chat`,
-  non-chat models (image, video, speech, transcription, embedding, decision)
+  non-chat models (image, video, speech, transcription, embedding, rerank, moderation, decision)
   are omitted so chat pickers stay clean while the full catalog remains
   available via unfiltered `/v1/models` and `/mcp` (`list_models`,
   `llmp://models`). Generated `opencode.jsonc` snippets send `"X-Title": "opencode"`
@@ -667,6 +667,42 @@ vision and context per chat alias. For `client=hermes`, merge the object into
 contexts. Vision, embedding, speech, transcription and rerank settings
 depend on the advertised model roles. Rerank needs a serving registration.
 Live client loops and optional provider support still need acceptance tests.
+
+## Retrieval and moderation (M4.1 B2)
+
+These JSON POST routes share inference authentication, request memory,
+cancellation and model aliases. Check each model's `capabilities.endpoints`,
+`rerank` and `moderation` before selecting a pipeline. Discovery lists the
+routes even when no installed model can serve them. Native rerankers and
+guardrails still need weights, independent quality gates and D-142 qualification.
+Unavailable pipelines return errors without scores or verdicts.
+
+- TEI `/embed` accepts `inputs` (one text or a list), optional `model`,
+  `dimensions`, `normalize` (default true) and `truncate` (default true).
+  Both TEI routes trim the end by default. `truncation_direction` accepts
+  `Left` (drop the start) or `Right` (drop the end), also in lowercase.
+  A named prompt is unsupported. Optional nulls act like omitted fields.
+  It returns a list of vectors. Cohere `/v2/embed` takes `model` and `texts`,
+  optional `embedding_types` (only `["float"]`), `truncate` (`NONE`, `START`
+  or `END`, default `END`), `output_dimension` and the text `input_type` hint.
+  The server counts `input_type` as ignored because the current
+  encoder embeds the supplied text verbatim without adding task prefixes.
+  The response includes `embeddings.float`, texts and input token usage.
+- Jina/vLLM `/v1/rerank` and Cohere `/v2/rerank` take `model`, `query` and
+  `documents` (strings, also single-field `{"text":"..."}` objects on v1).
+  Results use original indices and descending relevance, preserving input
+  order on ties. Positive `top_n` limits the list and `return_documents`
+  includes document text. V1 also accepts one document string, optional
+  `user` and `top_n: 0` for all results. V1 reports token usage. V2 defaults
+  to end truncation and reports search units.
+  Chunking and field selection options return 400.
+- TEI `/rerank` accepts `query`, `texts`, optional `model`, `raw_scores`,
+  `truncate`, `truncation_direction` and `return_text`. It returns an array of indices and scores
+  with optional text.
+- OpenAI `/v1/moderations` accepts optional `model` and text `input` (one or
+  a list). Each verdict supplies `flagged`, `categories` and `category_scores`.
+  On this route and TEI rerank, omitting the model requires a compatible
+  configured default or exactly one compatible installed model.
 
 ## Local files, batches and SD WebUI (M4.1 B1)
 

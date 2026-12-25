@@ -19,6 +19,18 @@ numeric limits are still to specify, and nothing here claims implementation
 or client compatibility. Delivery milestones are in
 [plan.md's milestone ladder](plan.md#milestone-ladder).
 
+## M4.1 retrieval and moderation
+
+TEI `/embed` and Cohere `/v2/embed` share the batched text encoder.
+`/v1/rerank`, `/v2/rerank`, `/rerank` and `/v1/moderations` have HTTP
+and batched backend contracts. V1 rerank accepts a single document string,
+optional `user` and zero `top_n` for all results. TEI and Cohere default to
+end truncation. TEI supports `truncation_direction`, and both embedding
+routes accept reduced dimensions. Cohere `input_type` is counted as ignored.
+The corresponding discovery flags require a
+registered model. Native cross-encoder and guardrail qualification remains
+open. See the [wire contracts](client-api-baseline.md#retrieval-and-moderation-m41-b2).
+
 ## Recommendation
 
 Keep the three accepted inference protocols and add a versioned llmpalooza
@@ -223,7 +235,7 @@ hosting. Such hosting remains a non-goal (vision.md).
 | Next | Interactive/background class, maximum queue wait/deadline, output budget, optional affinity | Scheduler enforces priorities and starvation bounds. Timeout initiates cancellation, not backing reclamation. Affinity is a preference; explicit node constraints may fail admission. |
 | Next | Capability filters and explicit fallback policy | Keep exact-model selection as default. Any alternative model/quantization requires client opt-in and reports actual identity; no silent fallback. |
 | Next | Progress/events for import, warm, placement, drain and request state | Bounded replay window/cursors, gap indication and snapshot recovery; no prompt contents. Disconnecting an observer does not cancel an independent job. |
-| Later | Embeddings, repeatable generation configuration | Require concrete workloads, numerical/output contracts and resource budgets before adding endpoints. Tokenizer/template identity improves reproducibility but is not a determinism promise. |
+| Later | Multimodal embeddings, repeatable generation configuration | Require concrete workloads, numerical/output contracts and resource budgets before adding endpoints. Tokenizer/template identity improves reproducibility but is not a determinism promise. |
 
 ## Staging and validation
 
@@ -231,7 +243,7 @@ D-041 adds discovery to M5, targeted continuation close to M6, and cluster
 availability to M6a. The milestone ladder (plan.md, renumbered by D-087)
 places import and download jobs in M5; warm jobs, priorities, queue waits, cancellation and
 progress events in M6; archive and peer replication in M6a; and the Ollama
-subset, text resources, MCP, application permissions and embeddings in M10.
+subset, text resources, MCP, application permissions and embeddings originally in M10. M4.1 pulled forward Ollama inference, embeddings, reranking and moderation contracts.
 D-101 moves image, video and audio file inputs to M3.5 and M4 with their
 model families, and adds media generation routes in M3.5. MCP follows the
 native management API.

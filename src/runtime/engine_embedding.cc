@@ -35,7 +35,7 @@ api::Error EmbeddingError(int status, std::string message, std::string code = {}
 }  // namespace
 
 std::expected<std::vector<std::int32_t>, api::Error> EmbeddingModel::TokenizeInput(
-    std::string_view text) const {
+    std::string_view text, api::Truncation truncate) const {
   if (!has_paged()) {
     return std::unexpected(EmbeddingError(500, "embedding model is not set up", "server_error"));
   }
@@ -44,9 +44,30 @@ std::expected<std::vector<std::int32_t>, api::Error> EmbeddingModel::TokenizeInp
         EmbeddingError(400, "input must not be empty", "invalid_input", "input"));
   }
   const std::uint32_t limit = max_input_tokens();
-  const tokenizer::EncodeOptions opts{.special = tokenizer::SpecialTokens::kUserDefinedOnly,
-                                      .add_bos_eos = true,
-                                      .max_tokens = limit};
+  // Whole-fragment tokenizers allocate scratch proportional to input bytes.
+  // Keep a bounded window at the requested end, allowing for multi-byte
+  // tokens and moving the cut inward to the nearest UTF-8 boundary.
+  const std::size_t window = std::size_t{16} * limit;
+  if (truncate != api::Truncation::kNone && text.size() > window) {
+    const auto continuation = [&](std::size_t i) {
+      return (static_cast<unsigned char>(text[i]) & 0xc0U) == 0x80U;
+    };
+    if (truncate == api::Truncation::kStart) {
+      auto start = text.size() - window;
+      while (start < text.size() && continuation(start)) ++start;
+      text.remove_prefix(start);
+    } else {
+      auto end = window;
+      while (end && continuation(end)) --end;
+      text = text.substr(0, end);
+    }
+  }
+  const tokenizer::EncodeOptions opts{
+      .special = tokenizer::SpecialTokens::kUserDefinedOnly,
+      .add_bos_eos = true,
+      .max_tokens = truncate == api::Truncation::kNone
+                        ? limit
+                        : tokenizer().OutputTokensBound(text.size(), true)};
   std::vector<std::int32_t> tokens;
   if (auto ok = tokenizer().Encode(text, opts, tokens); !ok) {
     if (ok.error().rule == tokenizer::Rule::kOutputTooLarge) {
@@ -62,6 +83,20 @@ std::expected<std::vector<std::int32_t>, api::Error> EmbeddingModel::TokenizeInp
     return std::unexpected(
         EmbeddingError(400, "input tokenized to zero tokens", "invalid_input", "input"));
   }
+  if (tokens.size() > limit && truncate != api::Truncation::kNone) {
+    // User text cannot inject control tokens. Keep the framing tokens
+    // inserted by the source tokenizer at both ends.
+    const auto control = [&](auto id) {
+      return tokenizer().Kind(id) == tokenizer::TokenKind::kControl;
+    };
+    auto first = std::find_if_not(tokens.begin(), tokens.end(), control);
+    auto last = std::find_if_not(tokens.rbegin(), tokens.rend(), control).base();
+    const auto excess = static_cast<std::ptrdiff_t>(tokens.size() - limit);
+    if (last - first > excess) {
+      auto from = truncate == api::Truncation::kStart ? first : last - excess;
+      tokens.erase(from, from + excess);
+    }
+  }
   if (tokens.size() > limit) {
     return std::unexpected(
         EmbeddingError(400,
@@ -69,12 +104,16 @@ std::expected<std::vector<std::int32_t>, api::Error> EmbeddingModel::TokenizeInp
                                    tokens.size(), limit),
                        "context_length_exceeded", "input"));
   }
+  // shrink_to_fit is nonbinding and leaves the full scratch capacity in
+  // our no-exceptions build. Retain only the emitted tokens across inputs.
+  if (tokens.capacity() > tokens.size())
+    return std::vector<std::int32_t>(tokens.begin(), tokens.end());
   return tokens;
 }
 
 std::expected<std::vector<float>, std::string> EmbeddingModel::PoolAndNormalize(
     std::span<const float> token_embeddings, std::uint32_t rows, std::uint32_t dim,
-    std::optional<std::uint32_t> dimensions) {
+    std::optional<std::uint32_t> dimensions, bool normalize) {
   if (rows == 0 || dim == 0) {
     return std::unexpected("embedding pooling requires non-empty rows and width");
   }
@@ -100,7 +139,7 @@ std::expected<std::vector<float>, std::string> EmbeddingModel::PoolAndNormalize(
   }
   constexpr double kNormEps = 1e-12;
   const double norm = std::max(std::sqrt(sq_sum), kNormEps);
-  const double inv_norm = 1.0 / norm;
+  const double inv_norm = normalize ? 1.0 / norm : 1.0;
   std::vector<float> out(out_dim);
   for (std::uint32_t d = 0; d < out_dim; ++d) {
     out[d] = static_cast<float>(mean[d] * inv_norm);
@@ -118,7 +157,9 @@ std::expected<std::vector<std::vector<float>>, api::Error> EmbeddingModel::Embed
 std::expected<std::vector<std::vector<float>>, api::Error> EmbeddingModel::EmbedTokens(
     std::span<const std::vector<std::int32_t>> sequences,
     std::span<const std::optional<std::uint32_t>> per_sequence_dimensions,
-    const std::function<bool()>& go_on) {
+    const std::function<bool()>& go_on, std::span<const std::uint8_t> normalize) {
+  if (!normalize.empty() && normalize.size() != sequences.size())
+    return std::unexpected(EmbeddingError(500, "invalid normalization count", "server_error"));
   if (!has_paged()) {
     return std::unexpected(
         EmbeddingError(500, std::format("model {} is not set up", name()), "server_error"));
@@ -275,7 +316,8 @@ std::expected<std::vector<std::vector<float>>, api::Error> EmbeddingModel::Embed
       const auto rows = static_cast<std::uint32_t>(sequences[next + s].size());
       const std::span<const float> seq_floats(all_floats.data() + (row_offset * dim),
                                               static_cast<std::size_t>(rows) * dim);
-      auto pooled = PoolAndNormalize(seq_floats, rows, dim, per_sequence_dimensions[next + s]);
+      auto pooled = PoolAndNormalize(seq_floats, rows, dim, per_sequence_dimensions[next + s],
+                                     normalize.empty() || normalize[next + s] != 0);
       if (!pooled) {
         return std::unexpected(EmbeddingError(500, pooled.error(), "server_error"));
       }

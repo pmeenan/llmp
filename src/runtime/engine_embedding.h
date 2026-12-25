@@ -49,14 +49,15 @@ class EmbeddingModel final : public Llm {
 
   // Tokenize one text input with BOS and EOS (matching EmbeddingGemma 2's
   // AutoTokenizer default add_special_tokens=True). Refuses empty or
-  // over-context (> max_input_tokens()) inputs with 400.
-  std::expected<std::vector<std::int32_t>, api::Error> TokenizeInput(std::string_view text) const;
+  // over-context inputs with 400 unless truncation is requested.
+  std::expected<std::vector<std::int32_t>, api::Error> TokenizeInput(
+      std::string_view text, api::Truncation truncate = api::Truncation::kNone) const;
 
   // Mean-pool, optionally truncate to `dimensions` (Matryoshka), and L2-normalize
   // (eps = 1e-12) one sequence's projected token embeddings [rows * dim].
   static std::expected<std::vector<float>, std::string> PoolAndNormalize(
       std::span<const float> token_embeddings, std::uint32_t rows, std::uint32_t dim,
-      std::optional<std::uint32_t> dimensions = std::nullopt);
+      std::optional<std::uint32_t> dimensions = std::nullopt, bool normalize = true);
 
   // Run a batch of tokenized inputs on the shared ModelRunner in waves bounded
   // by batch_capacity() and max_input_tokens(), applying per-sequence Matryoshka
@@ -64,7 +65,7 @@ class EmbeddingModel final : public Llm {
   std::expected<std::vector<std::vector<float>>, api::Error> EmbedTokens(
       std::span<const std::vector<std::int32_t>> sequences,
       std::span<const std::optional<std::uint32_t>> per_sequence_dimensions,
-      const std::function<bool()>& go_on = {});
+      const std::function<bool()>& go_on = {}, std::span<const std::uint8_t> normalize = {});
 
   // Convenience overload when every sequence shares the same `dimensions`.
   std::expected<std::vector<std::vector<float>>, api::Error> EmbedTokens(

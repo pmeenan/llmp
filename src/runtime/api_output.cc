@@ -632,6 +632,10 @@ std::string ModelJson(const ModelInfo& model, std::int64_t created) {
   } else if (model.embedding) {
     inputs.push_back("text");
     outputs.push_back("embeddings");
+  } else if (model.rerank || model.moderation) {
+    inputs.push_back("text");
+    if (model.rerank) outputs.push_back("rerank");
+    if (model.moderation) outputs.push_back("moderation");
   } else if (model.decision) {
     inputs.push_back("text");
     if (model.vision) inputs.push_back("image");
@@ -693,7 +697,9 @@ std::string ModelJson(const ModelInfo& model, std::int64_t created) {
     supported_params = {"voice", "instructions", "response_format", "speed", "language",
                         "seed",  "temperature",  "top_k",           "top_p"};
   } else if (model.embedding) {
-    supported_params = {"encoding_format", "dimensions"};
+    supported_params = {
+        "encoding_format", "dimensions",           "inputs",           "normalize",      "truncate",
+        "texts",           "truncation_direction", "output_dimension", "embedding_types"};
   } else if (model.image) {
     supported_params = {"prompt", "size", "n", "response_format", "seed"};
   } else if (model.video) {
@@ -724,6 +730,19 @@ std::string ModelJson(const ModelInfo& model, std::int64_t created) {
   if (model.embedding) {
     endpoints.push_back("/v1/embeddings");
     endpoints.push_back("/api/embed");
+    endpoints.push_back("/embed");
+    endpoints.push_back("/v2/embed");
+  }
+  if (model.rerank) {
+    endpoints.insert(endpoints.end(), {"/v1/rerank", "/v2/rerank", "/rerank"});
+    supported_params.insert(
+        supported_params.end(),
+        {"query", "documents", "top_n", "return_documents", "texts", "return_text", "raw_scores",
+         "truncate", "truncation_direction", "user"});
+  }
+  if (model.moderation) {
+    endpoints.push_back("/v1/moderations");
+    supported_params.push_back("input");
   }
   if (model.decision) endpoints.push_back("/v1/systemone");
   if (model.image) {
@@ -781,7 +800,7 @@ std::string ModelJson(const ModelInfo& model, std::int64_t created) {
       R"("output_modalities":{},"tokenizer":{},"instruct_type":{}}},)"
       R"("capabilities":{{"modalities":{{"input":{},"output":{}}},"streaming":{},)"
       R"("tools":{},"reasoning":{},"json_schema":{},"vision":{},"audio":{},"fim":{},)"
-      R"("decision_layouts":{},"endpoints":{}}},)"
+      R"("rerank":{},"moderation":{},"decision_layouts":{},"endpoints":{}}},)"
       R"("top_provider":{{"context_length":{},"max_completion_tokens":{},"is_moderated":false}},)"
       R"("supported_parameters":{},"default_parameters":{},"per_request_limits":null)",
       context_json, Quoted(modality), JsonStringArray(inputs), JsonStringArray(outputs),
@@ -790,8 +809,8 @@ std::string ModelJson(const ModelInfo& model, std::int64_t created) {
       (model.chat && model.tools) ? "true" : "false",
       (model.chat && model.thinking) ? "true" : "false", model.chat ? "true" : "false",
       model.vision ? "true" : "false", model.audio ? "true" : "false", model.fim ? "true" : "false",
-      JsonStringArray(decision_layouts), JsonStringArray(endpoints), context_json, max_comp_json,
-      JsonStringArray(supported_params), default_params_json);
+      model.rerank, model.moderation, JsonStringArray(decision_layouts), JsonStringArray(endpoints),
+      context_json, max_comp_json, JsonStringArray(supported_params), default_params_json);
   if (!model.hugging_face_id.empty()) {
     out += ",\"hugging_face_id\":" + Quoted(model.hugging_face_id);
   }
@@ -985,6 +1004,7 @@ std::string DiscoveryJson(const DiscoveryInfo& info, const std::vector<ModelInfo
   bool any_transcription = false;
   bool any_image = false;
   bool any_video = false;
+  bool any_rerank = false, any_moderation = false;
   bool any_embedding = false;
   bool any_decision = false;
   bool any_thinking = false;
@@ -995,13 +1015,15 @@ std::string DiscoveryJson(const DiscoveryInfo& info, const std::vector<ModelInfo
     any_transcription |= m.transcription;
     any_image |= m.image;
     any_video |= m.video;
+    any_rerank |= m.rerank;
+    any_moderation |= m.moderation;
     any_embedding |= m.embedding;
     any_decision |= m.decision;
     any_thinking |= m.thinking;
   }
-  static constexpr std::array<std::string_view, 5> kProtocols = {
-      "openai", "anthropic", "ollama_discovery", "ollama", "llmp"};
-  static constexpr std::array<std::string_view, 47> kRoutes = {
+  static constexpr std::array<std::string_view, 7> kProtocols = {
+      "openai", "anthropic", "ollama_discovery", "ollama", "llmp", "tei", "cohere"};
+  static constexpr std::array<std::string_view, 53> kRoutes = {
       "GET /",
       "HEAD /",
       "GET /healthz",
@@ -1029,6 +1051,12 @@ std::string DiscoveryJson(const DiscoveryInfo& info, const std::vector<ModelInfo
       "POST /detokenize",
       "POST /v1/responses",
       "POST /v1/embeddings",
+      "POST /embed",
+      "POST /v2/embed",
+      "POST /rerank",
+      "POST /v1/rerank",
+      "POST /v2/rerank",
+      "POST /v1/moderations",
       "POST /v1/images/generations",
       "POST /v1/images/edits",
       "POST /v1/audio/speech",
@@ -1063,7 +1091,7 @@ std::string DiscoveryJson(const DiscoveryInfo& info, const std::vector<ModelInfo
       R"("idle_timeout_seconds":{},"keepalive_ms":{}}},)"
       R"("capabilities":{{"streaming":true,"tools":true,"thinking":{},"vision":{},"audio":{},)"
       R"("speech":{},"transcription":{},"image_generation":{},"video_generation":{},)"
-      R"("embeddings":{},"decision":{}}},"model_count":{}}})",
+      R"("embeddings":{},"rerank":{},"moderation":{},"decision":{}}},"model_count":{}}})",
       Quoted(info.product_version), info.inference_version, info.reasoning_signature_version,
       info.auth_required ? "true" : "false", JsonStringArray(kProtocols), JsonStringArray(kRoutes),
       info.max_body_bytes, info.max_header_bytes, info.max_connections, max_queued_json,
@@ -1071,7 +1099,7 @@ std::string DiscoveryJson(const DiscoveryInfo& info, const std::vector<ModelInfo
       info.keepalive_ms, any_thinking ? "true" : "false", any_vision ? "true" : "false",
       any_audio ? "true" : "false", any_speech ? "true" : "false",
       any_transcription ? "true" : "false", any_image ? "true" : "false",
-      any_video ? "true" : "false", any_embedding ? "true" : "false",
+      any_video ? "true" : "false", any_embedding ? "true" : "false", any_rerank, any_moderation,
       any_decision ? "true" : "false", models.size());
 }
 
@@ -1098,7 +1126,7 @@ std::string_view FirstChatModelName(std::span<const ModelInfo> models) {
 
 bool IsChatOnlyModel(const ModelInfo& model) {
   return model.chat && !model.image && !model.video && !model.speech && !model.transcription &&
-         !model.embedding && !model.rerank && !model.decision;
+         !model.embedding && !model.rerank && !model.moderation && !model.decision;
 }
 
 bool NeedsClaudeLocalAlias(std::string_view model_id) {

@@ -11,6 +11,7 @@
 #include <cstring>
 #include <expected>
 #include <filesystem>
+#include <format>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -149,6 +150,9 @@ TEST(EmbeddingApiTest, FormatsFloatAndBase64Json) {
 TEST(EmbeddingPoolTest, MeanPoolMatryoshkaAndNormalize) {
   // 2 rows of width 4: [1, 2, 3, 4] and [3, 6, 9, 12] -> mean = [2, 4, 6, 8].
   const std::array<float, 8> rows{1.0F, 2.0F, 3.0F, 4.0F, 3.0F, 6.0F, 9.0F, 12.0F};
+  auto raw = EmbeddingModel::PoolAndNormalize(rows, 2, 4, std::nullopt, false);
+  ASSERT_TRUE(raw);
+  EXPECT_EQ(*raw, (std::vector<float>{2, 4, 6, 8}));
   auto full = EmbeddingModel::PoolAndNormalize(rows, 2, 4);
   ASSERT_TRUE(full.has_value()) << full.error();
   ASSERT_EQ(full->size(), 4U);
@@ -519,6 +523,24 @@ TEST(EmbeddingPackedWaveTest, EmbedTokensSucceedsWithPagedTokenEmbeddingsSideRow
   std::vector<std::int32_t> observed_side_tokens;
   LlmBuild build = [&](const ModelSettings&) -> std::expected<LlmBuildParts, std::string> {
     LlmBuildParts parts;
+    ChatAssets assets;
+    auto& vocab = assets.spec;
+    vocab.pre_tokenizer = tokenizer::PreTokenizer::kRawBpe;
+    for (unsigned i = 0; i < 256; ++i) {
+      vocab.tokens.push_back(std::format("<0x{:02X}>", i));
+      vocab.kinds.push_back(tokenizer::TokenKind::kByte);
+    }
+    for (const auto* token : {"<bos>", "<eos>"}) {
+      vocab.tokens.emplace_back(token);
+      vocab.kinds.push_back(tokenizer::TokenKind::kControl);
+    }
+    vocab.tokens.emplace_back("▁");
+    vocab.kinds.push_back(tokenizer::TokenKind::kNormal);
+    vocab.bos = 256;
+    vocab.eos = 257;
+    vocab.add_bos = true;
+    vocab.add_eos = true;
+    parts.chat_assets.emplace(std::move(assets));
     const std::vector<std::pair<std::uint32_t, model::StateContract>> target = {};
     auto layout = model::Layout(target, kContext, kContext);
     if (!layout) return std::unexpected(layout.error());
@@ -591,6 +613,25 @@ TEST(EmbeddingPackedWaveTest, EmbedTokensSucceedsWithPagedTokenEmbeddingsSideRow
   node.Run();
   auto bound = emb->Bind();
   ASSERT_TRUE(bound.has_value()) << bound.error();
+
+  // The 32-token window includes both framing tokens.
+  const std::string exact(kContext - 2, 'a');
+  const auto expected = emb->TokenizeInput(exact);
+  ASSERT_TRUE(expected) << expected.error().message;
+  ASSERT_EQ(expected->size(), kContext);
+  EXPECT_EQ(expected->front(), 256);
+  EXPECT_EQ(expected->back(), 257);
+  EXPECT_FALSE(emb->TokenizeInput(exact + "b"));
+  for (auto mode : {api::Truncation::kStart, api::Truncation::kEnd}) {
+    EXPECT_EQ(emb->TokenizeInput(exact, mode).value(), *expected);
+    for (const auto& extra : {std::string("b"), std::string((4U << 20U) + 1, 'b')}) {
+      const auto truncated =
+          emb->TokenizeInput(mode == api::Truncation::kStart ? extra + exact : exact + extra, mode);
+      ASSERT_TRUE(truncated) << truncated.error().message;
+      EXPECT_EQ(*truncated, *expected);
+      EXPECT_EQ(truncated->capacity(), kContext);
+    }
+  }
 
   // 1. Single sequence (unpacked path) with paged token embeddings (kSideRows).
   const std::vector<std::vector<std::int32_t>> single{{10, 20, 30}};

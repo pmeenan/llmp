@@ -553,6 +553,36 @@ class Backend {
                                  .param = {},
                                  .code = {}});
   }
+  virtual std::expected<RerankResult, Error> Rerank(const RerankRequest&, Exchange&) {
+    return detail::Bad("reranking is unavailable", "model", "invalid_model_type");
+  }
+  virtual std::expected<ModerationResult, Error> Moderate(const ModerationRequest&, Exchange&) {
+    return detail::Bad("moderation is unavailable", "model", "invalid_model_type");
+  }
+  virtual std::size_t RerankBatchCapacity(std::string_view model) {
+    (void)model;
+    return 1;
+  }
+  virtual std::vector<std::expected<RerankResult, Error>> RerankBatch(
+      std::span<const RerankRequest* const> requests, std::span<Exchange* const> exchanges) {
+    std::vector<std::expected<RerankResult, Error>> out;
+    out.reserve(requests.size());
+    for (std::size_t i = 0; i < requests.size(); ++i)
+      out.push_back(Rerank(*requests[i], *exchanges[i]));
+    return out;
+  }
+  virtual std::size_t ModerationBatchCapacity(std::string_view model) {
+    (void)model;
+    return 1;
+  }
+  virtual std::vector<std::expected<ModerationResult, Error>> ModerateBatch(
+      std::span<const ModerationRequest* const> requests, std::span<Exchange* const> exchanges) {
+    std::vector<std::expected<ModerationResult, Error>> out;
+    out.reserve(requests.size());
+    for (std::size_t i = 0; i < requests.size(); ++i)
+      out.push_back(Moderate(*requests[i], *exchanges[i]));
+    return out;
+  }
   virtual std::size_t EmbeddingBatchCapacity(std::string_view model) {
     (void)model;
     return 1;
@@ -915,6 +945,8 @@ enum class Route : std::uint8_t {
   kAudioTranscription,
   kVideoJob,
   kEmbeddings,
+  kRerank,
+  kModeration,
   kGeminiGenerate,
   kGeminiGenerateImage,
   kGeminiStreamGenerate,
@@ -1026,6 +1058,8 @@ class Server {
     std::optional<CompletionRequest> literal;
     std::optional<SystemOneRequest> systemone;
     std::optional<EmbeddingRequest> embedding;
+    std::optional<RerankRequest> rerank;
+    std::optional<ModerationRequest> moderation;
     std::optional<ImageGenerationRequest> image_gen;
     std::optional<AudioSpeechRequest> audio_speech;
     std::optional<AudioTranscriptionRequest> audio_transcription;

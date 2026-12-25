@@ -3783,6 +3783,48 @@ class FakeBackend final : public api::Backend {
   std::mutex batch_mutex;
   std::vector<std::size_t> decision_batches;
 
+  std::atomic<bool> hold_retrieval{false}, retrieval_entered{false};
+  std::atomic<std::size_t> rank_batch{0}, moderation_batch{0};
+  std::size_t RerankBatchCapacity(std::string_view) override { return 4; }
+  std::size_t ModerationBatchCapacity(std::string_view) override { return 4; }
+  std::vector<std::expected<api::RerankResult, api::Error>> RerankBatch(
+      std::span<const api::RerankRequest* const> requests,
+      std::span<api::Exchange* const> exchanges) override {
+    rank_batch = requests.size();
+    retrieval_entered = true;
+    while (hold_retrieval.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    return api::Backend::RerankBatch(requests, exchanges);
+  }
+  std::vector<std::expected<api::ModerationResult, api::Error>> ModerateBatch(
+      std::span<const api::ModerationRequest* const> requests,
+      std::span<api::Exchange* const> exchanges) override {
+    moderation_batch = requests.size();
+    return api::Backend::ModerateBatch(requests, exchanges);
+  }
+  std::expected<api::RerankResult, api::Error> Rerank(const api::RerankRequest& r,
+                                                      api::Exchange& exchange) override {
+    EXPECT_TRUE(exchange.Continue());
+    if (r.model == "absent") return api::Backend::Rerank(r, exchange);
+    api::RerankResult result;
+    result.prompt_tokens = 7;
+    result.search_units = 1;
+    for (const auto& text : r.documents)
+      result.scores.push_back(text == "hit" ? (r.raw_scores ? 2.F : 1.F)
+                                            : (r.raw_scores ? -1.F : 0.F));
+    return result;
+  }
+  std::expected<api::ModerationResult, api::Error> Moderate(const api::ModerationRequest& r,
+                                                            api::Exchange& exchange) override {
+    EXPECT_TRUE(exchange.Continue());
+    if (r.model == "absent") return api::Backend::Moderate(r, exchange);
+    api::ModerationResult result;
+    for (const auto& text : r.inputs) {
+      const bool flag = text == "flag";
+      result.results.push_back(
+          {.flagged = flag, .categories = {{"test", {flag, flag ? 1.F : 0.F}}}});
+    }
+    return result;
+  }
   std::size_t EmbeddingBatchCapacity(std::string_view model) override {
     (void)model;
     return embedding_capacity.load();
@@ -3809,7 +3851,7 @@ class FakeBackend final : public api::Backend {
     result.prompt_tokens = static_cast<std::uint32_t>(request.inputs.size() * 3);
     for (std::size_t i = 0; i < request.inputs.size(); ++i) {
       std::vector<float> vec(dim, 0.0F);
-      vec[0] = 1.0F;
+      vec[0] = request.normalize ? 1.0F : 2.0F;
       result.embeddings.push_back(std::move(vec));
     }
     return result;
@@ -10825,6 +10867,276 @@ TEST_F(ServerTest, SystemOneSingleRequestDoesNotWaitForCoalesceWindow) {
   EXPECT_EQ(backend_.decision_batches, (std::vector<std::size_t>{1}));
 }
 
+TEST_F(ServerTest, RetrievalBatchesByOperation) {
+  Stop();
+  backend_.custom_models = {{.name = "both", .chat = false, .rerank = true, .moderation = true}};
+  Start({});
+  const auto rank = PostPath(
+      "/v1/rerank", R"({"model":"both","query":"q","documents":"hit","top_n":0,"user":"u"})");
+  const auto guard = PostPath("/v1/moderations", R"({"model":"both","input":"flag"})");
+  backend_.hold_retrieval = true;
+  std::array<std::string, 5> responses;
+  std::vector<std::thread> clients;
+  clients.emplace_back([&] { responses[0] = Exchange(rank); });
+  EXPECT_TRUE(WaitFor([&] { return backend_.retrieval_entered.load(); }));
+  for (std::size_t i = 1; i < responses.size(); ++i)
+    clients.emplace_back([&, i] { responses[i] = Exchange(i % 2 ? guard : rank); });
+  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  backend_.hold_retrieval = false;
+  for (auto& client : clients) client.join();
+  for (std::size_t i = 0; i < responses.size(); ++i)
+    EXPECT_THAT(responses[i], HasSubstr(i % 2 ? R"("flagged":true)" : R"("relevance_score":1)"));
+  EXPECT_EQ(backend_.rank_batch.load(), 2U);
+  EXPECT_EQ(backend_.moderation_batch.load(), 2U);
+}
+
+TEST(ApiRetrieval, OptionalNullsAndTruncation) {
+  rt::RequestMemory memory(1U << 20U);
+  api::DefaultModelScope scope("m");
+  using enum api::TextProtocol;
+  auto v1 = api::ParseRerankRequest(
+      R"({"model":"m","query":"q","documents":"x","top_n":null,"return_documents":null,"user":null})",
+      memory, kOpenAI);
+  ASSERT_TRUE(v1);
+  EXPECT_FALSE(v1->top_n);
+  auto v2 = api::ParseRerankRequest(
+      R"({"model":"m","query":"q","documents":["x"],"top_n":null,"return_documents":null})", memory,
+      kCohere);
+  ASSERT_TRUE(v2);
+  EXPECT_EQ(v2->truncate, api::Truncation::kEnd);
+  auto rank = api::ParseRerankRequest(
+      R"({"model":null,"query":"q","texts":["x"],"return_text":null,"raw_scores":null,"truncate":null,"truncation_direction":null})",
+      memory, kTei);
+  ASSERT_TRUE(rank);
+  EXPECT_EQ(rank->truncate, api::Truncation::kEnd);
+  EXPECT_TRUE(api::ParseModerationRequest(R"({"input":"x","model":null})", memory));
+  auto tei = api::ParseEmbeddingRequest(
+      R"({"inputs":"x","model":null,"truncate":null,"normalize":null,"truncation_direction":null,"dimensions":null,"prompt_name":null})",
+      &memory, kTei);
+  ASSERT_TRUE(tei);
+  EXPECT_EQ(tei->truncate, api::Truncation::kEnd);
+  auto co = api::ParseEmbeddingRequest(
+      R"({"model":"m","texts":["x"],"input_type":null,"embedding_types":null,"truncate":null,"output_dimension":null})",
+      &memory, kCohere);
+  ASSERT_TRUE(co);
+  EXPECT_EQ(co->truncate, api::Truncation::kEnd);
+  EXPECT_TRUE(co->ignored.empty());
+  co = api::ParseEmbeddingRequest(
+      R"({"model":"m","texts":["x"],"truncate":"NONE","output_dimension":2})", &memory, kCohere);
+  ASSERT_TRUE(co);
+  EXPECT_EQ(co->truncate, api::Truncation::kNone);
+  EXPECT_EQ(co->dimensions, 2U);
+  for (std::string_view side : {"Left", "left", "Right", "right"}) {
+    const auto mode =
+        side == "Left" || side == "left" ? api::Truncation::kStart : api::Truncation::kEnd;
+    rank = api::ParseRerankRequest(
+        std::format(R"({{"query":"q","texts":["a"],"truncation_direction":"{}","truncate":true}})",
+                    side),
+        memory, kTei);
+    ASSERT_TRUE(rank);
+    EXPECT_EQ(rank->truncate, mode);
+    tei = api::ParseEmbeddingRequest(
+        std::format(
+            R"({{"inputs":"x","dimensions":3,"truncate":true,"truncation_direction":"{}"}})", side),
+        &memory, kTei);
+    ASSERT_TRUE(tei);
+    EXPECT_EQ(tei->truncate, mode);
+    EXPECT_EQ(tei->dimensions, 3U);
+  }
+}
+
+TEST(ApiRetrieval, ValidationIdentifiesFields) {
+  rt::RequestMemory memory(1U << 20U);
+  auto bad = api::ParseEmbeddingRequest(R"({"model":"m","input":["ok",2]})");
+  ASSERT_FALSE(bad);
+  EXPECT_EQ(bad.error().param, "input");
+  EXPECT_THAT(bad.error().message, HasSubstr("input[1]"));
+  bad = api::ParseEmbeddingRequest(R"({"inputs":"x","normalize":1})", &memory,
+                                   api::TextProtocol::kTei);
+  ASSERT_FALSE(bad);
+  EXPECT_THAT(bad.error().message, HasSubstr("boolean"));
+  EXPECT_FALSE(api::ParseModerationRequest(R"({"model":"m","input":"x","input":"y"})", memory));
+  EXPECT_FALSE(
+      api::ParseRerankRequest(R"({"model":"m","query":"x","documents":"x","documents":"y"})",
+                              memory, api::TextProtocol::kOpenAI));
+  EXPECT_FALSE(api::ParseRerankRequest(R"({"model":"m","query":"x","texts":["x"],"texts":["y"]})",
+                                       memory, api::TextProtocol::kTei));
+}
+
+TEST_F(ServerTest, RetrievalReranksAllProtocols) {
+  Stop();
+  backend_.custom_models = {{.name = "rank", .chat = false, .rerank = true}};
+  Start({});
+  auto v1 = BodyOf(Exchange(PostPath(
+      "/v1/rerank",
+      R"({"model":"rank","query":"q","documents":["a",{"text":"hit"},"hit"],"top_n":2,"return_documents":true})")));
+  ASSERT_TRUE(llmp::base::json::Parse(v1)) << v1;
+  EXPECT_THAT(
+      v1,
+      HasSubstr(
+          R"("model":"rank","results":[{"index":1,"relevance_score":1,"document":{"text":"hit"}},{"index":2,"relevance_score":1,"document":{"text":"hit"}}])"));
+  EXPECT_THAT(v1, HasSubstr(R"("total_tokens":7)"));
+  auto v2 = BodyOf(Exchange(
+      PostPath("/v2/rerank", R"({"model":"rank","query":"q","documents":["a","hit"],"top_n":1})")));
+  ASSERT_TRUE(llmp::base::json::Parse(v2)) << v2;
+  EXPECT_THAT(v2, HasSubstr(R"("results":[{"index":1,"relevance_score":1}])"));
+  EXPECT_THAT(v2, HasSubstr(R"("api_version":{"version":"2"},"billed_units":{"search_units":1})"));
+  EXPECT_EQ(
+      BodyOf(Exchange(PostPath(
+          "/rerank",
+          R"({"query":"q","texts":["a","hit"],"return_text":true,"raw_scores":true,"truncate":true})"))),
+      R"([{"index":1,"score":2,"text":"hit"},{"index":0,"score":-1,"text":"a"}])");
+  EXPECT_EQ(BodyOf(Exchange(PostPath("/rerank", R"({"model":"rank","query":"q","texts":["a"]})"))),
+            R"([{"index":0,"score":0}])");
+  for (auto body : {R"({"model":"rank","query":"","documents":["x"]})",
+                    R"({"model":"rank","query":"q","documents":[]})",
+                    R"({"model":"rank","query":"q","documents":[{"text":1}]})",
+                    R"({"model":"rank","query":"q","documents":["x"],"top_n":-1})",
+                    R"({"model":"rank","query":"q","documents":["x"],"rank_fields":[]})",
+                    R"({"model":"rank","query":"q","documents":["x"],"max_chunks_per_doc":1})"}) {
+    EXPECT_THAT(Exchange(PostPath("/v1/rerank", body)), StartsWith("HTTP/1.1 400")) << body;
+  }
+}
+
+TEST_F(ServerTest, RetrievalEmbeddings) {
+  EXPECT_EQ(
+      BodyOf(Exchange(PostPath("/embed", R"({"inputs":"x","normalize":false,"truncate":true})"))),
+      "[[2,0,0,0]]");
+  EXPECT_EQ(BodyOf(Exchange(PostPath("/embed", R"({"model":"emb-gemma2","inputs":["x","y"]})"))),
+            "[[1,0,0,0],[1,0,0,0]]");
+  auto body = BodyOf(Exchange(PostPath(
+      "/v2/embed",
+      R"({"model":"emb-gemma2","texts":["x","y"],"embedding_types":["float"],"input_type":"search_query","truncate":"START"})")));
+  ASSERT_TRUE(llmp::base::json::Parse(body)) << body;
+  EXPECT_THAT(body, HasSubstr(R"("embeddings":{"float":[[1,0,0,0],[1,0,0,0]]},"texts":["x","y"])"));
+  EXPECT_THAT(body,
+              HasSubstr(R"("api_version":{"version":"2"},"billed_units":{"input_tokens":6})"));
+  EXPECT_THAT(Exchange(PostPath(
+                  "/v2/embed",
+                  R"({"model":"emb-gemma2","texts":["x"],"embedding_types":["float","int8"]})")),
+              StartsWith("HTTP/1.1 400"));
+  EXPECT_THAT(Exchange("GET /llmp/v1/ignored-fields HTTP/1.1\r\nHost: localhost\r\n\r\n"),
+              HasSubstr("input_type"));
+  EXPECT_THAT(Exchange(PostPath("/embed", R"({"inputs":[]})")), StartsWith("HTTP/1.1 400"));
+  EXPECT_EQ(backend_.embed_calls.load(), 3U);
+}
+
+TEST_F(ServerTest, RetrievalModerationAndDefaults) {
+  EXPECT_THAT(Exchange(PostPath("/v1/moderations", R"({"input":"x"})")),
+              StartsWith("HTTP/1.1 400"));
+  EXPECT_THAT(Exchange(PostPath("/rerank", R"({"query":"q","texts":["x"]})")),
+              StartsWith("HTTP/1.1 400"));
+  EXPECT_THAT(Exchange(PostPath("/v1/moderations", R"({"model":"alpha","input":"x"})")),
+              HasSubstr("invalid_model_type"));
+  for (auto path : {"/v1/rerank", "/v2/rerank"})
+    EXPECT_THAT(Exchange(PostPath(path, R"({"model":"alpha","query":"q","documents":["x"]})")),
+                HasSubstr("invalid_model_type"));
+  Stop();
+  backend_.custom_models = {{.name = "guard", .chat = false, .moderation = true},
+                            {.name = "rank", .chat = false, .rerank = true},
+                            {.name = "rank2", .chat = false, .rerank = true}};
+  Start({});
+  EXPECT_THAT(Exchange(PostPath("/rerank", R"({"query":"q","texts":["x"]})")),
+              StartsWith("HTTP/1.1 400"));
+  EXPECT_THAT(Exchange(PostPath("/v1/moderations", R"({"input":"x"})")),
+              HasSubstr(R"("model":"guard","results":[{"flagged":false)"));
+  auto body =
+      BodyOf(Exchange(PostPath("/v1/moderations", R"({"model":"guard","input":["x","flag"]})")));
+  ASSERT_TRUE(llmp::base::json::Parse(body)) << body;
+  EXPECT_THAT(
+      body,
+      HasSubstr(
+          R"("results":[{"flagged":false,"categories":{"test":false},"category_scores":{"test":0}},{"flagged":true,"categories":{"test":true},"category_scores":{"test":1}}])"));
+  for (auto invalid : {R"({"input":""})", R"({"input":[]})", R"({"input":[1]})"})
+    EXPECT_THAT(Exchange(PostPath("/v1/moderations", invalid)), StartsWith("HTTP/1.1 400"));
+  Stop();
+  api::ServerOptions opts;
+  opts.default_model = "rank2";
+  Start(opts);
+  EXPECT_THAT(Exchange(PostPath("/rerank", R"({"query":"q","texts":["x"]})")),
+              StartsWith("HTTP/1.1 200"));
+}
+
+TEST_F(ServerTest, RetrievalUnimplementedBackendRefuses) {
+  Stop();
+  backend_.custom_models = {{.name = "absent", .chat = false, .rerank = true, .moderation = true}};
+  Start({});
+  EXPECT_THAT(Exchange(PostPath("/rerank", R"({"query":"q","texts":["x"]})")),
+              StartsWith("HTTP/1.1 400"));
+  EXPECT_THAT(Exchange(PostPath("/v1/moderations", R"({"input":"x"})")),
+              StartsWith("HTTP/1.1 400"));
+}
+
+TEST_F(ServerTest, RetrievalGuardsAndDiscovery) {
+  Stop();
+  backend_.custom_models = {{.name = "guard", .chat = false, .moderation = true},
+                            {.name = "rank", .chat = false, .rerank = true},
+                            {.name = "embed", .chat = false, .embedding = true}};
+  api::ServerOptions opts;
+  opts.api_keys = {"secret"};
+  Start(opts);
+  const std::string auth = "Authorization: Bearer secret\r\n";
+  auto models = BodyOf(Get("/v1/models", auth));
+  auto discovery = BodyOf(Get("/llmp/v1/discovery", auth));
+  EXPECT_THAT(models, HasSubstr(R"("moderation":true)"));
+  EXPECT_THAT(models, HasSubstr(R"("rerank":true)"));
+  EXPECT_THAT(discovery, HasSubstr(R"("rerank":true,"moderation":true)"));
+  for (auto path :
+       {"/v1/rerank", "/v2/rerank", "/rerank", "/v1/moderations", "/embed", "/v2/embed"}) {
+    SCOPED_TRACE(path);
+    EXPECT_THAT(models, HasSubstr(std::format("\"{}\"", path)));
+    EXPECT_THAT(discovery, HasSubstr(std::format("\"POST {}\"", path)));
+    for (auto spec : {"/openapi.json", "/llmp/v1/openapi.json"}) {
+      auto doc = llmp::base::json::Parse(BodyOf(Get(spec, auth)), {.max_depth = 64});
+      ASSERT_TRUE(doc);
+      ASSERT_TRUE(doc->root().find("paths")->find(path));
+      EXPECT_TRUE(doc->root().find("paths")->find(path)->find("post"));
+    }
+    EXPECT_THAT(Exchange(PostPath(path, "{}")), StartsWith("HTTP/1.1 401"));
+    auto req = PostPath(path, "{}", auth);
+    req.replace(req.find("127.0.0.1"), 9, "evil.example");
+    EXPECT_THAT(Exchange(req), StartsWith("HTTP/1.1 403"));
+    for (auto header : {"Origin: https://evil.example\r\n", "Sec-Fetch-Site: cross-site\r\n"})
+      EXPECT_THAT(Exchange(PostPath(path, "{}", auth + header)), StartsWith("HTTP/1.1 403"));
+  }
+}
+
+TEST(ApiRetrieval, ForwardsBackendOptions) {
+  rt::RequestMemory memory(1U << 20U);
+  auto rank = api::ParseRerankRequest(
+      R"({"model":"rank","query":"q","texts":["a"],"truncate":true,"raw_scores":true})", memory,
+      api::TextProtocol::kTei);
+  ASSERT_TRUE(rank);
+  EXPECT_EQ(rank->truncate, api::Truncation::kEnd);
+  EXPECT_TRUE(rank->raw_scores);
+  auto embed = api::ParseEmbeddingRequest(
+      R"({"model":"embed","texts":["x"],"truncate":"START","input_type":"search_query"})", &memory,
+      api::TextProtocol::kCohere);
+  ASSERT_TRUE(embed);
+  EXPECT_EQ(embed->truncate, api::Truncation::kStart);
+  EXPECT_EQ(embed->input_type, "search_query");
+  EXPECT_EQ(embed->ignored, (std::vector<std::string>{"input_type"}));
+}
+
+TEST(ApiRetrieval, RejectsInvalidBackendOutputsAndChargesRequests) {
+  rt::RequestMemory memory(1);
+  EXPECT_EQ(api::ParseModerationRequest(R"({"input":"x"})", memory).error().status, 413);
+  EXPECT_EQ(
+      api::ParseRerankRequest(R"({"query":"x","texts":["y"]})", memory, api::TextProtocol::kTei)
+          .error()
+          .status,
+      413);
+  api::RerankRequest req;
+  req.documents = {"a"};
+  EXPECT_FALSE(api::RerankJson("id", req, {}));
+  EXPECT_FALSE(api::RerankJson("id", req, {.scores = {std::numeric_limits<float>::infinity()}}));
+  api::ModerationRequest mod;
+  mod.inputs = {"x"};
+  EXPECT_FALSE(api::ModerationJson("id", mod, {}));
+  EXPECT_FALSE(api::ModerationJson(
+      "id", mod, {.results = {{.flagged = false, .categories = {{"test", {false, -1.F}}}}}}));
+}
+
 TEST_F(ServerTest, EmbeddingsRouteServesFloatBase64DimensionsBatchesAndRefusesWrongModel) {
   // Single string, float format.
   const std::string single =
@@ -12359,7 +12671,8 @@ TEST_F(ServerTest, ModelsMetadataDiscoveryAndOllamaRoutes) {
   EXPECT_THAT(disc_body, HasSubstr(R"("api_versions":{"inference":1)"));
   EXPECT_THAT(
       disc_body,
-      HasSubstr(R"("protocols":["openai","anthropic","ollama_discovery","ollama","llmp"])"));
+      HasSubstr(
+          R"("protocols":["openai","anthropic","ollama_discovery","ollama","llmp","tei","cohere"])"));
   EXPECT_THAT(disc_body, HasSubstr(R"("model_count":2)"));
   for (const char* route : {"GET /healthz", "HEAD /healthz", "GET /readyz", "HEAD /readyz",
                             "POST /llmp/v1/continuations/close"}) {
