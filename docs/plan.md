@@ -896,13 +896,19 @@ model.
     precision or vision `detail` / video sampling defaults where applicable)
     that deliver material wall-clock gains without altering thinking.
   - Pairing with a faster calibrated quantization variant when configured.
-- [ ] **Evidence-gated eligibility (no-op & no-alias rule):** declare minimum
-      speedup and maximum quality-delta thresholds before measurement. For any
-      platform, GPU architecture, or model where no explored tradeoff yields a
-      meaningful gain inside the quality bound, fast mode **must not change
-      the defaults** (requests asking for fast run the standard defaults
-      unchanged) and **no automatic fast model alias is exposed** in
-      `/v1/models` or client discovery.
+- [ ] **Evidence-gated eligibility & structural generalization (no-op & no-alias
+      rule; owner, 2026-12-24):** present the measured speedup-vs-quality
+      exploration matrix for owner sign-off before enabling fast mode. Once a
+      verified set of optimizations and thresholds is approved, generalize
+      eligibility automatically from **structural and hardware properties**
+      (queried GPU capabilities, MoE vs. dense, weight quantization format,
+      attention type, KV-cache format, context regime) rather than requiring
+      per-model testing or per-model whitelists. For any platform, architecture
+      shape, or format where no approved tradeoff yields a meaningful gain
+      inside the quality bound, fast mode **must not change the defaults**
+      (requests asking for fast run the standard defaults unchanged) and
+      **no automatic fast model alias is exposed** in `/v1/models` or client
+      discovery.
 
 **Exit criteria:**
 
