@@ -5,10 +5,11 @@
 
 ## Summary of outcomes
 
-M4 is in progress. The development pair runs GLM-5.3 Flash and DeepSeek
-V4.1 Flash over two GB10s. Rank 0 serves HTTP and coordinates the follower
-on a trusted direct link. [Configuration and limits](runtime-serving.md#m4-development-pair)
-apply only to this opt-in route. General cluster deployment remains in M6a.
+M4 closed 2026-12-25 on the owner's direction. The development pair runs
+GLM-5.3 Flash and DeepSeek V4.1 Flash over two GB10s. Rank 0 serves HTTP
+and coordinates the follower on a trusted direct link.
+[Configuration and limits](runtime-serving.md#m4-development-pair) apply
+only to this opt-in route. General cluster deployment remains in M6a.
 
 ## Landed streams and evidence
 
@@ -81,7 +82,26 @@ with 76 missing qualifications remaining. Clean GLM EXL3 and NVFP4
 reached 57.00/65.66/94.34 at C1/C2/C4. Clean DeepSeek C4 prefill
 varied from 837 to 1,320 and DSpark C1 from 54.71 to 72.81 tok/s.
 The [four-wave comparison](experiments/m4-wave7-roofline.md#throughput)
-is diagnostic. M4 remains open without independent D-142 qualification.
+is diagnostic; independent D-142 qualification remains carried forward.
+
+## Closeout verification (2026-12-25)
+
+- **Workstation `cpu` preset (`f63ffd93f`):** `6,210 / 6,210` passed,
+  `0` failed (including `sources.closure` D-066 audit).
+- **`spark` (`spark-native` universal CUDA):** `6,299` non-GPU passed
+  (`3` skipped) and `1,175` GPU passed (`2` skipped, `6` disabled timing
+  benchmarks), `0` failed.
+- **`spark-b` (`spark-native` universal CUDA):** `6,299` non-GPU passed
+  (`3` skipped) and `1,175` GPU passed (`2` skipped, `6` disabled timing
+  benchmarks), `0` failed.
+- **Closeout fixes:** restored `TensorDesc` to 176 B by packing TP
+  metadata into existing padding (`src/ir/graph.h`); worked around AArch64
+  relative lookup-table overflow past 2 GiB `.nv_fatbin` via
+  `cmake/cuda-fatbin.ld` (RE-162, SHA-256 pinned in
+  `tests/sources/check_closure.py`); updated the KDA decode catalog test
+  to accept verified `llmp.kda.owners_step_fused`. All five skips were
+  verified with `-V` (media core-only refusal, absent Qwen-Image
+  composition, two BF16-without-FP4 NVFP4 cases, and Ada FP8-without-TMA).
 
 **Owner note.** The Local Inference Lab checkpoint at `dec48abd` carries
 `LicenseRef-LIL-1.0`. Before publishing covered pages or distributing

@@ -992,13 +992,13 @@ TEST(PlannerPolicyTest, ExactRoleEvidenceProjectsOnlyAlongThePartitionedProductA
           const auto k = axis == 0 ? 128U : 256U;
           const auto n = axis == 0 ? 256U : 128U;
           ir::TensorDesc w{.role = ir::Role::kWeight,
+                           .weight_axis = static_cast<std::uint8_t>(axis),
+                           .weight_parts = parts,
                            .format = {.encoding = Encoding::kNvfp4,
                                       .layout = Layout::kSplit,
                                       .stacked = 1,
                                       .shape = ir::ShapeOf({k, n, routed ? 4U : 1U})},
-                           .binding = ir::WeightRef{.component = 3, .expert_array = routed},
-                           .weight_parts = parts,
-                           .weight_axis = static_cast<std::uint8_t>(axis)};
+                           .binding = ir::WeightRef{.component = 3, .expert_array = routed}};
           if (!routed) {
             w.format = Q8(k, n);
             w.nb = ir::NaturalStrides(w.format);

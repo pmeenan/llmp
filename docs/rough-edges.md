@@ -28,6 +28,21 @@ Environment / Repro or measurement / Observed / Expected / Impact / Links
 
 Newest first. RE-numbers are never reused.
 
+## RE-162: Universal CUDA payload split AArch64 relative tables from their targets (2026-12-25, status: worked-around)
+
+On both Sparks with SDK `aarch64-deb566c1b3e8c436`, all nine
+`ComponentStartupGpu` tests in the M4 `spark-native` build crashed in
+fixture setup. GDB showed `DtypeOfEncoding` using `ldrsw` to read a
+relative offset of `0x8c0294e0`, then loading from 4 GiB below the intended
+address. Check `readelf -SW` on the executable and `readelf -rW` on
+`encoding.cc.o`. The `R_AARCH64_PREL32` entries in `.rodata` referenced
+`.data.rel.ro` across a `0x89160fe0`-byte `.nv_fatbin`. Linking succeeded
+even though the consumer needed a signed 32-bit displacement.
+
+For Linux AArch64 CUDA links, `cmake/cuda-fatbin.ld` puts the payload
+before `.rodata`. Relinking the same objects with this layout passed all
+nine tests on spark and retained the full CUDA architecture set.
+
 ## RE-161: A full prefill chunk can underestimate plan report storage (2026-12-24, status: fixed)
 
 In [Wave 7E](experiments/m4-wave7-roofline.md#wave-7e-verification),

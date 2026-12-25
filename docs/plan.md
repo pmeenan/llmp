@@ -362,12 +362,19 @@ pre-existing GPU & closeout test fixes (`build/cpu` 1,039 targets, `tools/tests`
 items (Muse BF16 tighter-CI / NVFP4 comparator / ViT-G/14 strict `0.995`
 cosine, upstream DSv4.1 reference qualification).
 
-## M4 — Two-Spark fast full swap  `in progress`
+<a id="m4--two-spark-fast-full-swap--in-progress"></a>
 
-The [M4 record](m4-record.md) links the wave reports. See
-[Wave 6](experiments/m4-wave6-exit.md) for the exit checks. The live
-development pair uses RoCE. The NCCL-specific requirements below remain
-open, as do independent quality and interleaved speed qualification.
+## M4 — Two-Spark fast full swap  `done`
+
+Closed 2026-12-25 on the owner's direction; the [M4 record](m4-record.md)
+links the wave reports and closeout verification (`6,210/6,210` workstation
+`cpu`, `6,299 CPU + 1,175 GPU` on both `spark` and `spark-b`). See
+[Wave 6](experiments/m4-wave6-exit.md) for the exit checks and
+[Wave 7](experiments/m4-wave7-roofline.md) for the live two-Spark roofline
+progression. The live development pair uses RoCE. The NCCL-specific
+requirements below, independent quality and interleaved D-142 speed
+qualification, DeepSeek default-thinking reuse, and paired media
+qualification remain carried forward.
 
 Goal: the same cycle for models too big for one Spark, sharded across both.
 Each node holds its shard on disk, and the conductor loads both shards at
@@ -698,13 +705,16 @@ requantization from optimizations at unchanged quality.
   8K return missed reuse and took 28.939 s, exceeding the 20 s bound).
 - [x] [Four diagnostic-build load and pre-lease admission refusals](experiments/m4-wave6-exit.md#coordinated-readiness)
   with rollback and successful immediate retry.
-- [ ] **Wave 7 — Prefill & decode `nsys` roofline profiling and optimization**
+- [x] **Wave 7 — Prefill & decode `nsys` roofline profiling and optimization**
   across C1, C2, and C4 for GLM-5.3 (EXL3 4bpw & NVFP4) and DeepSeek-V4.1
   (EXL3 2.9bpw), including EXL3 FP16 shape-4 register-cap (166/170 → 255)
-  spill investigation and paired DFlash2 C2/C4 policy. Required before
-  closing M4. [Wave 7C](experiments/m4-wave7-roofline.md) completed live
-  8K C1/C4 at chunk 1,024 for all three targets. DFlash2 lost at C2 and
-  varied at C4. Roofline review and qualification remain open.
+  spill investigation and paired DFlash2 C2/C4 policy. Completed through
+  [Wave 7G](experiments/m4-wave7-roofline.md#wave-7g-verification) (8K
+  prefill C1/C4: GLM EXL3 `1,770/1,949`, GLM NVFP4 `1,228/1,475`,
+  DeepSeek EXL3 `1,213/1,323` tok/s; decode C1/C2/C4: GLM EXL3
+  `33.74/51.08/83.82`, DFlash2 `57.00/65.66/94.34`, GLM NVFP4
+  `19.06/33.74/55.08`, DeepSeek EXL3 `32.55/51.32/81.35`, DSpark up to
+  `72.81` tok/s). Independent D-142 qualification remains carried forward.
 - [ ] Resolve the [DeepSeek default-thinking reuse miss (28.939 s, misses
   20 s bound) and GLM seed variation](experiments/m4-wave6-exit.md#restore-and-controls).
   The matched controls passed with DeepSeek thinking disabled. Broader
@@ -735,7 +745,7 @@ requantization from optimizations at unchanged quality.
 - **Media inputs:** M3.5's media-input criterion holds for both models'
   modalities.
 
-## M4.1 — Universal backend API, model support & fast-mode support  `pending`
+## M4.1 — Universal backend API, model support & fast-mode support  `in progress`
 
 Inserted between M4 and M4.5 (owner, 2026-12-24) to close the remaining
 protocol, endpoint, and model-support gaps needed to operate as a universal

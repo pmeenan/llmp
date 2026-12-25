@@ -264,6 +264,11 @@ elseif(_llmp_harden_arch STREQUAL "aarch64")
 endif()
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   add_link_options("LINKER:-z,relro,-z,now")
+  if(LLMP_CUDA AND _llmp_harden_arch STREQUAL "aarch64")
+    # Universal CUDA images can exceed the signed displacement of Clang's
+    # relative lookup tables. Keep the payload ahead of host constants.
+    add_link_options("LINKER:-T,${PROJECT_SOURCE_DIR}/cmake/cuda-fatbin.ld")
+  endif()
 endif()
 
 # The debug-build invariant pass (M3.5 V1, base/invariant.h): modules audit

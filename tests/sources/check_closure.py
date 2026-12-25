@@ -35,8 +35,8 @@ and checks:
   as libstdc++ does itself for an unoptimized compile, so no inline function
   is compiled both ways (D-083);
 - every link input from outside the SDK and platform is, by its content, an
-  object file or archive (audited as above): never a shared library (D-064),
-  a linker script or anything else; and the only shared libraries linked
+  object file or archive (audited as above),
+  with one exception for the pinned CUDA section layout below. The only shared libraries linked
   from the SDK are the sysroot's glibc, NVIDIA's driver stub, libcuda.so,
   which binaries resolve to the driver's libcuda.so.1 at run time (D-072),
   and the pinned cuBLAS, libcublas.so.13 and libcublasLt.so.13 (D-076);
@@ -46,6 +46,7 @@ and checks:
 """
 
 import argparse
+import hashlib
 import json
 import os
 import pathlib
@@ -636,6 +637,12 @@ def main() -> int:
             continue
         if not os.path.isfile(full):
             continue  # an input of a target that was never built; nothing linked it
+        # This exact script only orders sections. Any edit requires review:
+        # arbitrary scripts can introduce unaudited inputs via INPUT or GROUP.
+        if (full == os.path.join(source, "cmake", "cuda-fatbin.ld") and
+                hashlib.sha256(pathlib.Path(full).read_bytes()).hexdigest() ==
+                "6d957ef5e0d2d4ab42afa3822c13b4f7764fd621c46d53672cf724dd1fbb7f28"):
+            continue
         kind = link_input_kind(full)
         if kind == "object":
             objects.append(full)

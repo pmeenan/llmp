@@ -264,6 +264,15 @@ class Inventory(unittest.TestCase):
         self.link_inputs = "object.o extra.ld"
         self.check(1, "which is a linker script or unknown file, not an object file or archive")
 
+    def test_cuda_section_layout_requires_reviewed_contents(self):
+        script = self.source / "cmake/cuda-fatbin.ld"
+        script.parent.mkdir()
+        script.write_bytes((SCRIPT.parents[2] / "cmake/cuda-fatbin.ld").read_bytes())
+        self.link_lines = f"  LINK_FLAGS = -Xlinker -T -Xlinker {script}\n"
+        self.check(0)
+        script.write_bytes(script.read_bytes() + b"INPUT(hidden.o)\n")
+        self.check(1, "which is a linker script or unknown file, not an object file or archive")
+
     def test_landing_pad_table_is_exception_support(self):
         side = self.build / "side.o"
         side.write_bytes(self.ELF_OBJECT)

@@ -884,7 +884,7 @@ TEST(ComponentsCatalogGpuTest, KdaProductionHeadDimAndMlaNoPeMatchFp64OnGpu) {
   using test_catalog::Seg;
 
   // 1. attention.kda v1 at Kimi-Linear's production head_dim = 128, conv = 4, sigmoid output gate,
-  // verifying ggml.gated_delta_net (KDA=true, S_v=128) on GPU against the FP64 CPU reference.
+  // verifying the selected KDA recurrence on GPU against the FP64 CPU reference.
   for (const bool decode : {false, true}) {
     SCOPED_TRACE(decode ? "kda_128_decode" : "kda_128_prefill");
     CatalogTokenCase tc;
@@ -910,10 +910,11 @@ TEST(ComponentsCatalogGpuTest, KdaProductionHeadDimAndMlaNoPeMatchFp64OnGpu) {
     }
     std::vector<std::string> implementations;
     RunCatalogTokenGpuCase(tc, false, &implementations);
-    EXPECT_TRUE(std::ranges::any_of(implementations, [](const std::string& i) {
+    EXPECT_TRUE(std::ranges::any_of(implementations, [decode](const std::string& i) {
+      if (decode && (i == kg::kKdaOwnersStepName || i == kg::kKdaOwnersStepFusedName)) return true;
       return i == kg::kKdaStepName || i == kg::kKdaChunkName || i == kg::kKdaFusedStepName ||
              i == kg::kKdaFusedChunkName || i == "ggml.gated_delta_net";
-    }));
+    })) << ::testing::PrintToString(implementations);
   }
 
   // 2. attention.mla v1 at Kimi-Linear's NoPE split-k_b/v_b geometry (q_lora_rank = 0,

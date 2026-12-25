@@ -2558,6 +2558,9 @@ The entries below record each change; the record of the milestone is
 
 ### Fixed
 
+- Universal AArch64 CUDA builds keep host lookup tables within reach of their
+  data, preventing a startup crash when embedded GPU code exceeds 2 GiB.
+
 - **M3.5 closeout & full-repo audit remediation (`RV-1`..`RV-5`, `IC6`):** fixed pipelined decode deadlock and Qwen-Image batching geometry reclaim (`77836a79`); fixed FA2 sparse/overflow, BlockMix FMA, decode/I16/affine/GDN kernel bugs, and MXFP4 E8M0 scale handling (`7866f66d`, `3bbd3a8b`, `a1757249`); guarded non-finite HTTP responses, invalid expert IDs (NaN guard), lazy SSM arrival counters, Messages `tool_result` images, `LTX-2.5` step/finish charges, PyTorch pickle/regex bounds, and `PleRowReadAhead::Cancel()->Wait()` drain (`d93f28e1`, `b6f93750`, `c0716b64`, `54c2a961`).
 - A server configured with more slots than an owner-scoped numerical record's owners (the ModelOpt NVFP4 expert intermediates, MXFP8 product inputs, GDN BF16 and HC intermediates, TF32 products: four owners) no longer loses that record's grants; it takes the rows the record measured, as a four-slot server does (slice ORN-DEC). Ornith 1.5 35B-A3B NVFP4 at 12 slots: C1/C2/C4 decode 1.19x/1.24x/1.30x (81.7/122.1/167.4 tok/s, 1.05x/1.04x/0.94x of vLLM v0.33.0), and its solo outputs now equal the 1-slot server's.
 - Whether an EXL3 decode plan records a CUDA graph no longer depends on whether an EXL3 kernel ran before the plan was bound (slice XM3c): the lock area's one-time zeroing is queued by the first eager run or just before the first graph replay, never inside a recording, and an EXL3 launch refuses use off its device-driver thread. Same kernels and outputs; serving speed unchanged ([report](docs/experiments/m35-xm3c/README.md)).

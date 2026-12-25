@@ -115,6 +115,10 @@ inline constexpr std::uint32_t kNoName = ~std::uint32_t{0};
 
 struct TensorDesc {
   Role role = Role::kActivation;
+  // Equal TP slices retain the source geometry for evidence checks. Keep
+  // these fields in the padding before format to preserve the IR budget.
+  std::uint8_t weight_axis = 0;
+  std::uint32_t weight_parts = 1;
   // Its encoding, layout and logical shape. An activation is a dense
   // encoding in kDense.
   format::TensorFormat format{};
@@ -132,9 +136,6 @@ struct TensorDesc {
   // NOLINTEND(readability-redundant-member-init)
   // The owner segment whose rows it holds, or kJoinedSegment.
   std::uint8_t segment = kJoinedSegment;
-  // Equal TP slices of a weight retain their source geometry for evidence checks.
-  std::uint32_t weight_parts = 1;
-  std::uint8_t weight_axis = 0;
   std::uint32_t name = kNoName;  // Graph::name()
 
   const format::Shape& shape() const { return format.shape; }
