@@ -1967,10 +1967,13 @@ TEST(IrTest, MoeExpertsScaleInputIsMoeExpertsFlagAlone) {
   for (const std::size_t at : {18U, 19U}) {
     refused(FusedKind::kMoeExperts, at, std::byte{1}, "reserved parameter byte");
   }
-  for (const FusedKind kind : {FusedKind::kMatMulIdGlu, FusedKind::kRoutedExperts}) {
-    for (const std::size_t at : {16U, 17U, 18U, 19U}) {
-      refused(kind, at, std::byte{1}, "reserved parameter byte");
-    }
+  for (const std::size_t at : {16U, 17U}) {
+    refused(FusedKind::kMatMulIdGlu, at, std::byte{1}, "reserved parameter byte");
+  }
+  refused(FusedKind::kMatMulIdGlu, 18, std::byte{2}, "flag at byte 18");
+  refused(FusedKind::kMatMulIdGlu, 19, std::byte{2}, "flag at byte 19");
+  for (const std::size_t at : {16U, 17U, 18U, 19U}) {
+    refused(FusedKind::kRoutedExperts, at, std::byte{1}, "reserved parameter byte");
   }
   // Set, the flags pass their check (the stand-in sources fail later, on
   // their shapes, never on the parameters).
@@ -1978,6 +1981,14 @@ TEST(IrTest, MoeExpertsScaleInputIsMoeExpertsFlagAlone) {
     const auto accepted = infer(FusedKind::kMoeExperts, at, std::byte{1});
     ASSERT_FALSE(accepted);
     EXPECT_NE(accepted.error().error, GraphError::kParams) << accepted.error().detail;
+  }
+  for (const std::size_t at : {18U, 19U}) {
+    const auto accepted = infer(FusedKind::kMatMulIdGlu, at, std::byte{1});
+    ASSERT_FALSE(accepted);
+    EXPECT_EQ(accepted.error().detail.find("reserved parameter byte"), std::string::npos)
+        << accepted.error().detail;
+    EXPECT_EQ(accepted.error().detail.find("flag at byte"), std::string::npos)
+        << accepted.error().detail;
   }
   // The shared expert (source 5) and gate logit (source 6) are optional: five sources suffice.
   EXPECT_EQ(Traits(Fused(FusedKind::kMoeExperts))->required_sources, 5U);

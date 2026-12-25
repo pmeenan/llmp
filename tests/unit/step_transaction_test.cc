@@ -11,9 +11,9 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
-#include <future>
 #include <memory>
 #include <optional>
+#include <semaphore>
 #include <string>
 #include <thread>
 #include <vector>
@@ -41,13 +41,12 @@ TEST(StepTransactionTest, LookaheadLowersOnWorkerWhileDriverSubmits) {
   ASSERT_TRUE(node.BeginRequest(0, {}, "lookahead"));
   const auto driver = std::this_thread::get_id();
   std::thread::id compiler, submitter;
-  std::promise<void> lowering;
-  auto started = lowering.get_future();
+  std::binary_semaphore lowering{0};
   const auto posted = node.Job(
       {},
       [&](pr::NativeStream) {
         submitter = std::this_thread::get_id();
-        EXPECT_EQ(started.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+        EXPECT_TRUE(lowering.try_acquire_for(std::chrono::seconds(5)));
         return sc::JobResult::kQueued;
       },
       "prefill", 0,
@@ -58,7 +57,7 @@ TEST(StepTransactionTest, LookaheadLowersOnWorkerWhileDriverSubmits) {
       nullptr,
       [&] {
         compiler = std::this_thread::get_id();
-        lowering.set_value();
+        lowering.release();
       });
   EXPECT_TRUE(posted);
   EXPECT_EQ(submitter, driver);
