@@ -824,10 +824,11 @@ explicit low-detail media input.
       - Served `POST /v1/rerank`, TEI `/embed` & `/rerank`, Cohere `/v2/embed`
         & `/v2/rerank`, structured multimodal `/v1/embeddings`, multi-vector
         MaxSim, native `Qwen3-Reranker-0.6B` (real-weight `spark` parity), and
-        native `ColQwen2.5-v0.2` text query embeddings (`spark-b` parity &
-        `1.145×` ABBA speedup). Native `ColQwen2.5` image encoder, standalone
-        `SigLIP` text encoder, `bge-reranker-v2-m3`, and reranker D-142 speed
-        qualification are carried forward ([record](m41-record.md)).
+        native `ColQwen2.5-v0.2` text query embeddings (`spark-b` quality parity,
+        H3 query speed `0.952×` vs Transformers including tokenization).
+        Native `ColQwen2.5` image encoder, standalone `SigLIP` text encoder,
+        `bge-reranker-v2-m3`, and reranker D-142 speed qualification are
+        carried forward ([record](m41-record.md)).
 - [x] **Files API (`/v1/files`) & `file_id` references:** implemented
       `POST/GET/DELETE /v1/files` with bounded unlinked storage and `file_id`
       reuse across Chat, Responses, Messages, and Batches.

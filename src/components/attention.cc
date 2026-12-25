@@ -285,6 +285,7 @@ constexpr auto kParams = WithCommon(std::array{
     // The interleaved multi-section rotation's sections (GGML's IMROPE,
     // M-RoPE: Qwen3-VL's and the Qwen3.5 family's text), in rotated pairs:
     // temporal, height, width and a fourth; absent, a one-section rotation.
+    Flag("contiguous_sections"),
     ParamSpec{.name = "rope_sections",
               .type = ParamType::kInts,
               .required = false,
@@ -752,6 +753,9 @@ std::expected<std::vector<RoleShape>, std::string> Shapes(const Instance& in) {
   if ((d.rope_axes[1] != 0 || d.rope_axes[2] != 0) && (!d.stateless || d.freqs)) {
     return std::unexpected("multi-axis rope requires stateless attention without rope_freqs");
   }
+  if (in.def->kind == "attention.dense" && in.params.Flag("contiguous_sections") &&
+      (!MultiSection(d) || d.video_rope))
+    return std::unexpected("contiguous_sections requires non-video multi-section rotation");
   if (MultiSection(d)) {
     std::uint64_t pairs = 0;
     for (const auto s : d.rope_sections) pairs += s;
@@ -1458,6 +1462,7 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
         const ir::TensorId pos = b.Reshape(pos_src, Shape({4 * rows}));
         ir::RopeParams rp = Rotation(f.instance, d);
         rp.mode = d.video_rope ? ir::RopeMode::kVideoMulti : ir::RopeMode::kInterleavedMulti;
+        if (f.instance.params.Flag("contiguous_sections")) rp.mode = ir::RopeMode::kMulti;
         rp.sections = d.rope_sections;
         t = b.Rope(t, pos, freqs, rp);
       } else {
@@ -1613,6 +1618,7 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
     const ir::TensorId sectioned = f.step.Positions(4);
     if (std::ranges::any_of(f.step.segments(), [](const SegmentRows& s) { return s.embeds; })) {
       rope.mode = d.video_rope ? ir::RopeMode::kVideoMulti : ir::RopeMode::kInterleavedMulti;
+      if (f.instance.params.Flag("contiguous_sections")) rope.mode = ir::RopeMode::kMulti;
       rope.sections = d.rope_sections;
       positions = sectioned;
     } else {

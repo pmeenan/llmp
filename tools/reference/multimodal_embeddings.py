@@ -6,6 +6,8 @@
 Set NVIDIA_TF32_OVERRIDE=0 and TORCH_ALLOW_TF32_CUBLAS_OVERRIDE=0.
 Mount the archive's hf directory read-only at /hf. Each output line includes
 the projected rows before normalization and the independent retrieval score.
+Generate a second JSONL with LLMP_RETRIEVAL_FP32=1 for the ColQwen FP32
+comparison, keeping the same rounded checkpoint and adapter weights.
 """
 
 import json
@@ -42,6 +44,20 @@ def siglip(text, image):
         raise ValueError(info)
     inputs = processor(text=[text], images=[image], padding="max_length", max_length=64,
                        return_tensors="pt").to("cuda")
+    if tower := os.getenv("LLMP_SIGLIP_ABBA"):
+        model.eval().cuda()
+        encoder = model.text_model if tower == "text" else model.vision_model
+        host = inputs["input_ids" if tower == "text" else "pixel_values"].cpu()
+        print("READY", flush=True)
+        for line in sys.stdin:
+            if line.strip() != "run":
+                break
+            start = time.perf_counter()
+            for _ in range(20):
+                rows = encoder(host.cuda()).pooler_output
+                F.normalize(rows.float(), dim=-1).cpu()
+            print("SECONDS", (time.perf_counter() - start) / 20, flush=True)
+        return
     out = model.eval().cuda()(**inputs)
     report("siglip", out.text_model_output.pooler_output, out.vision_model_output.pooler_output)
 
@@ -73,6 +89,12 @@ def colqwen(text, image):
     if adapter:
         raise ValueError(list(adapter))
 
+    # Keep the same merged BF16 weights and isolate arithmetic precision.
+    if os.getenv("LLMP_RETRIEVAL_FP32"):
+        model.float()
+        proj = proj.float()
+        bias = bias.float()
+
     def encode(prompt, **kwargs):
         inputs = processor(text=[prompt], return_tensors="pt", **kwargs).to("cuda")
         hidden = model(**inputs, use_cache=False).last_hidden_state[0]
@@ -80,7 +102,12 @@ def colqwen(text, image):
 
     prompt = "Query: " + text + "<|endoftext|>" * 10
     query = encode(prompt)
-    if os.getenv("LLMP_QUERY_ABBA"):
+    if os.getenv("LLMP_QUERY_ABBA") or os.getenv("LLMP_DOCUMENT_ABBA"):
+        kwargs = {}
+        if os.getenv("LLMP_DOCUMENT_ABBA"):
+            prompt = ("<|im_start|>user\n<|vision_start|><|image_pad|><|vision_end|>"
+                      "Describe the image.<|im_end|><|endoftext|>")
+            kwargs["images"] = [image]
         torch.cuda.synchronize()
         print("READY", flush=True)
         for line in sys.stdin:
@@ -88,7 +115,7 @@ def colqwen(text, image):
                 break
             start = time.perf_counter()
             for _ in range(20):
-                F.normalize(encode(prompt).float(), dim=-1).cpu()
+                F.normalize(encode(prompt, **kwargs).float(), dim=-1).cpu()
             print("SECONDS", (time.perf_counter() - start) / 20, flush=True)
         return
     document = encode("<|im_start|>user\n<|vision_start|><|image_pad|><|vision_end|>"
@@ -101,5 +128,10 @@ if __name__ == "__main__":
     with torch.inference_mode():
         page = Image.new("RGB", (224, 224), "white")
         ImageDraw.Draw(page).rectangle((48, 48, 175, 175), fill="red")
-        for run in ((colqwen,) if os.getenv("LLMP_QUERY_ABBA") else (siglip, colqwen)):
+        runs = (siglip, colqwen)
+        if os.getenv("LLMP_QUERY_ABBA") or os.getenv("LLMP_DOCUMENT_ABBA"):
+            runs = (colqwen,)
+        elif os.getenv("LLMP_SIGLIP_ABBA"):
+            runs = (siglip,)
+        for run in runs:
             run("a red square", page)

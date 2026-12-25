@@ -771,7 +771,8 @@ if(LLMP_CUDA)
                    ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch")
   # EmbeddingGemma-2 real-weight GPU import, batched execution & HF comparison (EMB).
   add_executable(embedding_retrieval_gpu_test embedding_retrieval_gpu_test.cc)
-  target_link_libraries(embedding_retrieval_gpu_test PRIVATE llmp_runtime_serving llmp_json)
+  target_link_libraries(embedding_retrieval_gpu_test PRIVATE llmp_runtime_serving llmp_json
+                                                            llmp_test_artifact_writer)
   llmp_gpu_gtest(embedding_retrieval_gpu_test MODELS
                    ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch")
   add_executable(embedding_gemma2_gpu_test embedding_gemma2_gpu_test.cc)

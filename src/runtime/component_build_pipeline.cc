@@ -11,6 +11,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "artifact/artifact.h"
@@ -76,6 +77,22 @@ constexpr std::uint64_t kCodecFrames = 300;
 std::expected<std::uint32_t, std::string> InitialRows(const spec::PipelineEdge& edge,
                                                       const spec::ModelSpec& first) {
   if (edge.kind != spec::PipelineEdgeKind::kRequest) return 1U;
+  // A fixed-length token lookup consumes the entire learned position table.
+  // Its padded sequence is also the first geometry during admission.
+  const auto& layers = first.stages.front().layers;
+  if (!layers.empty() && !layers.front().components.empty() &&
+      layers.front().components.front().kind == "lookup.rows") {
+    for (const auto& layer : layers)
+      for (const auto& component : layer.components) {
+        if (component.kind != "embedding.position") continue;
+        if (const auto* param = component.Find("positions")) {
+          if (const auto* count = std::get_if<std::int64_t>(&param->value);
+              count && *count > 0 && std::in_range<std::uint32_t>(*count))
+            return static_cast<std::uint32_t>(*count);
+        }
+        return Error("invalid position table length");
+      }
+  }
   // A codec's first geometry: kCodecFrames frames of codes (P6a-1).
   if (auto codes = components::SpatialStageCodesInput(first)) {
     const std::uint64_t values = codes->codebooks * kCodecFrames;
@@ -461,7 +478,7 @@ EnginePipelineBuild ComponentPipelineBuild(en::PagedNode& node, const config::Ru
                       : components::SpatialShape{audio->mel.bins, audio->max_frames, 1, 1};
         // A codec's [codebooks, frames] (P6a-1).
         if (auto codes = components::SpatialStageCodesInput(source->stages.front()))
-          shape = components::SpatialShape{codes->codebooks, kCodecFrames, 1, 1};
+          shape = components::SpatialShape{codes->codebooks, *rows / codes->codebooks, 1, 1};
       }
       const std::array owners{PipelineOwner{.rows = *rows,
                                             .staged = initial,

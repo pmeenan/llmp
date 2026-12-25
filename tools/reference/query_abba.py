@@ -1,10 +1,14 @@
 # SPDX-FileCopyrightText: 2026 llmpalooza contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Warm ColQwen query-only ABBA on spark-b, run from the project root under --gpu.
+"""Warm retrieval ABBA on spark-b, run from the project root under --gpu.
 
 Set LLMP_COLQWEN_ARTIFACT and LLMP_RETRIEVAL_PROJECTIONS as for RetrievalGpuTest.
-Both arms include tokenization through normalized host rows, excluding JSON.
+Default ColQwen query arms include tokenization through normalized host rows.
+Set LLMP_SIGLIP_ABBA=text or vision for encoder-only measurements from prepared
+host inputs to normalized host rows. These exclude tokenization and image decode.
+Set LLMP_DOCUMENT_ABBA=1 for ColQwen from a decoded page to normalized host rows.
+See docs/model-support.md for the required artifact and reference paths.
 """
 
 import os
@@ -32,14 +36,24 @@ def arm(worker):
 
 
 def main():
+    tower = os.getenv("LLMP_SIGLIP_ABBA")
+    if tower and tower not in ("text", "vision"):
+        raise ValueError("expected text or vision")
+    flag = f"LLMP_SIGLIP_ABBA={tower}" if tower else "LLMP_QUERY_ABBA=1"
+    case = "SiglipDualEncoder" if tower else "ColQwenQuery"
+    name = f"SigLIP {tower} encoder" if tower else "ColQwen query"
+    if os.getenv("LLMP_DOCUMENT_ABBA"):
+        flag, case, name = "LLMP_DOCUMENT_ABBA=1", "ColQwenDocument", "ColQwen document"
     reference = ["docker", "run", "--rm", "-i", "--gpus", "all",
                  "-e", "NVIDIA_TF32_OVERRIDE=0", "-e", "TORCH_ALLOW_TF32_CUBLAS_OVERRIDE=0",
-                 "-e", "LLMP_QUERY_ABBA=1", "-v", "/mnt/llm/checkpoints/hf:/hf:ro",
+                 "-e", flag, "-v", "/mnt/llm/checkpoints/hf:/hf:ro",
                  "-v", f"{Path(__file__).resolve().parent}:/ref:ro",
                  "llmp-hf-reference:20261207", "python", "/ref/multimodal_embeddings.py"]
-    native = ["build/spark-local/tests/unit/embedding_retrieval_gpu_test"]
+    native = ["build/spark-local/tests/unit/embedding_retrieval_gpu_test",
+              f"--gtest_filter=RetrievalGpuTest.{case}"]
     opts = dict(stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
-    with subprocess.Popen(native, env=dict(os.environ, LLMP_QUERY_ABBA="1"), **opts) as a:
+    key, value = flag.split("=", 1)
+    with subprocess.Popen(native, env={**os.environ, key: value}, **opts) as a:
         read(a, "READY")
         with subprocess.Popen(reference, **opts) as b:
             read(b, "READY")
@@ -54,7 +68,7 @@ def main():
                 worker.communicate("stop\n")
                 if worker.returncode:
                     raise RuntimeError(f"worker failed: {worker.returncode}")
-    result = evaluate_cell(name="ColQwen query", phase="prefill", metric="latency",
+    result = evaluate_cell(name=name, phase="prefill", metric="latency",
                            blocks=blocks, reference="transformers", equiv_bound=0.01)
     print(result)
     print("median speedup", statistics.median(result.block_ratios))

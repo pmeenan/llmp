@@ -43,9 +43,10 @@ and creative clients.
     approvals, and structural template role detection.
   - Multimodal `/v1/embeddings` protocol, multi-vector MaxSim & native
     `ColQwen2.5-v0.2` text query embeddings (`08c732539`): real-weight
-    `spark-b` parity (`0.999430` min cosine, `0.0232` MaxSim error, `1.145×`
-    ABBA speedup vs Transformers), response memory admission, per-request
-    cancellation, disposable KV cleanup, and protocol-aware default selection.
+    `spark-b` parity (`0.999430` min cosine, `0.0232` MaxSim error, H3 query
+    speed `0.952×` vs Transformers including tokenization), response memory
+    admission, per-request cancellation, disposable KV cleanup, and
+    protocol-aware default selection.
 - **Part C — Voice, audio codecs & Realtime:**
   - Streaming TTS (`stream: true`), playback `speed`, STT `word`/`segment`
     timestamps, `srt`/`vtt`, streaming transcription, and

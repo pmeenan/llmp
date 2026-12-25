@@ -1680,7 +1680,8 @@ const SpatialOps kStandardize{StandardizeShape, StandardizeEmit, StandardizeRefe
 // - "row_break": appends 1 token after each row 0 .. h - 2 of the grid,
 //   outputting [1, w * h + h - 1, c, 1] (Pixtral's [IMG_BREAK] separator).
 // - "row_end": like row_break, including the last row.
-constexpr std::array<std::string_view, 4> kTokenModes{"append", "prepend", "row_break", "row_end"};
+constexpr std::array<std::string_view, 5> kTokenModes{"append", "prepend", "prepend_batch",
+                                                      "row_break", "row_end"};
 bool RowToken(const Instance& in) {
   const auto mode = in.params.Name("mode");
   return mode == "row_break" || mode == "row_end";
@@ -1707,6 +1708,12 @@ std::expected<std::vector<RoleShape>, std::string> TokenRoles(const Instance& in
   if (in.site != Site::kLayer) return std::unexpected("a spatial token requires a layer");
   const auto c = static_cast<std::uint64_t>(in.params.Int("channels"));
   const auto count = static_cast<std::uint64_t>(in.params.Int("count"));
+  // Learned probes stored with a leading singleton batch dimension.
+  if (in.params.Name("mode") == "prepend_batch") {
+    if (in.params.Flag("with_position"))
+      return std::unexpected("batched probes do not bind a position");
+    return std::vector<RoleShape>{Role(0, {c, count})};
+  }
   if (RowToken(in) && count != 1) return std::unexpected("a row token requires count == 1");
   if (in.params.Flag("with_position")) {
     if (count > 1) return std::vector<RoleShape>{Role(0, {c, count}), Role(1, {c, count})};
@@ -1759,7 +1766,8 @@ std::expected<SpatialValue, std::string> TokenEmit(SpatialFragment& f) {
   // append / prepend: [w * h, c] concat [count, c] along dim 0 -> [w * h + count, c].
   const auto flat = b.Reshape(b.Cont(f.input), ir::ShapeOf({w * h, c}));
   const auto tok_rows = count > 1 ? b.Cont(b.Transpose(tok)) : b.Reshape(tok, ir::ShapeOf({1, c}));
-  const auto cat = mode == "prepend" ? b.Concat(tok_rows, flat, 0) : b.Concat(flat, tok_rows, 0);
+  const auto cat = (mode == "prepend" || mode == "prepend_batch") ? b.Concat(tok_rows, flat, 0)
+                                                                  : b.Concat(flat, tok_rows, 0);
   return SpatialValue{b.Reshape(cat, ir::ShapeOf({1, out->height, c, 1})), *out};
 }
 std::expected<void, std::string> TokenReference(SpatialRefIO& io) {
@@ -1812,7 +1820,7 @@ std::expected<void, std::string> TokenReference(SpatialRefIO& io) {
     return {};
   }
   const std::uint64_t n = w * h;
-  if (mode == "prepend") {
+  if (mode == "prepend" || mode == "prepend_batch") {
     for (std::uint64_t ch = 0; ch < c; ++ch) {
       for (std::uint64_t k = 0; k < count; ++k) io.output[k + (out_rows * ch)] = tok[ch + (c * k)];
       for (std::uint64_t i = 0; i < n; ++i)

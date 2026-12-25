@@ -728,6 +728,153 @@ TEST(VisionMapping, Qwen4GgufMmprojPlansAndBounds) {
   }
 }
 
+TEST(VisionMapping, SiglipText) {
+  namespace comp = llmp::components;
+  const std::filesystem::path dir =
+      "/mnt/llm/checkpoints/hf/google/"
+      "siglip-base-patch16-224@7fd15f0689c79d79e38b1c2e2e2370a7bf2761ed";
+  if (!std::filesystem::exists(dir / "config.json")) GTEST_SKIP() << "requires archived SigLIP";
+  auto source = im::ReadCheckpoint(dir);
+  ASSERT_TRUE(source) << source.error().reason;
+  const auto* mapping = im::FindImportMapping(source->container, source->architecture, "text");
+  ASSERT_NE(mapping, nullptr) << source->architecture;
+  auto plan = im::PlanSpatialComponent(*source, *mapping);
+  ASSERT_TRUE(plan) << plan.error().ToString();
+  auto codes = comp::SpatialStageCodesInput(plan->spec);
+  if (!codes) FAIL() << "missing row bounds";
+  EXPECT_EQ(codes->codebooks, 1U);
+  EXPECT_EQ(codes->entries, 32000U);
+  const auto& stage = plan->spec.stages.front();
+  const std::array<std::span<const comp::BoundTensor>, 1> tables{plan->canonical.tensors};
+  const std::array owners{comp::SpatialOwner{0, {1, 64, 1, 1}},
+                          comp::SpatialOwner{1, {1, 64, 1, 1}}};
+  const comp::SpatialPayment payment{[](std::uint64_t) { return true; }, [](std::uint64_t) {}};
+  auto graph = comp::BuildSpatialStep(plan->spec, tables, owners, payment,
+                                      {.links = stage.links,
+                                       .reference_buffers = false,
+                                       .input_encoding = llmp::format::Encoding::kI32,
+                                       .exports = stage.exports});
+  ASSERT_TRUE(graph) << graph.error();
+  ASSERT_EQ(graph->outputs().size(), 2U);
+  EXPECT_EQ(graph->outputs()[0].shape, (comp::SpatialShape{1, 1, 768, 1}));
+  EXPECT_EQ(graph->outputs()[1].shape, graph->outputs()[0].shape);
+  // Exercise explicit settings as well as the archived checkpoint's defaults.
+  source->metadata.push_back({"text_config.max_position_embeddings", std::int64_t{64}});
+  source->metadata.push_back({"text_config.hidden_act", std::string("gelu_pytorch_tanh")});
+  source->metadata.push_back({"text_config.layer_norm_eps", 1e-5});
+  std::ranges::sort(source->metadata, {}, &im::MetaEntry::key);
+  auto configured = im::PlanSpatialComponent(*source, *mapping);
+  ASSERT_TRUE(configured) << configured.error().ToString();
+  for (const auto* key : {"text_config.max_position_embeddings", "text_config.vocab_size",
+                          "text_config.hidden_act"}) {
+    SCOPED_TRACE(key);
+    auto entry = std::ranges::find(source->metadata, key, &im::MetaEntry::key);
+    ASSERT_NE(entry, source->metadata.end());
+    const auto saved = entry->value;
+    if (entry->key.ends_with("hidden_act"))
+      entry->value = std::string("silu");
+    else
+      entry->value = std::int64_t{123};
+    EXPECT_FALSE(im::PlanSpatialComponent(*source, *mapping));
+    entry->value = saved;
+  }
+}
+
+TEST(VisionMapping, SiglipAttentionPooling) {
+  namespace comp = llmp::components;
+  const std::filesystem::path dir =
+      "/mnt/llm/checkpoints/hf/google/"
+      "siglip-base-patch16-224@7fd15f0689c79d79e38b1c2e2e2370a7bf2761ed";
+  if (!std::filesystem::exists(dir / "config.json")) GTEST_SKIP() << "requires archived SigLIP";
+  auto source = im::ReadCheckpoint(dir);
+  ASSERT_TRUE(source) << source.error().reason;
+  const auto* mapping = im::FindImportMapping(source->container, source->architecture, "vision");
+  ASSERT_NE(mapping, nullptr) << source->architecture;
+  auto plan = im::PlanSpatialComponent(*source, *mapping);
+  ASSERT_TRUE(plan) << plan.error().ToString();
+  const auto& stage = plan->spec.stages.front();
+  const std::array<std::span<const comp::BoundTensor>, 1> tables{plan->canonical.tensors};
+  const std::array owners{comp::SpatialOwner{0, {1, 224ULL * 224, 3, 1}},
+                          comp::SpatialOwner{1, {1, 224ULL * 224, 3, 1}}};
+  const comp::SpatialPayment payment{[](std::uint64_t) { return true; }, [](std::uint64_t) {}};
+  auto graph = comp::BuildSpatialStep(
+      plan->spec, tables, owners, payment,
+      {.links = stage.links, .reference_buffers = false, .exports = stage.exports});
+  ASSERT_TRUE(graph) << graph.error();
+  ASSERT_EQ(graph->outputs().size(), 2U);
+  EXPECT_EQ(graph->outputs()[0].shape, (comp::SpatialShape{1, 1, 768, 1}));
+  EXPECT_EQ(graph->outputs()[1].shape, graph->outputs()[0].shape);
+  // Exercise explicit settings as well as the archived checkpoint's defaults.
+  // A partial final patch is discarded, leaving the same 14 by 14 table.
+  for (auto& entry : source->metadata)
+    if (entry.key == "preprocessor_config.size.width" ||
+        entry.key == "preprocessor_config.size.height")
+      entry.value = std::int64_t{225};
+  source->metadata.push_back({"vision_config.hidden_size", std::int64_t{768}});
+  source->metadata.push_back({"vision_config.intermediate_size", std::int64_t{3072}});
+  source->metadata.push_back({"vision_config.image_size", std::int64_t{225}});
+  source->metadata.push_back({"vision_config.hidden_act", std::string("gelu_pytorch_tanh")});
+  source->metadata.push_back({"vision_config.layer_norm_eps", 1e-5});
+  std::ranges::sort(source->metadata, {}, &im::MetaEntry::key);
+  auto configured = im::PlanSpatialComponent(*source, *mapping);
+  ASSERT_TRUE(configured) << configured.error().ToString();
+  for (const auto* key : {"vision_config.hidden_size", "vision_config.intermediate_size",
+                          "vision_config.image_size", "vision_config.hidden_act"}) {
+    SCOPED_TRACE(key);
+    auto entry = std::ranges::find(source->metadata, key, &im::MetaEntry::key);
+    ASSERT_NE(entry, source->metadata.end());
+    const auto saved = entry->value;
+    if (entry->key.ends_with("hidden_act"))
+      entry->value = std::string("silu");
+    else
+      entry->value = std::int64_t{123};
+    EXPECT_FALSE(im::PlanSpatialComponent(*source, *mapping));
+    entry->value = saved;
+  }
+}
+
+TEST(VisionMapping, ColQwenVisionRequiresExplicitComponent) {
+  const auto* vision = im::FindImportMapping("safetensors", "qwen2_5_vl", "vision");
+  ASSERT_NE(vision, nullptr);
+  EXPECT_EQ(vision->architecture, "qwen2_5_vl_vision");
+  EXPECT_NE(im::FindImportMapping("safetensors", "qwen2_5_vl"), vision);
+}
+
+TEST(VisionMapping, ColQwenWindowedVision) {
+  namespace comp = llmp::components;
+  const std::filesystem::path dir =
+      "/mnt/llm/checkpoints/hf/vidore/colqwen2.5-base@92908120384b7a2110c5beda3ab29cbdb2c08e49";
+  if (!std::filesystem::exists(dir / "config.json"))
+    GTEST_SKIP() << "requires archived ColQwen base";
+  auto source = im::ReadCheckpoint(dir);
+  ASSERT_TRUE(source) << source.error().reason;
+  const auto* mapping = im::FindImportMapping(source->container, source->architecture, "vision");
+  ASSERT_NE(mapping, nullptr) << source->architecture;
+  auto plan = im::PlanSpatialComponent(*source, *mapping);
+  ASSERT_TRUE(plan) << plan.error().ToString();
+  const auto& stage = plan->spec.stages.front();
+  unsigned blocks = 0;
+  for (const auto& layer : stage.layers)
+    for (const auto& node : layer.components) {
+      if (node.kind == "window.spatial" || node.kind == "attention.spatial") {
+        ++blocks;
+        EXPECT_EQ(node.kind, blocks % 8 == 0 ? "attention.spatial" : "window.spatial");
+      }
+    }
+  EXPECT_EQ(blocks, 32U);
+  const std::array<std::span<const comp::BoundTensor>, 1> tables{plan->canonical.tensors};
+  const std::array owners{comp::SpatialOwner{0, {224, 224, 3, 1}},
+                          comp::SpatialOwner{1, {252, 196, 3, 1}}};
+  const comp::SpatialPayment payment{[](std::uint64_t) { return true; }, [](std::uint64_t) {}};
+  auto graph = comp::BuildSpatialStep(
+      plan->spec, tables, owners, payment,
+      {.links = stage.links, .reference_buffers = false, .exports = stage.exports});
+  ASSERT_TRUE(graph) << graph.error();
+  ASSERT_EQ(graph->outputs().size(), 2U);
+  EXPECT_EQ(graph->outputs()[0].shape, (comp::SpatialShape{8, 8, 2048, 1}));
+  EXPECT_EQ(graph->outputs()[1].shape, (comp::SpatialShape{9, 7, 2048, 1}));
+}
+
 TEST(VisionMapping, Qwen4SafetensorsMlxAndExl3PlanQwen3VlMergerStage) {
   struct Case {
     std::string_view label;

@@ -421,6 +421,8 @@ Status Server::Make(const config::ModelEntry& entry, const ModelSettings& settin
             .prepared = std::move(opened),
             .chat_assets = true,
             .chat_reader = startup_reader_,
+            .injected_prompts = options_.diagnostic_injected_prompts,
+            .bidirectional_spans = false,
             .state_dir = roles_.state,
         };
         auto emb = std::make_unique<EmbeddingModel>(

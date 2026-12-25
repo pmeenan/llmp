@@ -148,6 +148,34 @@ TEST(EmbeddingApiTest, FormatsFloatAndBase64Json) {
   EXPECT_EQ(inf_res.error().status, 500);
 }
 
+TEST(EmbeddingDocumentTest, InjectionRequiresMultiSectionPositions) {
+  const std::array<float, 4> values{};
+  const EmbeddingModel::DocumentRows doc{.patches = {.first = 1, .rows = 2, .values = values},
+                                         .grid = {.first = 1, .h = 1, .w = 2}};
+  EXPECT_TRUE(doc.ValidFor(3, 4, 8));
+  EXPECT_FALSE(doc.ValidFor(3, 1, 8));
+  EXPECT_FALSE(doc.ValidFor(3, 0, 8));
+  EXPECT_FALSE(doc.ValidFor(2, 4, 8));
+  EXPECT_FALSE(doc.ValidFor(3, 4, 4));
+}
+
+TEST(EmbeddingDocumentTest, RejectsMalformedAndOrphanedGrids) {
+  const std::array<float, 1> values{};
+  EmbeddingModel::DocumentRows doc{};
+  EXPECT_TRUE(doc.ValidFor(1, 1, 0));
+  doc.grid.h = 1;
+  EXPECT_FALSE(doc.ValidFor(1, 4, 4));
+  doc.grid = {};
+  doc.patches.values = values;
+  EXPECT_FALSE(doc.ValidFor(1, 4, 4));
+  doc.patches.rows = 1;
+  EXPECT_FALSE(doc.ValidFor(1, 4, 4));
+  doc.grid = {.t = UINT32_MAX, .h = UINT32_MAX, .w = UINT32_MAX};
+  EXPECT_FALSE(doc.ValidFor(1, 4, 4));
+  doc.grid = {.first = 1, .h = 1, .w = 1};
+  EXPECT_FALSE(doc.ValidFor(2, 4, 4));
+}
+
 // tools/reference/multimodal_embeddings.py emits unnormalized projected
 // rows. This isolates reduction errors from encoder and processor errors.
 TEST(EmbeddingModelsTest, RetrievalReductionsFromRealProjections) {

@@ -70,6 +70,12 @@ class EmbeddingModel final : public Llm {
       std::span<const float> token_embeddings, std::uint32_t rows, std::uint32_t dim,
       std::optional<std::uint32_t> dimensions = std::nullopt, bool normalize = true);
 
+  struct DocumentRows {
+    engine::InjectedRows patches;
+    engine::RotaryGrid grid;
+    bool ValidFor(std::size_t tokens, std::uint32_t rotary_sections, std::uint64_t row_bytes) const;
+  };
+
   // Run a batch of tokenized inputs on the shared ModelRunner in waves bounded
   // by batch_capacity() and max_input_tokens(), applying per-sequence Matryoshka
   // truncation and L2 normalization after each wave.
@@ -77,7 +83,8 @@ class EmbeddingModel final : public Llm {
       std::span<const std::vector<std::int32_t>> sequences,
       std::span<const std::optional<std::uint32_t>> per_sequence_dimensions,
       const std::function<bool()>& go_on = {}, std::span<const std::uint8_t> normalize = {},
-      const std::function<bool(std::size_t)>& active = {}, std::uint64_t* short_bytes = nullptr);
+      const std::function<bool(std::size_t)>& active = {}, std::uint64_t* short_bytes = nullptr,
+      std::span<const DocumentRows> documents = {});
 
   // Convenience overload when every sequence shares the same `dimensions`.
   std::expected<std::vector<std::vector<float>>, api::Error> EmbedTokens(

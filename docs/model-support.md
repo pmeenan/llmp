@@ -476,7 +476,7 @@ None has a two-Spark qualification here.
 
 ## Research candidates
 
-**Multimodal retrieval (M4.1 F3, 2026-12-25).** Only the ColQwen query path has native evidence. The [reference generator](../tools/reference/multimodal_embeddings.py)
+**Multimodal retrieval (M4.1 F3, 2026-12-25).** The [reference generator](../tools/reference/multimodal_embeddings.py)
 ran on spark-b with the [archived checkpoints](licensing.md#m4-archived-checkpoints),
 `llmp-hf-reference:20261207` (image ID `816592bf9dcc`), PyTorch
 `2.15.0a0+fd23299d96.nv26.11` and Transformers `5.27.0`. Both `NVIDIA_TF32_OVERRIDE` and
@@ -497,8 +497,7 @@ the native row normalization and score reduction in
 `EmbeddingModelsTest.RetrievalReductionsFromRealProjections`. On the x86-64
 CPU build, the absolute score errors on those projected rows were
 `2.052112161e-9` for SigLIP and `3.900387284e-7` for ColQwen. These numbers
-cover only the reductions. Native image encoder parity and multimodal ABBA
-timing remain open for both models. SigLIP text encoder parity also remains open.
+cover only the reductions. See H3 below for encoder measurements.
 
 For the ColQwen query path, run [the offline merge](../tools/merge_colqwen.py)
 in the same reference image with the archive HF tree mounted read-only at
@@ -512,7 +511,7 @@ biased projection. It cannot encode documents. Its query recipe prepends
 `LLMP_RETRIEVAL_PROJECTIONS` (the JSONL above). Set `LLMP_TEST_SCRATCH`
 to a writable test directory separate from the artifact store.
 
-On spark-b the native importer published
+Before the merge retained M-RoPE sections, the native importer published
 `b5c30fd318d2088a6e38570aaf3059fa0250366e4118fda4d20920287cdca1a4`.
 The service backend ran the query above from text through normalized host
 rows (15 × 128). Minimum per-row cosine against Transformers was
@@ -533,11 +532,50 @@ Median block speedup was **1.144892×**, geometric mean 1.144963× with
 95% paired log-ratio t interval [1.143098, 1.146832]. This measures one
 text query only. There is no image timing or multimodal qualification.
 
-The native Qwen3-VL tower cannot stand in for Qwen2.5-VL. The latter needs
-windowed and global attention blocks, RMS normalization, gated MLPs and
-the matching image positions and merger. The GGUF Gemma SigLIP mapping
-likewise lacks the standalone checkpoint's learned-query attention pooling
-and its separate text encoder. Neither checkpoint has a multimodal approval.
+**Native retrieval experiments (M4.1 H3, 2026-12-25).** On spark-b,
+[the GPU test](../tests/unit/embedding_retrieval_gpu_test.cc) ran separate
+prepared spatial components with the same query and page as F3. The test
+composes the towers and supplies RGB planes directly. Neither model has an
+HTTP image embedding path or a multimodal approval.
+
+* SigLIP uses Transformers' 64 padded IDs and a native text tower, plus a
+  native vision tower with learned-query pooling. The two 768-wide rows had
+  cosine 0.999999948381 (text) and 0.999999996136 (image) against Transformers.
+  Their native dot product was 0.115429739926, absolute error 0.000008170035.
+  The two artifacts are supplied as `LLMP_SIGLIP_TEXT` and `LLMP_SIGLIP_VISION`.
+* ColQwen uses `LLMP_COLQWEN_VISION` for the base's windowed vision tower and
+  2×2 merger and `LLMP_COLQWEN_MULTIMODAL` for a fresh offline merge retaining
+  M-RoPE sections. The test injects 64 patch rows into the wrapped document
+  prompt. C1, context 2048, prefill chunk 128, separate query and document
+  calls. Minimum cosine over 15 query and 75 document rows against BF16 was
+  0.999430463879 and 0.984911238083 respectively. Native MaxSim was
+  11.773884677582, absolute difference 0.037818050690. After probing short
+  injected prompts during setup, the default 2048-row chunk reproduced those
+  results. The final mixed two-slot wave at that default gave query and
+  document minima 0.999501691921 and 0.984893618793, and MaxSim
+  11.775748729397 (absolute difference 0.035953998875).
+* For D-151, rerun the generator with `LLMP_RETRIEVAL_FP32=1` and pass that
+  JSONL as `LLMP_RETRIEVAL_TRUTH`. The same merged weights with FP32 arithmetic
+  gave a BF16-to-FP32 document minimum cosine of 0.967404352743. Native minima
+  against FP32 were 0.999970096026 and 0.992579685018. Maximum per-row cosine
+  loss beyond BF16's loss against FP32 was 0 and 0.000869786146 respectively
+  (bound 0.005). Native MaxSim differed from FP32 by 0.000194453888.
+  For the mixed wave the FP32 minima were 0.999948256183 and 0.994943325627
+  with maximum excess 0 and 0.000655409261.
+
+Warm exclusive C1 [ABBA](../tools/reference/query_abba.py) on spark-b, three
+blocks, 20 calls per arm, geometric mean speedups over Transformers with
+paired 95% intervals. With `LLMP_SIGLIP_ABBA=text` or `vision`, from prepared
+host inputs to normalized host rows, text measured 0.907573×
+[0.899828, 0.915385] and vision 1.071677× [1.063855, 1.079556].
+The F3 text-only ColQwen artifact measured 0.951610× [0.938723, 0.964674]
+including tokenization. With `LLMP_DOCUMENT_ABBA=1`, ColQwen document
+encoding with a 128-row chunk measured 0.934057× [0.913385, 0.955197].
+The final default 2048-row chunk measured 0.893549× [0.870387, 0.917327],
+63.794–65.061 ms native and 56.917–58.287 ms in Transformers. This includes native tower switching,
+patch transfer, prompt tokenization and normalized host output. Native starts
+with RGB planes and Transformers with an in-memory PIL RGB image. Neither
+model is performance qualified.
 
 **EmbeddingGemma 2** (`google/embeddinggemma-2`) was added to the
 [model-family research list](m35-families.md#owner-requested-research-addition-embeddinggemma-2)

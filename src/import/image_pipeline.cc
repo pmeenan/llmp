@@ -800,7 +800,9 @@ std::expected<ComponentPlan, Error> PlanComponent(
   } else if (auto valid = components::ValidateSpec(effective, canonical.tensors,
                                                    components::ValidationPurpose::kImport);
              !valid) {
-    return Bad("a component's spec does not bind its tensors");
+    return std::unexpected(Error{.rule = Rule::kConfig,
+                                 .reason = "a component's spec does not bind its tensors",
+                                 .detail = ErrorDetail(valid.error())});
   }
   return ComponentPlan{
       .checkpoint = comp,

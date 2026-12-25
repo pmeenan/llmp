@@ -4566,7 +4566,7 @@ TEST(GgmlLowerTest, ForwardInterleavedRopeCapabilityRequiresActualSectionsAndPos
   EXPECT_FALSE(accepts(params));
   params = valid;
   params.mode = ir::RopeMode::kMulti;
-  EXPECT_FALSE(accepts(params));
+  EXPECT_TRUE(accepts(params));
   // CheckRopeExt's scalar domain: no YaRN or Llama 3 scaling in a
   // multi-section mode, finite parameters, positive base, scale and
   // attention factor; refused here so the planner falls back.
@@ -4611,40 +4611,44 @@ TEST(GgmlLowerTest, ForwardInterleavedRopeCapabilityRequiresActualSectionsAndPos
   EXPECT_TRUE(accepts(params));
 }
 
-TEST(GgmlLowerTest, ForwardInterleavedRopeLowersToExistingNativeMultiConstructor) {
-  const auto registry = PlanningRegistry();
-  ir::Builder builder;
-  builder.SetOwner(0);
-  const auto x = builder.Input(ir::Dense(llmp::format::Encoding::kF32, ir::ShapeOf({128, 1, 5})));
-  const auto positions = builder.Input(ir::Dense(llmp::format::Encoding::kI32, ir::ShapeOf({20})));
-  const ir::RopeParams params{.mode = ir::RopeMode::kInterleavedMulti,
-                              .dims = 64,
-                              .original_context = 262144,
-                              .base = 1.0e7F,
-                              .sections = {11, 11, 10, 0}};
-  const auto value = builder.Rope(x, positions, {}, params);
-  builder.Output(value);
-  auto graph = std::move(builder).Finish();
-  ASSERT_TRUE(graph) << (graph ? "" : graph.error().detail);
-  auto plan = pl::Plan(graph->Clone(), registry, Gb10(), {});
-  ASSERT_TRUE(plan) << (plan ? "" : plan.error().detail);
-  ASSERT_EQ(plan->steps.size(), 1U);
-  EXPECT_EQ(registry.at(plan->steps[0].implementation).name, "ggml.rope.ext");
-  const co::GraphBuildIO io{*graph, graph->inputs(), graph->outputs(), {}};
-  const kn::Addresses addresses{};
-  auto lowered = kg::LowerStep({*plan, io, addresses}, registry, Device());
-  ASSERT_TRUE(lowered) << (lowered ? "" : lowered.error().detail);
-  const auto actual = std::ranges::find_if(lowered->physical_tensors, [&](const auto& tensor) {
-    return tensor.tensor == plan->tensors.at(value.v) && tensor.descriptor->op == GGML_OP_ROPE;
-  });
-  ASSERT_NE(actual, lowered->physical_tensors.end());
-  const auto* native = actual->descriptor;
-  EXPECT_EQ(native->op_params[2], GGML_ROPE_TYPE_IMROPE);
-  EXPECT_EQ(native->op_params[1], 64);
-  EXPECT_EQ(native->src[1]->ne[0], 4 * native->src[0]->ne[2]);
-  for (std::size_t i = 0; i < params.sections.size(); ++i)
-    EXPECT_EQ(native->op_params[11 + i], static_cast<std::int32_t>(params.sections[i]));
-  EXPECT_EQ(native->op_params[15], 0);
+TEST(GgmlLowerTest, ForwardMultiSectionRopeLowersToNativeMode) {
+  for (auto mode : {ir::RopeMode::kMulti, ir::RopeMode::kInterleavedMulti}) {
+    const auto registry = PlanningRegistry();
+    ir::Builder builder;
+    builder.SetOwner(0);
+    const auto x = builder.Input(ir::Dense(llmp::format::Encoding::kF32, ir::ShapeOf({128, 1, 5})));
+    const auto positions =
+        builder.Input(ir::Dense(llmp::format::Encoding::kI32, ir::ShapeOf({20})));
+    const ir::RopeParams params{.mode = mode,
+                                .dims = 64,
+                                .original_context = 262144,
+                                .base = 1.0e7F,
+                                .sections = {11, 11, 10, 0}};
+    const auto value = builder.Rope(x, positions, {}, params);
+    builder.Output(value);
+    auto graph = std::move(builder).Finish();
+    ASSERT_TRUE(graph) << (graph ? "" : graph.error().detail);
+    auto plan = pl::Plan(graph->Clone(), registry, Gb10(), {});
+    ASSERT_TRUE(plan) << (plan ? "" : plan.error().detail);
+    ASSERT_EQ(plan->steps.size(), 1U);
+    EXPECT_EQ(registry.at(plan->steps[0].implementation).name, "ggml.rope.ext");
+    const co::GraphBuildIO io{*graph, graph->inputs(), graph->outputs(), {}};
+    const kn::Addresses addresses{};
+    auto lowered = kg::LowerStep({*plan, io, addresses}, registry, Device());
+    ASSERT_TRUE(lowered) << (lowered ? "" : lowered.error().detail);
+    const auto actual = std::ranges::find_if(lowered->physical_tensors, [&](const auto& tensor) {
+      return tensor.tensor == plan->tensors.at(value.v) && tensor.descriptor->op == GGML_OP_ROPE;
+    });
+    ASSERT_NE(actual, lowered->physical_tensors.end());
+    const auto* native = actual->descriptor;
+    EXPECT_EQ(native->op_params[2],
+              mode == ir::RopeMode::kMulti ? GGML_ROPE_TYPE_MROPE : GGML_ROPE_TYPE_IMROPE);
+    EXPECT_EQ(native->op_params[1], 64);
+    EXPECT_EQ(native->src[1]->ne[0], 4 * native->src[0]->ne[2]);
+    for (std::size_t i = 0; i < params.sections.size(); ++i)
+      EXPECT_EQ(native->op_params[11 + i], static_cast<std::int32_t>(params.sections[i]));
+    EXPECT_EQ(native->op_params[15], 0);
+  }
 }
 
 TEST(GgmlLowerTest, WeightLeafByteSizeMismatchRefusedAtBind) {

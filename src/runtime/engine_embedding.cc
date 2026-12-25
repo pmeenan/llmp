@@ -44,6 +44,20 @@ const spec::TokenRowRecipe* QueryRows(const ModelSettings& settings) {
 
 }  // namespace
 
+bool EmbeddingModel::DocumentRows::ValidFor(std::size_t tokens, std::uint32_t rotary_sections,
+                                            std::uint64_t row_bytes) const {
+  if (patches.rows == 0)
+    return patches.first == 0 && patches.values.empty() && !patches.device &&
+           !patches.device_bytes && !patches.layer_count && grid.first == 0 && grid.t == 1 &&
+           grid.h == 0 && grid.w == 0;
+  if (rotary_sections <= 1 || !engine::ValidRotary({&grid, 1}) || grid.first != patches.first ||
+      grid.rows() != patches.rows || grid.first + grid.rows() > tokens || !row_bytes)
+    return false;
+  const auto bytes = patches.device ? patches.device_bytes : patches.values.size_bytes();
+  return (!patches.device || patches.values.empty()) && bytes % patches.rows == 0 &&
+         bytes / patches.rows == row_bytes;
+}
+
 bool EmbeddingModel::token_rows() const { return QueryRows(settings()) != nullptr; }
 
 void EmbeddingModel::ReleaseCachedState(bool clear_slots) {
@@ -233,7 +247,11 @@ std::expected<std::vector<std::vector<float>>, api::Error> EmbeddingModel::Embed
     std::span<const std::vector<std::int32_t>> sequences,
     std::span<const std::optional<std::uint32_t>> per_sequence_dimensions,
     const std::function<bool()>& go_on, std::span<const std::uint8_t> normalize,
-    const std::function<bool(std::size_t)>& active, std::uint64_t* short_bytes) {
+    const std::function<bool(std::size_t)>& active, std::uint64_t* short_bytes,
+    std::span<const DocumentRows> documents) {
+  if (!documents.empty() && (!token_rows() || documents.size() != sequences.size()))
+    return std::unexpected(EmbeddingError(400, "invalid document batch"));
+
   if (!normalize.empty() && normalize.size() != sequences.size())
     return std::unexpected(EmbeddingError(500, "invalid normalization count", "server_error"));
   if (!has_paged()) {
@@ -251,6 +269,10 @@ std::expected<std::vector<std::vector<float>>, api::Error> EmbeddingModel::Embed
   }
   const std::uint32_t max_wave_rows = std::max<std::uint32_t>(max_input_tokens(), 1U);
   for (std::size_t i = 0; i < sequences.size(); ++i) {
+    if (!documents.empty() &&
+        !documents[i].ValidFor(sequences[i].size(), runner().rotary_sections(),
+                               runner().embeds_row_bytes()))
+      return std::unexpected(EmbeddingError(400, "invalid document patch grid"));
     if (const auto req_dim = per_sequence_dimensions[i];
         req_dim && (*req_dim == 0 || *req_dim > dim || (token_rows() && *req_dim != dim))) {
       return std::unexpected(EmbeddingError(400,
@@ -370,6 +392,12 @@ std::expected<std::vector<std::vector<float>>, api::Error> EmbeddingModel::Embed
                                 .packed = packed});
       work[slot].tokens = tokens;
       work[slot].history = tokens;
+      if (!documents.empty() && documents[indices[slot]].patches.rows) {
+        const auto& doc = documents[indices[slot]];
+        shape.segments.back().embeds = true;
+        work[slot].injected = {&doc.patches, 1};
+        work[slot].rotary = {&doc.grid, 1};
+      }
       if (packed) work[slot].packed_lengths = packed_lengths;
     }
 

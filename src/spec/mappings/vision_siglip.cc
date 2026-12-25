@@ -1893,8 +1893,629 @@ const Mapping kTrellisQwen3VlMapping{.architecture = "qwen3vl_merger",
                                      .ignored_tensors = kTrellisQwen3VlIgnoredTensors,
                                      .ignored_tensor_prefixes = kNativeQwen3VlIgnoredPrefixes};
 
+// Qwen2.5-VL uses axial RoPE on the original grid. Windowing after rotation
+// avoids reordering patches and undoing the permutation at the merger.
+// Defaults omitted by Transformers' differential config serialization.
+namespace qwen25 {
+constexpr auto kPatchKey = Key("vision_config.patch_size");
+constexpr auto kPatchDefault = I(14);
+constexpr auto kPatch = ex::First(kPatchKey, kPatchDefault);
+constexpr auto kTemporalKey = Key("vision_config.temporal_patch_size");
+constexpr auto kTemporalDefault = I(2);
+constexpr auto kTemporal = ex::First(kTemporalKey, kTemporalDefault);
+constexpr auto kHeadsKey = Key("vision_config.num_heads");
+constexpr auto kHeadsDefault = I(16);
+constexpr auto kHeads = ex::First(kHeadsKey, kHeadsDefault);
+constexpr auto kDepthKey = Key("vision_config.depth");
+constexpr auto kDepthDefault = I(32);
+constexpr auto kDepth = ex::First(kDepthKey, kDepthDefault);
+constexpr auto kHiddenKey = Key("vision_config.intermediate_size");
+constexpr auto kHiddenDefault = I(3420);
+constexpr auto kHidden = ex::First(kHiddenKey, kHiddenDefault);
+constexpr auto kWindowKey = Key("vision_config.window_size");
+constexpr auto kWindowDefault = I(112);
+constexpr auto kWindow = ex::First(kWindowKey, kWindowDefault);
+
+constexpr auto kCell = E(K::kMultiply, kPatch, kNMerge);
+constexpr auto kWindowPatches = E(K::kDivideExact, kWindow, kPatch);
+constexpr auto kGrid = E(K::kMultiply, kCell, kQSixteen);
+const std::array kInputParams{P("width", kGrid),
+                              P("height", kGrid),
+                              P("mean_r", Key("preprocessor_config.image_mean.0")),
+                              P("mean_g", Key("preprocessor_config.image_mean.1")),
+                              P("mean_b", Key("preprocessor_config.image_mean.2")),
+                              P("std_r", Key("preprocessor_config.image_std.0")),
+                              P("std_g", Key("preprocessor_config.image_std.1")),
+                              P("std_b", Key("preprocessor_config.image_std.2")),
+                              P("filter", S("bicubic")),
+                              P("pad", S("ceil")),
+                              P("pad_r", I(0)),
+                              P("pad_g", I(0)),
+                              P("pad_b", I(0)),
+                              P("media_begin", kQBeginText),
+                              P("media_end", kQEndText),
+                              P("align", kCell),
+                              P("min_pixels", kNProcMinPixels),
+                              P("max_pixels", kNProcMaxPixels),
+                              P("span_layers", S("none"))};
+const RecipeNode kInput{
+    .name = "input", .component_kind = "image.input", .params = kInputParams, .input = Input()};
+const std::array kPatchParams{P("in_channels", kNChannels), P("out_channels", kNWidth),
+                              P("kernel", kPatch),          P("stride", kPatch),
+                              P("padding", I(0)),           P("temporal_kernel", kTemporal),
+                              P("temporal_sum", B(true))};
+const std::array kPatchWeights{W("kernel", "visual.patch_embed.proj.weight")};
+const RecipeNode kConv{.name = "patches",
+                       .component_kind = "conv.spatial",
+                       .params = kPatchParams,
+                       .weights = kPatchWeights,
+                       .input = Link("input")};
+const std::array kNormParams{P("channels", kNWidth), P("eps", kNEps)};
+const std::array kUpParams{P("in_channels", kNWidth), P("out_channels", kHidden),
+                           P("bias", B(true))};
+const std::array kDownParams{P("in_channels", kHidden), P("out_channels", kNWidth),
+                             P("bias", B(true))};
+const std::array kLn1Weights{W("weight", "visual.blocks.{block}.norm1.weight")};
+const RecipeNode kLn1 =
+    LayerNode("ln1.{block}", "norm.rms", kNormParams, kLn1Weights, Link("stream.{block}"));
+const std::array kQkvWeights{W("weight", "visual.blocks.{block}.attn.qkv.weight"),
+                             W("bias", "visual.blocks.{block}.attn.qkv.bias")};
+const RecipeNode kQkv =
+    LayerNode("qkv.{block}", "projection.spatial", kNQkvP, kQkvWeights, Link("ln1.{block}"));
+const std::array kProjWeights{W("weight", "visual.blocks.{block}.attn.proj.weight"),
+                              W("bias", "visual.blocks.{block}.attn.proj.bias")};
+const RecipeNode kProj =
+    LayerNode("o.{block}", "projection.spatial", kNSquareP, kProjWeights, Link("attended.{block}"));
+const std::array kLn2Weights{W("weight", "visual.blocks.{block}.norm2.weight")};
+const RecipeNode kLn2 =
+    LayerNode("ln2.{block}", "norm.rms", kNormParams, kLn2Weights, Link("res1.{block}"));
+const std::array kGateWeights{W("weight", "visual.blocks.{block}.mlp.gate_proj.weight"),
+                              W("bias", "visual.blocks.{block}.mlp.gate_proj.bias")};
+const RecipeNode kGate =
+    LayerNode("gate.{block}", "projection.spatial", kUpParams, kGateWeights, Link("ln2.{block}"));
+const std::array kUpWeights{W("weight", "visual.blocks.{block}.mlp.up_proj.weight"),
+                            W("bias", "visual.blocks.{block}.mlp.up_proj.bias")};
+const RecipeNode kUp =
+    LayerNode("up.{block}", "projection.spatial", kUpParams, kUpWeights, Link("ln2.{block}"));
+const std::array kDownWeights{W("weight", "visual.blocks.{block}.mlp.down_proj.weight"),
+                              W("bias", "visual.blocks.{block}.mlp.down_proj.bias")};
+const RecipeNode kDown =
+    LayerNode("down.{block}", "projection.spatial", kDownParams, kDownWeights, Link("glu.{block}"));
+
+const std::array kRotateParams{P("heads", kHeads), P("base", R(10000.0)), P("layout", S("vision")),
+                               P("qkv", B(true))};
+const RecipeNode kRotate =
+    LayerNode("rope.{block}", "rope.spatial", kRotateParams, kNoWeights, Link("qkv.{block}"));
+const std::array kLocalParams{P("heads", kHeads), P("window", kWindowPatches)};
+const std::array kGlobalParams{P("heads", kHeads)};
+const RecipeNode kLocal =
+    LayerNode("local.{block}", "window.spatial", kLocalParams, kNoWeights, Link("rotated.{block}"));
+const RecipeNode kGlobal = LayerNode("global.{block}", "attention.spatial", kGlobalParams,
+                                     kNoWeights, Link("rotated.{block}"));
+const std::array kLocalSteps{Node(kLocal)};
+const std::array kGlobalSteps{Node(kGlobal)};
+constexpr auto kPeriod = I(8);
+constexpr auto kOrdinal = E(K::kAdd, kBlock, kOne);
+constexpr auto kPhase = E(K::kModulo, kOrdinal, kPeriod);
+const RecipeIf kSelect{.condition = E(K::kEqual, kPhase, kNZero),
+                       .then_steps = kGlobalSteps,
+                       .else_steps = kLocalSteps,
+                       .input = Link("rope.{block}"),
+                       .then_yield = "global.{block}",
+                       .else_yield = "local.{block}",
+                       .yield = "attended.{block}",
+                       .input_name = "rotated.{block}"};
+const std::array kBody{Node(kLn1),    Node(kQkv),
+                       Node(kRotate), RecipeStep{.kind = RecipeStep::Kind::kIf, .branch = &kSelect},
+                       Node(kProj),   Node(kRes1),
+                       Node(kLn2),    Node(kGate),
+                       Node(kUp),     Node(kPixGlu),
+                       Node(kDown),   Node(kRes2)};
+const RecipeRepeat kRepeat{.index = "block",
+                           .count = kDepth,
+                           .body = kBody,
+                           .input = Link("patches"),
+                           .input_name = "stream.{block}",
+                           .body_yield = "next.{block}",
+                           .yield = "blocks"};
+const std::array kPostWeights{W("weight", "visual.merger.ln_q.weight")};
+const RecipeNode kPost{.name = "post",
+                       .component_kind = "norm.rms",
+                       .params = kNormParams,
+                       .weights = kPostWeights,
+                       .input = Link("blocks")};
+const std::array kFirstWeights{W("weight", "visual.merger.mlp.0.weight"),
+                               W("bias", "visual.merger.mlp.0.bias")};
+const std::array kLastWeights{W("weight", "visual.merger.mlp.2.weight"),
+                              W("bias", "visual.merger.mlp.2.bias")};
+const RecipeNode kFirst{.name = "fc1",
+                        .component_kind = "projection.spatial",
+                        .params = kNMergerFc1P,
+                        .weights = kFirstWeights,
+                        .input = Link("merged")};
+const RecipeNode kLast{.name = "embeddings",
+                       .component_kind = "projection.spatial",
+                       .params = kNMergerFc2P,
+                       .weights = kLastWeights,
+                       .input = Link("fc1_act")};
+const std::array kSteps{Node(kInput),
+                        Node(kConv),
+                        RecipeStep{.kind = RecipeStep::Kind::kRepeat, .repeat = &kRepeat},
+                        Node(kPost),
+                        Node(kNMerged),
+                        Node(kFirst),
+                        Node(kNMergerAct),
+                        Node(kLast)};
+constexpr std::array<std::int64_t, 4> kFull{7, 15, 23, 31};
+constexpr std::array kChecks{
+    RecipeCheck{.key = "vision_config.fullatt_block_indexes",
+                .kind = RecipeCheck::Kind::kInts,
+                .ints = kFull},
+    RecipeCheck{
+        .key = "vision_config.hidden_act", .kind = RecipeCheck::Kind::kString, .text = "silu"}};
+const std::array kOutputs{RecipeSpatialShape{
+    .width = kQSixteen, .height = kQSixteen, .channels = kNOutWidth, .images = kOne}};
+const StageRecipe kRecipe{.name = "vision",
+                          .role = StageRole::kEncoder,
+                          .stream_width = kNChannels,
+                          .primary_input = {.shape = {.width = kGrid,
+                                                      .height = kGrid,
+                                                      .channels = kNChannels,
+                                                      .images = kOne}},
+                          .steps = kSteps,
+                          .expected_outputs = kOutputs,
+                          .checks = kChecks};
+constexpr std::array<std::string_view, 1> kContainers{"safetensors"};
+constexpr std::array<std::string_view, 3> kIgnored{"model.", "custom_text_proj.", "lm_head."};
+constexpr std::array kAuxiliary{
+    AuxiliaryNamespace{"attention_dropout", "language stage"},
+    AuxiliaryNamespace{"bos_token_id", "language stage"},
+    AuxiliaryNamespace{"eos_token_id", "language stage"},
+    AuxiliaryNamespace{"hidden_act", "language stage"},
+    AuxiliaryNamespace{"hidden_size", "language stage"},
+    AuxiliaryNamespace{"image_token_id", "language stage"},
+    AuxiliaryNamespace{"initializer_range", "language stage"},
+    AuxiliaryNamespace{"intermediate_size", "language stage"},
+    AuxiliaryNamespace{"max_position_embeddings", "language stage"},
+    AuxiliaryNamespace{"max_window_layers", "language stage"},
+    AuxiliaryNamespace{"num_attention_heads", "language stage"},
+    AuxiliaryNamespace{"num_hidden_layers", "language stage"},
+    AuxiliaryNamespace{"num_key_value_heads", "language stage"},
+    AuxiliaryNamespace{"rms_norm_eps", "language stage"},
+    AuxiliaryNamespace{"rope_scaling.", "language stage"},
+    AuxiliaryNamespace{"rope_theta", "language stage"},
+    AuxiliaryNamespace{"sliding_window", "language stage"},
+    AuxiliaryNamespace{"tie_word_embeddings", "language stage"},
+    AuxiliaryNamespace{"use_cache", "language stage"},
+    AuxiliaryNamespace{"use_sliding_window", "language stage"},
+    AuxiliaryNamespace{"video_token_id", "language stage"},
+    AuxiliaryNamespace{"vision_end_token_id", "language stage"},
+    AuxiliaryNamespace{"vision_start_token_id", "language stage"},
+    AuxiliaryNamespace{"vision_token_id", "language stage"},
+    AuxiliaryNamespace{"vocab_size", "language stage"},
+    AuxiliaryNamespace{"vision_config.model_type", "vision family"},
+    AuxiliaryNamespace{"vision_config.tokens_per_second", "video frame rate"},
+    AuxiliaryNamespace{"vision_config.spatial_patch_size", "alias for patch size"},
+    AuxiliaryNamespace{"vision_config.torch_dtype", "nominal dtype"},
+    AuxiliaryNamespace{"vision_config.initializer_range", "training initialization"},
+    AuxiliaryNamespace{"architectures", "model provenance"},
+    AuxiliaryNamespace{"preprocessor_config.", "processor metadata"}};
+constexpr std::array<std::string_view, 1> kSources{"qwen2_5_vl"};
+const Mapping kMapping{.architecture = "qwen2_5_vl_vision",
+                       .source_architectures = kSources,
+                       .version = 1,
+                       .pipeline = PipelineKind::kImage,
+                       .role = StageRole::kEncoder,
+                       .stage = "vision",
+                       .stage_recipe = &kRecipe,
+                       .containers = kContainers,
+                       .auxiliary = kAuxiliary,
+                       .ignored_tensor_prefixes = kIgnored};
+}  // namespace qwen25
+
+// Standalone SigLIP has a learned attention pooling head. Projecting the
+// probe and patches together keeps the checkpoint's packed QKV intact.
+namespace siglip {
+constexpr auto kWidthKey = Key("vision_config.hidden_size");
+constexpr auto kWidthFromTensor = ex::TensorDim("vision_model.post_layernorm.weight", 0);
+constexpr auto kWidth = ex::First(kWidthKey, kWidthFromTensor);
+constexpr auto kHiddenKey = Key("vision_config.intermediate_size");
+constexpr auto kHiddenFromTensor = ex::TensorDim("vision_model.head.mlp.fc1.bias", 0);
+constexpr auto kHidden = ex::First(kHiddenKey, kHiddenFromTensor);
+constexpr auto kPatch = Key("vision_config.patch_size");
+constexpr auto kProcessorWidth = Key("preprocessor_config.size.width");
+constexpr auto kProcessorHeight = Key("preprocessor_config.size.height");
+constexpr auto kImageSizeKey = Key("vision_config.image_size");
+constexpr auto kSide = ex::First(kImageSizeKey, kProcessorWidth);
+constexpr auto kSameWidth = E(K::kEqual, kSide, kProcessorWidth);
+constexpr auto kSameHeight = E(K::kEqual, kSide, kProcessorHeight);
+constexpr auto kMatchingSize = E(K::kAnd, kSameWidth, kSameHeight);
+// A mismatched processor cannot supply the square patch lattice.
+constexpr auto kInputSide = ex::Select(kMatchingSize, kSide, kNZero);
+constexpr auto kGrid = E(K::kDivideFloor, kSide, kPatch);
+constexpr auto kPositions = E(K::kMultiply, kGrid, kGrid);
+constexpr auto kPixels = E(K::kMultiply, kSide, kSide);
+constexpr auto kHeadsKey = Key("vision_config.num_attention_heads");
+constexpr auto kDepthKey = Key("vision_config.num_hidden_layers");
+constexpr auto kDefaultHeads = I(12);
+constexpr auto kDefaultDepth = I(12);
+constexpr auto kHeads = ex::First(kHeadsKey, kDefaultHeads);
+constexpr auto kDepth = ex::First(kDepthKey, kDefaultDepth);
+constexpr auto kTriple = E(K::kMultiply, kThree, kWidth);
+const std::array kImageParams{P("width", kInputSide),
+                              P("height", kInputSide),
+                              P("mean_r", Key("preprocessor_config.image_mean.0")),
+                              P("mean_g", Key("preprocessor_config.image_mean.1")),
+                              P("mean_b", Key("preprocessor_config.image_mean.2")),
+                              P("std_r", Key("preprocessor_config.image_std.0")),
+                              P("std_g", Key("preprocessor_config.image_std.1")),
+                              P("std_b", Key("preprocessor_config.image_std.2")),
+                              P("filter", S("bicubic")),
+                              P("pad", S("none")),
+                              P("pad_r", I(0)),
+                              P("pad_g", I(0)),
+                              P("pad_b", I(0))};
+const std::array kPatchParams{P("in_channels", kThree), P("out_channels", kWidth),
+                              P("kernel", kPatch), P("stride", kPatch), P("padding", I(0))};
+const std::array kPosParams{P("channels", kWidth), P("positions", kPositions)};
+constexpr auto kNormEpsKey = Key("vision_config.layer_norm_eps");
+constexpr auto kNormEpsReal = ex::First(kNormEpsKey, kNEpsReal);
+constexpr auto kNormEps = U(K::kFloat32, kNormEpsReal);
+const std::array kNormParams{P("width", kWidth), P("eps", kNormEps), P("planes", B(true))};
+const std::array kLinearParams{P("in_channels", kWidth), P("out_channels", kWidth),
+                               P("bias", B(true))};
+const std::array kFusedParams{P("in_channels", kWidth), P("out_channels", kTriple),
+                              P("bias", B(true))};
+const std::array kUpParams{P("in_channels", kWidth), P("out_channels", kHidden), P("bias", B(true)),
+                           P("gelu", B(true))};
+const std::array kDownParams{P("in_channels", kHidden), P("out_channels", kWidth),
+                             P("bias", B(true))};
+const std::array kAttnParams{P("heads", kHeads)};
+const std::array kProbeParams{P("channels", kWidth), P("mode", S("prepend_batch"))};
+const std::array kProbeRow{P("start", I(0)), P("rows", I(1))};
+const std::array kPatchRows{P("start", I(1))};
+const std::array kQueryChannels{P("axis", I(2)), P("start", I(0)), P("rows", kWidth)};
+const std::array kKvChannels{P("axis", I(2)), P("start", kWidth)};
+const RecipeNode kImage{
+    .name = "image", .component_kind = "image.input", .params = kImageParams, .input = Input()};
+const std::array kPatchConvW{W("kernel", "vision_model.embeddings.patch_embedding.weight"),
+                             W("bias", "vision_model.embeddings.patch_embedding.bias")};
+const RecipeNode kPatchConv{.name = "patches",
+                            .component_kind = "conv.spatial",
+                            .params = kPatchParams,
+                            .weights = kPatchConvW,
+                            .input = Link("image")};
+const std::array kPositionW{W("table", "vision_model.embeddings.position_embedding.weight")};
+const RecipeNode kPosition{.name = "positioned",
+                           .component_kind = "embedding.position",
+                           .params = kPosParams,
+                           .weights = kPositionW,
+                           .input = Link("patches")};
+const std::array kLn1W{W("weight", "vision_model.encoder.layers.{block}.layer_norm1.weight"),
+                       W("bias", "vision_model.encoder.layers.{block}.layer_norm1.bias")};
+const RecipeNode kLn1 =
+    LayerNode("ln1.{block}", "norm.layer", kNormParams, kLn1W, Link("stream.{block}"));
+const std::array kQW{W("weight", "vision_model.encoder.layers.{block}.self_attn.q_proj.weight"),
+                     W("bias", "vision_model.encoder.layers.{block}.self_attn.q_proj.bias")};
+const RecipeNode kQ =
+    LayerNode("q.{block}", "projection.spatial", kLinearParams, kQW, Link("ln1.{block}"));
+const std::array kKW{W("weight", "vision_model.encoder.layers.{block}.self_attn.k_proj.weight"),
+                     W("bias", "vision_model.encoder.layers.{block}.self_attn.k_proj.bias")};
+const RecipeNode kK =
+    LayerNode("k.{block}", "projection.spatial", kLinearParams, kKW, Link("ln1.{block}"));
+const std::array kVW{W("weight", "vision_model.encoder.layers.{block}.self_attn.v_proj.weight"),
+                     W("bias", "vision_model.encoder.layers.{block}.self_attn.v_proj.bias")};
+const RecipeNode kV =
+    LayerNode("v.{block}", "projection.spatial", kLinearParams, kVW, Link("ln1.{block}"));
+const std::array kOW{W("weight", "vision_model.encoder.layers.{block}.self_attn.out_proj.weight"),
+                     W("bias", "vision_model.encoder.layers.{block}.self_attn.out_proj.bias")};
+const RecipeNode kO =
+    LayerNode("o.{block}", "projection.spatial", kLinearParams, kOW, Link("attended.{block}"));
+const std::array kLn2W{W("weight", "vision_model.encoder.layers.{block}.layer_norm2.weight"),
+                       W("bias", "vision_model.encoder.layers.{block}.layer_norm2.bias")};
+const RecipeNode kLn2 =
+    LayerNode("ln2.{block}", "norm.layer", kNormParams, kLn2W, Link("res1.{block}"));
+const std::array kUpW{W("weight", "vision_model.encoder.layers.{block}.mlp.fc1.weight"),
+                      W("bias", "vision_model.encoder.layers.{block}.mlp.fc1.bias")};
+const RecipeNode kUp =
+    LayerNode("up.{block}", "projection.spatial", kUpParams, kUpW, Link("ln2.{block}"));
+const std::array kDownW{W("weight", "vision_model.encoder.layers.{block}.mlp.fc2.weight"),
+                        W("bias", "vision_model.encoder.layers.{block}.mlp.fc2.bias")};
+const RecipeNode kDown =
+    LayerNode("down.{block}", "projection.spatial", kDownParams, kDownW, Link("up.{block}"));
+const RecipeNode kAttend{.name = "attended.{block}",
+                         .component_kind = "attention.spatial",
+                         .params = kAttnParams,
+                         .input = Link("qkv.{block}")};
+
+const std::array kBody{Node(kLn1), Node(kQ),      Node(kK),   Node(kV),    Node(kQk),
+                       Node(kQkv), Node(kAttend), Node(kO),   Node(kRes1), Node(kLn2),
+                       Node(kUp),  Node(kDown),   Node(kRes2)};
+const RecipeRepeat kRepeat{.index = "block",
+                           .count = kDepth,
+                           .body = kBody,
+                           .input = Link("positioned"),
+                           .input_name = "stream.{block}",
+                           .body_yield = "next.{block}",
+                           .yield = "blocks"};
+const std::array kPostW{W("weight", "vision_model.post_layernorm.weight"),
+                        W("bias", "vision_model.post_layernorm.bias")};
+const RecipeNode kPost{.name = "post",
+                       .component_kind = "norm.layer",
+                       .params = kNormParams,
+                       .weights = kPostW,
+                       .input = Link("blocks")};
+const std::array kProbeW{W("token", "vision_model.head.probe")};
+const RecipeNode kProbe{.name = "probe",
+                        .component_kind = "token.spatial",
+                        .params = kProbeParams,
+                        .weights = kProbeW,
+                        .input = Link("post")};
+const std::array kPackedW{W("weight", "vision_model.head.attention.in_proj_weight"),
+                          W("bias", "vision_model.head.attention.in_proj_bias")};
+const RecipeNode kPacked{.name = "packed",
+                         .component_kind = "projection.spatial",
+                         .params = kFusedParams,
+                         .weights = kPackedW,
+                         .input = Link("probe")};
+const RecipeNode kProbeSlice{.name = "probe_row",
+                             .component_kind = "slice.spatial",
+                             .params = kProbeRow,
+                             .input = Link("packed")};
+const RecipeNode kPatchSlice{.name = "patch_rows",
+                             .component_kind = "slice.spatial",
+                             .params = kPatchRows,
+                             .input = Link("packed")};
+const RecipeNode kQuery{.name = "query",
+                        .component_kind = "slice.spatial",
+                        .params = kQueryChannels,
+                        .input = Link("probe_row")};
+const RecipeNode kKv{.name = "kv",
+                     .component_kind = "slice.spatial",
+                     .params = kKvChannels,
+                     .input = Link("patch_rows")};
+const RecipeNode kCross{.name = "cross",
+                        .component_kind = "attention.cross",
+                        .params = kAttnParams,
+                        .input = Link("query"),
+                        .auxiliary = Link("kv"),
+                        .has_auxiliary = true};
+const std::array kPoolW{W("weight", "vision_model.head.attention.out_proj.weight"),
+                        W("bias", "vision_model.head.attention.out_proj.bias")};
+const RecipeNode kPool{.name = "pool",
+                       .component_kind = "projection.spatial",
+                       .params = kLinearParams,
+                       .weights = kPoolW,
+                       .input = Link("cross")};
+const std::array kNormW{W("weight", "vision_model.head.layernorm.weight"),
+                        W("bias", "vision_model.head.layernorm.bias")};
+const RecipeNode kNorm{.name = "normalized",
+                       .component_kind = "norm.layer",
+                       .params = kNormParams,
+                       .weights = kNormW,
+                       .input = Link("pool")};
+const std::array kFc1W{W("weight", "vision_model.head.mlp.fc1.weight"),
+                       W("bias", "vision_model.head.mlp.fc1.bias")};
+const RecipeNode kFc1{.name = "fc1",
+                      .component_kind = "projection.spatial",
+                      .params = kUpParams,
+                      .weights = kFc1W,
+                      .input = Link("normalized")};
+const std::array kFc2W{W("weight", "vision_model.head.mlp.fc2.weight"),
+                       W("bias", "vision_model.head.mlp.fc2.bias")};
+const RecipeNode kFc2{.name = "fc2",
+                      .component_kind = "projection.spatial",
+                      .params = kDownParams,
+                      .weights = kFc2W,
+                      .input = Link("fc1")};
+const RecipeNode kOutput{.name = "output",
+                         .component_kind = "residual.spatial",
+                         .input = Link("fc2"),
+                         .auxiliary = Link("pool"),
+                         .has_auxiliary = true};
+
+const std::array kSteps{
+    Node(kImage),      Node(kPatchConv),
+    Node(kPosition),   RecipeStep{.kind = RecipeStep::Kind::kRepeat, .repeat = &kRepeat},
+    Node(kPost),       Node(kProbe),
+    Node(kPacked),     Node(kProbeSlice),
+    Node(kPatchSlice), Node(kQuery),
+    Node(kKv),         Node(kCross),
+    Node(kPool),       Node(kNorm),
+    Node(kFc1),        Node(kFc2),
+    Node(kOutput)};
+const std::array kOutputs{
+    RecipeSpatialShape{.width = kOne, .height = kOne, .channels = kWidth, .images = kOne}};
+constexpr std::array kChecks{RecipeCheck{.key = "vision_config.hidden_act",
+                                         .kind = RecipeCheck::Kind::kString,
+                                         .text = "gelu_pytorch_tanh"}};
+const StageRecipe kRecipe{.name = "vision",
+                          .role = StageRole::kEncoder,
+                          .stream_width = kThree,
+                          .primary_input = {.shape = {.width = kOne,
+                                                      .height = kPixels,
+                                                      .channels = kThree,
+                                                      .images = kOne}},
+                          .steps = kSteps,
+                          .expected_outputs = kOutputs,
+                          .checks = kChecks};
+constexpr std::array<std::string_view, 1> kContainers{"safetensors"};
+constexpr std::array<std::string_view, 1> kIgnored{"text_model."};
+constexpr std::array<std::string_view, 2> kLogits{"logit_bias", "logit_scale"};
+constexpr std::array kAuxiliary{
+    AuxiliaryNamespace{"text_config.", "text tower"},
+    AuxiliaryNamespace{"vision_config.hidden_act", "activation checked by recipe"},
+    AuxiliaryNamespace{"vision_config.model_type", "vision family"},
+    AuxiliaryNamespace{"preprocessor_config.", "processor settings"}};
+constexpr std::array<std::string_view, 1> kSources{"siglip"};
+const Mapping kMapping{.architecture = "siglip_vision",
+                       .source_architectures = kSources,
+                       .version = 1,
+                       .pipeline = PipelineKind::kImage,
+                       .role = StageRole::kEncoder,
+                       .stage = "vision",
+                       .stage_recipe = &kRecipe,
+                       .containers = kContainers,
+                       .auxiliary = kAuxiliary,
+                       .ignored_tensors = kLogits,
+                       .ignored_tensor_prefixes = kIgnored};
+}  // namespace siglip
+
+// SigLIP attends to the entire padded text sequence, including EOS padding.
+// Its linear head sees the final position after the terminal layer norm.
+namespace siglip_text {
+constexpr auto kWidth = Key("text_config.hidden_size");
+constexpr auto kHidden = Key("text_config.intermediate_size");
+constexpr auto kHeads = Key("text_config.num_attention_heads");
+constexpr auto kDepthKey = Key("text_config.num_hidden_layers");
+constexpr auto kDepth = ex::First(kDepthKey, siglip::kDefaultDepth);
+constexpr auto kPositionsKey = Key("text_config.max_position_embeddings");
+constexpr auto kPositionsFromTensor =
+    ex::TensorDim("text_model.embeddings.position_embedding.weight", 0);
+constexpr auto kPositions = ex::First(kPositionsKey, kPositionsFromTensor);
+constexpr auto kVocabKey = Key("text_config.vocab_size");
+constexpr auto kVocabFromTensor = ex::TensorDim("text_model.embeddings.token_embedding.weight", 0);
+constexpr auto kVocab = ex::First(kVocabKey, kVocabFromTensor);
+constexpr auto kLast = E(K::kSubtract, kPositions, kOne);
+const std::array kLookupP{P("width", kWidth), P("rows", kVocab), P("planes", B(true))};
+const std::array kLookupW{W("table", "text_model.embeddings.token_embedding.weight")};
+const RecipeNode kLookup{.name = "tokens",
+                         .component_kind = "lookup.rows",
+                         .params = kLookupP,
+                         .weights = kLookupW,
+                         .input = Input()};
+const std::array kPosParams{P("channels", kWidth), P("positions", kPositions)};
+constexpr auto kNormEpsKey = Key("text_config.layer_norm_eps");
+constexpr auto kNormEpsReal = ex::First(kNormEpsKey, kNEpsReal);
+constexpr auto kNormEps = U(K::kFloat32, kNormEpsReal);
+const std::array kNormParams{P("width", kWidth), P("eps", kNormEps), P("planes", B(true))};
+const std::array kLinearParams{P("in_channels", kWidth), P("out_channels", kWidth),
+                               P("bias", B(true))};
+
+const std::array kUpParams{P("in_channels", kWidth), P("out_channels", kHidden), P("bias", B(true)),
+                           P("gelu", B(true))};
+const std::array kDownParams{P("in_channels", kHidden), P("out_channels", kWidth),
+                             P("bias", B(true))};
+const std::array kAttnParams{P("heads", kHeads)};
+const std::array kPositionW{W("table", "text_model.embeddings.position_embedding.weight")};
+const RecipeNode kPosition{.name = "positioned",
+                           .component_kind = "embedding.position",
+                           .params = kPosParams,
+                           .weights = kPositionW,
+                           .input = Link("tokens")};
+const std::array kLn1W{W("weight", "text_model.encoder.layers.{block}.layer_norm1.weight"),
+                       W("bias", "text_model.encoder.layers.{block}.layer_norm1.bias")};
+const RecipeNode kLn1 =
+    LayerNode("ln1.{block}", "norm.layer", kNormParams, kLn1W, Link("stream.{block}"));
+const std::array kQW{W("weight", "text_model.encoder.layers.{block}.self_attn.q_proj.weight"),
+                     W("bias", "text_model.encoder.layers.{block}.self_attn.q_proj.bias")};
+const RecipeNode kQ =
+    LayerNode("q.{block}", "projection.spatial", kLinearParams, kQW, Link("ln1.{block}"));
+const std::array kKW{W("weight", "text_model.encoder.layers.{block}.self_attn.k_proj.weight"),
+                     W("bias", "text_model.encoder.layers.{block}.self_attn.k_proj.bias")};
+const RecipeNode kK =
+    LayerNode("k.{block}", "projection.spatial", kLinearParams, kKW, Link("ln1.{block}"));
+const std::array kVW{W("weight", "text_model.encoder.layers.{block}.self_attn.v_proj.weight"),
+                     W("bias", "text_model.encoder.layers.{block}.self_attn.v_proj.bias")};
+const RecipeNode kV =
+    LayerNode("v.{block}", "projection.spatial", kLinearParams, kVW, Link("ln1.{block}"));
+const std::array kOW{W("weight", "text_model.encoder.layers.{block}.self_attn.out_proj.weight"),
+                     W("bias", "text_model.encoder.layers.{block}.self_attn.out_proj.bias")};
+const RecipeNode kO =
+    LayerNode("o.{block}", "projection.spatial", kLinearParams, kOW, Link("attended.{block}"));
+const std::array kLn2W{W("weight", "text_model.encoder.layers.{block}.layer_norm2.weight"),
+                       W("bias", "text_model.encoder.layers.{block}.layer_norm2.bias")};
+const RecipeNode kLn2 =
+    LayerNode("ln2.{block}", "norm.layer", kNormParams, kLn2W, Link("res1.{block}"));
+const std::array kUpW{W("weight", "text_model.encoder.layers.{block}.mlp.fc1.weight"),
+                      W("bias", "text_model.encoder.layers.{block}.mlp.fc1.bias")};
+const RecipeNode kUp =
+    LayerNode("up.{block}", "projection.spatial", kUpParams, kUpW, Link("ln2.{block}"));
+const std::array kDownW{W("weight", "text_model.encoder.layers.{block}.mlp.fc2.weight"),
+                        W("bias", "text_model.encoder.layers.{block}.mlp.fc2.bias")};
+const RecipeNode kDown =
+    LayerNode("down.{block}", "projection.spatial", kDownParams, kDownW, Link("up.{block}"));
+const RecipeNode kAttend{.name = "attended.{block}",
+                         .component_kind = "attention.spatial",
+                         .params = kAttnParams,
+                         .input = Link("qkv.{block}")};
+
+const std::array kBody{Node(kLn1), Node(kQ),      Node(kK),   Node(kV),    Node(kQk),
+                       Node(kQkv), Node(kAttend), Node(kO),   Node(kRes1), Node(kLn2),
+                       Node(kUp),  Node(kDown),   Node(kRes2)};
+const RecipeRepeat kRepeat{.index = "block",
+                           .count = kDepth,
+                           .body = kBody,
+                           .input = Link("positioned"),
+                           .input_name = "stream.{block}",
+                           .body_yield = "next.{block}",
+                           .yield = "blocks"};
+const std::array kPostW{W("weight", "text_model.final_layer_norm.weight"),
+                        W("bias", "text_model.final_layer_norm.bias")};
+const RecipeNode kPost{.name = "post",
+                       .component_kind = "norm.layer",
+                       .params = kNormParams,
+                       .weights = kPostW,
+                       .input = Link("blocks")};
+
+const std::array kLastParams{P("start", kLast), P("rows", kOne)};
+const RecipeNode kReadout{.name = "readout",
+                          .component_kind = "slice.spatial",
+                          .params = kLastParams,
+                          .input = Link("post")};
+const std::array kHeadWeights{W("weight", "text_model.head.weight"),
+                              W("bias", "text_model.head.bias")};
+const RecipeNode kHead{.name = "output",
+                       .component_kind = "projection.spatial",
+                       .params = kLinearParams,
+                       .weights = kHeadWeights,
+                       .input = Link("readout")};
+const std::array kSteps{Node(kLookup),
+                        Node(kPosition),
+                        RecipeStep{.kind = RecipeStep::Kind::kRepeat, .repeat = &kRepeat},
+                        Node(kPost),
+                        Node(kReadout),
+                        Node(kHead)};
+const std::array kOutputs{
+    RecipeSpatialShape{.width = kOne, .height = kOne, .channels = kWidth, .images = kOne}};
+constexpr std::array kChecks{RecipeCheck{.key = "text_config.hidden_act",
+                                         .kind = RecipeCheck::Kind::kString,
+                                         .text = "gelu_pytorch_tanh"}};
+const StageRecipe kRecipe{.name = "text",
+                          .role = StageRole::kEncoder,
+                          .stream_width = kOne,
+                          .primary_input = {.shape = {.width = kOne,
+                                                      .height = kPositions,
+                                                      .channels = kOne,
+                                                      .images = kOne},
+                                            .encoding = format::Encoding::kI32},
+                          .steps = kSteps,
+                          .expected_outputs = kOutputs,
+                          .checks = kChecks};
+constexpr std::array<std::string_view, 1> kIgnored{"vision_model."};
+constexpr std::array kAuxiliary{
+    AuxiliaryNamespace{"vision_config.", "vision tower"},
+    AuxiliaryNamespace{"text_config.hidden_act", "activation checked by recipe"},
+    AuxiliaryNamespace{"text_config.model_type", "text family"},
+    AuxiliaryNamespace{"preprocessor_config.", "image processor"}};
+constexpr std::array<std::string_view, 1> kSources{"siglip"};
+const Mapping kMapping{.architecture = "siglip_text",
+                       .source_architectures = kSources,
+                       .version = 1,
+                       .pipeline = PipelineKind::kImage,
+                       .role = StageRole::kEncoder,
+                       .stage = "text",
+                       .stage_recipe = &kRecipe,
+                       .containers = siglip::kContainers,
+                       .auxiliary = kAuxiliary,
+                       .ignored_tensors = siglip::kLogits,
+                       .ignored_tensor_prefixes = kIgnored};
+}  // namespace siglip_text
 }  // namespace
 
+const Mapping& VisionQwen25Mapping() { return qwen25::kMapping; }
+const Mapping& VisionSiglipMapping() { return siglip::kMapping; }
+const Mapping& SiglipTextMapping() { return siglip_text::kMapping; }
 const Mapping& VisionClipMapping() { return kMapping; }
 const Mapping& VisionQwen3VlNativeMapping() { return kNativeQwen3VlMapping; }
 const Mapping& VisionQwen3VlTrellisMapping() { return kTrellisQwen3VlMapping; }

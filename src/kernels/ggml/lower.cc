@@ -2508,8 +2508,8 @@ std::expected<ggml_tensor*, KernelFailure> Lowering::Make(const ir::Graph& graph
                          static_cast<std::int64_t>(p.sections[1]),
                          static_cast<std::int64_t>(p.sections[2]), p.base, p.scale);
       }
-      if (!p.table &&
-          (p.mode == ir::RopeMode::kInterleavedMulti || p.mode == ir::RopeMode::kVision)) {
+      if (!p.table && (p.mode == ir::RopeMode::kInterleavedMulti ||
+                       p.mode == ir::RopeMode::kMulti || p.mode == ir::RopeMode::kVision)) {
         if (p.inverse || p.rotated_dims != UINT32_MAX)
           return Refused("multi-section RoPE requires its forward complete rotation");
         std::array<int, GGML_MROPE_SECTIONS> sections{};
@@ -2518,11 +2518,12 @@ std::expected<ggml_tensor*, KernelFailure> Lowering::Make(const ir::Graph& graph
           sections[i] = static_cast<int>(p.sections[i]);
         }
         const bool vision = p.mode == ir::RopeMode::kVision;
+        const int mode =
+            p.mode == ir::RopeMode::kMulti ? GGML_ROPE_TYPE_MROPE : GGML_ROPE_TYPE_IMROPE;
         ggml_tensor* multi = ggml_rope_multi(
             c_, s[0], s[1], s[2], static_cast<int>(p.dims), sections.data(),
-            vision ? GGML_ROPE_TYPE_VISION : GGML_ROPE_TYPE_IMROPE,
-            static_cast<int>(p.original_context), p.base, p.scale, p.llama3 ? -1.0F : p.ext_factor,
-            p.attn_factor, p.beta_fast, p.beta_slow);
+            vision ? GGML_ROPE_TYPE_VISION : mode, static_cast<int>(p.original_context), p.base,
+            p.scale, p.llama3 ? -1.0F : p.ext_factor, p.attn_factor, p.beta_fast, p.beta_slow);
         // The vision rotation has no offset (the IR refuses one; GGML's
         // ggml_rope_set_offset asserts against the mode).
         if (vision) {

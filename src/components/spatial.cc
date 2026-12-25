@@ -209,7 +209,15 @@ std::expected<std::vector<RoleShape>, std::string> ConvRoles(const Instance& in)
     return std::vector{defs::Role(0, {k * k * ci * (temporal_flat ? 2 : 1), co})};
   }
   if (taps != 0) {
-    if (!bias) return std::unexpected("a temporal convolution needs its bias");
+    // For a still image, first sum the channel-first temporal taps, then
+    // apply the ordinary bias-free patch product. Budget both operations.
+    if (!bias && (!in.params.Flag("temporal_sum") || in.params.Flag("channel_last") ||
+                  in.params.Flag("temporal_pair") || in.params.Flag("reflect") ||
+                  in.params.Int("stride") != in.params.Int("kernel") ||
+                  in.params.Int("padding") != 0 || in.params.Int("pad_right") != 0 ||
+                  in.params.Int("pad_bottom") != 0 || (3 * taps) + (8 * ci) + 6 > kConvMaxNodes))
+      return std::unexpected(
+          "a bias-free temporal convolution requires non-overlapping summed patches");
     if (in.params.Flag("paired"))
       return std::unexpected("a temporal convolution has no second kernel");
     if (in.params.Flag("temporal_conv")) {
@@ -229,6 +237,7 @@ std::expected<std::vector<RoleShape>, std::string> ConvRoles(const Instance& in)
         return std::unexpected("spatial convolution kernel exceeds its value bound");
       return std::vector{defs::Role(0, {ci, k, k, taps * co}), defs::Role(1, {co})};
     }
+    if (!bias) return std::vector{defs::Role(0, {k, k, taps, ci * co})};
     return std::vector{defs::Role(0, {k, k, taps, ci * co}), defs::Role(1, {co})};
   }
   if (in.params.Flag("temporal_conv") || in.params.Flag("temporal_causal"))
@@ -297,6 +306,9 @@ std::expected<SpatialShape, std::string> ConvShape(const Instance& in, SpatialSh
   const bool temporal_flat = IsTemporalFlat(in) || in.params.Flag("temporal_pair");
   if ((paired || temporal_flat) && s.images != 1 && s.images != 2)
     return std::unexpected("paired or flat-temporal spatial convolution takes 1 or 2 images");
+  if (!ConvHasBias(in) && !temporal_flat && in.params.Int("temporal_kernel") != 0 &&
+      (s.images != 1 || s.width % k != 0 || s.height % k != 0))
+    return std::unexpected("summed bias-free patches must tile one image");
   const bool must_divide =
       in.params.Flag("flat_kernel") ||
       (!ConvHasBias(in) && stride == k && pad == 0 && (k * 9) + 5 > kConvMaxNodes);
@@ -331,7 +343,7 @@ std::expected<SpatialValue, std::string> ConvEmit(SpatialFragment& f) {
   const bool temporal_flat =
       f.instance.params.Flag("flat_kernel") && taps == 2 && f.instance.params.Flag("temporal_sum");
   if (!out || f.weights.empty() || !f.weights[0].valid() || f.weights.size() > 3 ||
-      (!bias && !temporal_flat && taps != 0) || paired != second)
+      (!bias && !f.instance.params.Flag("temporal_sum") && taps != 0) || paired != second)
     return std::unexpected("spatial convolution needs its validated roles");
   // A 1x1 kernel too: its implementations (llmp.image.conv1x1) read the
   // pixel-contiguous layout directly.
@@ -1481,6 +1493,15 @@ std::optional<SpatialCodesInput> SpatialStageCodesInput(const spec::ModelSpec& s
         link = j < stage.links.size() ? stage.links[j] : SpatialLink{};
       }
       ++j;
+      // Planar embedding IDs are one codebook, one ID per sequence row.
+      if (instance.def && instance.def->kind == "lookup.rows" && instance.params.Flag("planes") &&
+          !link.input_port && link.input == 0) {
+        const auto entries = static_cast<std::uint64_t>(instance.params.Int("rows"));
+        if (out && out->codebooks != 1) return SpatialCodesInput{1, 0, {0}};
+        const auto bound = out ? std::min(entries, out->entries) : entries;
+        out = SpatialCodesInput{1, bound, {bound}};
+        continue;
+      }
       if (instance.def == nullptr || instance.def->kind != "lookup.codebook" || link.input_port ||
           link.input != 0)
         continue;

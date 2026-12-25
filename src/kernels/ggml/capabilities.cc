@@ -1041,7 +1041,8 @@ bool AcceptsRopeExt(const ex::CapabilityQuery& q) {
   const bool vision = r->mode == ir::RopeMode::kVision;
   if (vision && (!x || x->ne[0] != 2ULL * r->dims || r->offset != 0)) return false;
   if (r->table || r->inverse ||
-      (r->mode != ir::RopeMode::kInterleavedMulti && r->mode != ir::RopeMode::kVision) ||
+      (r->mode != ir::RopeMode::kInterleavedMulti && r->mode != ir::RopeMode::kMulti &&
+       r->mode != ir::RopeMode::kVision) ||
       r->rotated_dims != UINT32_MAX || !x || !positions || x->encoding != Encoding::kF32 ||
       x->layout != Layout::kDense || positions->encoding != Encoding::kI32 ||
       positions->layout != Layout::kDense || x->ne[0] == 0 || x->ne[0] % 2 || r->dims == 0 ||

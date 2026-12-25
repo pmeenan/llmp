@@ -4518,14 +4518,24 @@ TEST(ComponentsTest, DenseAttentionNoPeAndUnweightedQkNormMatchesReference) {
 // (an injected segment) by GGML's IMROPE over all four. Text steps match
 // the reference (the rotation's NEOX at the rows' positions).
 TEST(ComponentsTest, DenseAttentionMultiSectionRotation) {
-  const auto ref = [](std::vector<std::int64_t> sections, bool stateless) {
-    return C("attention.dense",
-             {P("placement", N("pre")), P("eps", R(1e-6)), P("heads", I(4)), P("kv_heads", I(2)),
-              P("key_dim", I(32)), P("value_dim", I(32)), P("scale", R(0.125)), P("window", I(0)),
-              P("rotation", N("neox")), P("rope_dims", I(16)), P("rope_base", R(10000.0)),
-              P("rope_scale", R(1.0)), P("rope_sections", ParamValue(std::move(sections))),
-              P("stateless", ParamValue(stateless))});
+  const auto ref = [](std::vector<std::int64_t> sections, bool stateless, bool contiguous = false,
+                      bool video = false) {
+    return C(
+        "attention.dense",
+        {P("placement", N("pre")), P("eps", R(1e-6)), P("heads", I(4)), P("kv_heads", I(2)),
+         P("key_dim", I(32)), P("value_dim", I(32)), P("scale", R(0.125)), P("window", I(0)),
+         P("rotation", N(video ? "video_rope" : "neox")), P("rope_dims", I(16)),
+         P("rope_base", R(10000.0)), P("rope_scale", R(1.0)),
+         P("rope_sections", ParamValue(std::move(sections))),
+         P("contiguous_sections", ParamValue(contiguous)), P("stateless", ParamValue(stateless))});
   };
+  for (const bool video : {false, true}) {
+    auto bad = MakeInstance(
+        ref(video ? std::vector<std::int64_t>{4, 2, 2, 0} : std::vector<std::int64_t>{}, false,
+            true, video),
+        kFacts, Site::kLayer, 0, 1);
+    EXPECT_TRUE(!bad || !bad->def->shapes(*bad));
+  }
   auto in = MakeInstance(ref({4, 2, 2, 0}, false), kFacts, Site::kLayer, 0, 1);
   ASSERT_TRUE(in.has_value()) << in.error();
   ASSERT_TRUE(in->def->shapes(*in).has_value());

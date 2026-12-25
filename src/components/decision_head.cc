@@ -403,6 +403,13 @@ const SpatialOps kPool{
 // ----------------------------------------------------------- lookup.rows
 
 constexpr std::array kLookupParams{Int("width")};
+constexpr std::array kLookupRowParams{Int("width"), OptionalFlag("planes", false),
+                                      ParamSpec{.name = "rows",
+                                                .type = ParamType::kInt,
+                                                .required = false,
+                                                .least = 0,
+                                                .most = 2147483647,
+                                                .fallback = 0}};
 constexpr std::array kLookupRoles{WeightRole{.name = "table"}};
 constexpr std::array kBorrowableRoles{WeightRole{.name = "table", .borrowable = true}};
 std::expected<std::vector<RoleShape>, std::string> LookupShapes(const Instance& in) {
@@ -410,14 +417,26 @@ std::expected<std::vector<RoleShape>, std::string> LookupShapes(const Instance& 
 }
 std::expected<Shape4, std::string> LookupShape(const Instance& in, Shape4 ids,
                                                std::optional<Shape4> aux) {
-  if (aux || ids.height != 1 || ids.channels != 1 || ids.images != 1 || !SpatialElements(ids))
-    return Refuse("lookup.rows reads I32 row IDs [n]");
+  const bool planes = in.params.Flag("planes");
+  if (aux || (planes ? ids.width : ids.height) != 1 || ids.channels != 1 || ids.images != 1 ||
+      !SpatialElements(ids))
+    return Refuse("lookup.rows reads a vector of I32 row IDs");
+  if (planes) {
+    if (!P(in, "rows")) return Refuse("a planar lookup requires the table row count");
+    return Shape4{1, ids.height, P(in, "width"), 1};
+  }
   return Shape4{P(in, "width"), ids.width, 1, 1};
 }
 std::expected<SpatialValue, std::string> LookupEmit(SpatialFragment& f) {
   auto out = LookupShape(f.instance, f.shape, std::nullopt);
   if (!out || f.auxiliary || f.weights.size() != 1) return Refuse("lookup.rows operands differ");
-  return SpatialValue{f.builder.GetRows(f.weights[0], f.input), *out};
+  auto ids = f.input;
+  if (f.instance.params.Flag("planes")) ids = f.builder.Reshape(ids, ir::ShapeOf({out->height}));
+  auto rows = f.builder.GetRows(f.weights[0], ids);
+  if (f.instance.params.Flag("planes"))
+    rows =
+        f.builder.Cont(f.builder.Transpose(rows), ir::ShapeOf({1, out->height, out->channels, 1}));
+  return SpatialValue{rows, *out};
 }
 std::expected<void, std::string> LookupReference(SpatialRefIO& io) {
   auto out = ValidateSpatialReference(io);
@@ -428,12 +447,13 @@ std::expected<void, std::string> LookupReference(SpatialRefIO& io) {
   if (!ids) return std::unexpected(ids.error());
   Vec t(table->begin(), table->end());
   io.output = Gather(t, w, *ids);
+  if (io.instance.params.Flag("planes")) io.output = FromChannelRows(io.output, *out);
   return {};
 }
 const SpatialOps kLookup{.infer_shape = LookupShape,
                          .emit = LookupEmit,
                          .reference = LookupReference,
-                         .max_nodes = 2,
+                         .max_nodes = 5,
                          .input_encoding = format::Encoding::kI32};
 
 // ------------------------------------------------------------ lookup.add
@@ -1253,11 +1273,14 @@ const ComponentDef& PoolMatrix() {
   return d;
 }
 const ComponentDef& LookupRows() {
-  static const ComponentDef d{.kind = "lookup.rows",
-                              .params = kLookupParams,
-                              .roles = kBorrowableRoles,
-                              .shapes = LookupShapes,
-                              .spatial = &kLookup};
+  static const ComponentDef d{
+      .kind = "lookup.rows",
+      .params = kLookupRowParams,
+      .roles = kBorrowableRoles,
+      .shapes = [](const Instance& in) -> std::expected<std::vector<RoleShape>, std::string> {
+        return std::vector{Role(0, {P(in, "width"), P(in, "rows")})};
+      },
+      .spatial = &kLookup};
   return d;
 }
 const ComponentDef& LookupAdd() {

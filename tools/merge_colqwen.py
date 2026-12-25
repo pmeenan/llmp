@@ -54,9 +54,10 @@ def merge(output):
                 tensors[key] = weight
     if updates or "custom_text_proj.weight" not in tensors:
         raise ValueError("incomplete adapter merge")
-    # The three position axes coincide on an all-text sequence.
+    # Text positions coincide, but injected document patches use separate axes.
     if cfg["rope_scaling"]["rope_type"] != "default" or cfg["use_sliding_window"]:
         raise ValueError("unsupported text attention configuration")
+    cfg["rope_parameters"] = {"mrope_section": cfg["rope_scaling"]["mrope_section"]}
     for key in ("vision_config", "image_token_id", "video_token_id", "vision_start_token_id",
                 "vision_end_token_id", "vision_token_id", "rope_scaling", "tie_word_embeddings"):
         del cfg[key]

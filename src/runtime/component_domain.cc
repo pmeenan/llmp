@@ -104,9 +104,11 @@ std::expected<std::vector<planner::StepShape>, std::string> ComponentSetupShapes
   const auto short_widths =
       shifted_hc && ir::ShiftedHcCorridorRows(chunk) ? std::clamp(frontier, 1U, kShortRows) : 0U;
   std::size_t capacity =
-      (frontier > 1U ? std::size_t{2} * (frontier - 1U) : 0U) + 9 +
-      (std::size_t{2} * short_widths) + (4U * verify_buckets) + (injected_prompts ? 4U : 0U) +
-      (hidden_prompts && injected_prompts ? 2U : 0U) +
+      (frontier > 1U ? (std::size_t{2} * (frontier - 1U)) +
+                           (injected_prompts && all_outputs ? frontier - 1U : 0U)
+                     : 0U) +
+      9 + (std::size_t{2} * short_widths) + (4U * verify_buckets) + (injected_prompts ? 4U : 0U) +
+      (injected_prompts && all_outputs ? 1U : 0U) + (hidden_prompts && injected_prompts ? 2U : 0U) +
       (device_sampling ? (2U + (2U * verify_buckets)) : 0U) + (side_steps ? 4U : 0U) +
       (target_dense
            ? (4U + (4U * verify_buckets) + (device_sampling ? (2U + (2U * verify_buckets)) : 0U))
@@ -214,6 +216,13 @@ std::expected<std::vector<planner::StepShape>, std::string> ComponentSetupShapes
         !result)
       return Error(result.error());
   }
+  // A short document can use split attention and need more launch scratch
+  // than the unsplit full chunk. Probe within the first aligned read bucket.
+  if (injected_prompts && all_outputs && chunk > read_align / 2U) {
+    const auto rows = read_align / 2U;
+    if (auto result = add(0, planner::Phase::kPrefill, 1, rows, rows, false, false, true); !result)
+      return Error(result.error());
+  }
   // Probe both head modes at the largest equal per-owner length below fusion.
   for (std::uint32_t width = 1; width <= short_widths; ++width) {
     const auto rows = kShortRows / width;
@@ -230,6 +239,11 @@ std::expected<std::vector<planner::StepShape>, std::string> ComponentSetupShapes
   if (frontier > 1U) {
     for (std::uint32_t width = 2; width <= frontier; ++width) {
       const auto rows = std::min(chunk, joined_cap / width);
+      // Retrieval returns every row even when patches replace token embeddings.
+      if (injected_prompts && all_outputs)
+        if (auto result = add(0, planner::Phase::kPrefill, width, rows, rows, false, false, true);
+            !result)
+          return Error(result.error());
       for (const bool greedy : {false, true}) {
         if (greedy && !device_tokens) continue;
         if (auto result =
@@ -256,7 +270,8 @@ std::expected<std::vector<planner::StepShape>, std::string> ComponentSetupShapes
           return Error(result.error());
       // A prompt chunk with injected rows and spans (I3).
       if (injected_prompts && (width == 1 || batching.front().join_prefill))
-        if (auto result = add(0, planner::Phase::kPrefill, width, chunk, 1, greedy, false, true);
+        if (auto result = add(0, planner::Phase::kPrefill, width, chunk, all_outputs ? chunk : 1U,
+                              greedy, false, true);
             !result)
           return Error(result.error());
       // A hidden prompt's chunk publishes every row's final norm (I2).

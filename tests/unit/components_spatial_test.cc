@@ -2307,7 +2307,7 @@ TEST(SpatialComponentsTest, SourceAxesUseNormalOffsetsAndIndependentNegativePosi
   // (off/1.0/0 by default): attention.dense declares more than a spec may give
   // (spec::kMaxParams).
   ASSERT_LE(rotate.params.size(), spec::kMaxParams);
-  ASSERT_EQ(rotate.params.size(), definition->params.size() - 25);
+  ASSERT_EQ(rotate.params.size(), definition->params.size() - 26);
   for (const auto& given : rotate.params)
     EXPECT_TRUE(std::ranges::any_of(definition->params, [&](const auto& declared) {
       return declared.name == given.name;

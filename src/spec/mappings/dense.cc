@@ -320,14 +320,20 @@ constexpr auto kRetrievalTensors = [] {
                            .pattern = "custom_text_proj.bias", .slot = "output", .role = "bias"}});
 }();
 constexpr auto kRetrievalParams = Concat(
-    kQwen2Params, std::array{FromTensorDim("output", "bias_width", "custom_text_proj.bias", 0)});
+    kQwen2Params, std::array{FromTensorDim("output", "bias_width", "custom_text_proj.bias", 0),
+                             FromKey("attention", "rope_sections", "rope.dimension_sections", kInts,
+                                     Transform::kNone, {}, true),
+                             Flag("attention", "contiguous_sections", true)});
+constexpr auto kRetrievalKeys = Concat(kQwen2HfKeys, std::array{keys::kRopeParametersMropeSection});
+constexpr std::array kRetrievalLists{
+    ListRequirement{.key = "rope.dimension_sections", .size = 3, .optional = true}};
 constexpr std::array<std::string_view, 1> kRetrievalContainers{"safetensors"};
 constexpr std::array kRetrievalDialects{
     SourceDialect{.architecture = "colqwen2_5_text",
                   .container = "safetensors",
                   .params = kQwen2HfExtras,
                   .tensor_aliases = std::span{kHfTensors}.first(kHfTensors.size() - 1),
-                  .key_aliases = kQwen2HfKeys,
+                  .key_aliases = kRetrievalKeys,
                   .auxiliary = kSafetensorsAuxiliary,
                   .semantic = kHfSemantic,
                   .null_semantics = kQwen2HfNulls}};
@@ -348,6 +354,8 @@ constexpr Mapping kRetrievalMapping{
     .policies = kDensePolicies,
     .serving = &kRetrievalServing,
     .containers = kRetrievalContainers,
+    .lists = kRetrievalLists,
+    .extended_components = true,
     .dialects = kRetrievalDialects,
 };
 
