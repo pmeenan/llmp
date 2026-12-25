@@ -9697,9 +9697,11 @@ or a required client needs stored Responses or different timeout semantics.
   implemented by this decision.
 - **Excluded (rejected).** `plugins`, `transforms`, the auto-router, routing
   suffixes, `provider` preference fields with no local meaning, pricing,
-  credits, `service_tier` and generation stats. `transforms` and `plugins`
-  are rejected explicitly at the wire, never ignored; cost fields are
-  omitted, never reported as zero.
+  credits and generation stats. The M4.1 amendment (2026-12-24) accepts
+  `service_tier` and Messages `speed` as local execution preferences. Only a
+  verified backend profile enables fast execution and a companion alias.
+  Thinking controls remain independent. Hosted priority remains excluded.
+  The API rejects `transforms` and `plugins` explicitly and omits cost fields.
 
 No "OpenRouter profile" is added; these are spellings on the existing
 OpenAI-shaped routes.

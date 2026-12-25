@@ -18,7 +18,7 @@
 // would silently answer a different question; OpenRouter's `transforms` and
 // `plugins` are always refused (D-046). A documented set of metadata is
 // ignored (user, metadata, prompt_cache_key, safety_identifier,
-// service_tier, parallel_tool_calls, store = false). Any other field, at
+// parallel_tool_calls, store = false). Any other field, at
 // the top, in a message, a text part or stream_options, is unknown: it is
 // ignored (the owner's 2026-09-28 amendment of D-097), and its name, never
 // its value, is counted in IgnoredFields.
@@ -32,6 +32,7 @@
 #include <cstdint>
 #include <expected>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -72,6 +73,11 @@ inline constexpr std::size_t kMaxTargetBytes = 2048;
 // The JSON parser's recursion: a stack bound, not a size bound.
 inline constexpr std::size_t kMaxJsonDepth = 64;
 inline constexpr std::size_t kMaxModelBytes = 64;
+inline constexpr std::string_view kFastSuffix = "-fast";
+constexpr bool ModelNameFits(std::string_view name) {
+  if (name.ends_with(kFastSuffix)) name.remove_suffix(kFastSuffix.size());
+  return name.size() <= kMaxModelBytes;
+}
 // max_tokens at parse: the type's; the model's usable context decides.
 inline constexpr std::uint32_t kMaxTokensCeiling = 0xFFFF'FFFFU;
 inline constexpr double kMaxTemperature = 2.0;
@@ -207,7 +213,35 @@ struct CandidatePrefix {
   std::shared_ptr<const PromptTokens> tokens;
   std::shared_ptr<const PromptTokens> prediction;
 };
+// kStandard retains an explicit Messages speed so usage can echo it.
+enum class ServiceTier { kDefault, kStandard, kFast, kPriority };
+
+constexpr bool RequestsFast(ServiceTier tier) {
+  return tier == ServiceTier::kFast || tier == ServiceTier::kPriority;
+}
+
+constexpr std::string_view TierName(ServiceTier tier) {
+  if (tier == ServiceTier::kPriority) return "priority";
+  return tier == ServiceTier::kFast ? "fast" : "default";
+}
+
+constexpr std::string_view SpeedField(ServiceTier tier) {
+  if (tier == ServiceTier::kDefault) return {};
+  return RequestsFast(tier) ? R"(,"speed":"fast")" : R"(,"speed":"standard")";
+}
+
+constexpr std::optional<ServiceTier> ParseServiceTier(std::string_view value) {
+  if (value == "fast") return ServiceTier::kFast;
+  if (value == "priority") return ServiceTier::kPriority;
+  if (value == "auto" || value == "default" || value == "flex" || value == "scale")
+    return ServiceTier::kDefault;
+  return std::nullopt;
+}
+
 struct ChatRequest {
+  ServiceTier tier = ServiceTier::kDefault;  // requested until model resolution, then effective
+  bool tier_requested = false;
+  bool fast_mode = false;  // backend selects its verified execution profile
   std::shared_ptr<CandidatePrefix> prefix = nullptr;
   std::uint32_t candidates = 1;
   std::uint32_t choice = 0;
@@ -324,6 +358,7 @@ struct CompletionRequest {
 };
 
 struct Usage {
+  ServiceTier tier = ServiceTier::kDefault;
   PredictionUsage prediction = {};
   std::uint32_t prompt_tokens = 0;
   std::uint32_t completion_tokens = 0;
@@ -516,23 +551,27 @@ class DefaultModelScope {
   std::string_view prev_;
 };
 
+using SignatureModelResolver = std::function<std::string(std::string_view)>;
+
 // Parses and checks a request body (JSON), before any model work. With
 // `memory`, the parse's working set (json::ParseWorkingBytes and the
 // request it builds) and the stop matcher's building are charged to it
 // while they last, and a request that cannot fit is refused (413 past the
 // whole pool, else 503) before the work.
-std::expected<ChatRequest, Error> ParseInspectionRequest(std::string_view body, bool decode,
-                                                         std::optional<CompletionRequest>& raw,
-                                                         RequestMemory* memory,
-                                                         std::string_view principal_scope = {});
+std::expected<ChatRequest, Error> ParseInspectionRequest(
+    std::string_view body, bool decode, std::optional<CompletionRequest>& raw,
+    RequestMemory* memory, std::string_view principal_scope = {},
+    const SignatureModelResolver& resolve = {});
 std::expected<ChatRequest, Error> ParseChatRequest(std::string_view body,
                                                    RequestMemory* memory = nullptr,
-                                                   std::string_view principal_scope = {});
+                                                   std::string_view principal_scope = {},
+                                                   const SignatureModelResolver& resolve = {});
 std::expected<ChatRequest, Error> ParseMessagesRequest(std::string_view body,
                                                        RequestMemory* memory = nullptr,
                                                        bool require_max_tokens = true,
                                                        std::string_view principal_scope = {},
-                                                       std::string_view session_id = {});
+                                                       std::string_view session_id = {},
+                                                       const SignatureModelResolver& resolve = {});
 std::expected<CompletionRequest, Error> ParseCompletionRequest(std::string_view body,
                                                                RequestMemory* memory = nullptr,
                                                                bool legacy_default = true);
@@ -1045,7 +1084,8 @@ enum class Delta : std::uint8_t { kRole, kReasoning, kContent, kFinish };
 // AppendChatLogprobEntries makes them (T6a-4); empty: `"logprobs":null`.
 std::string ChunkJson(std::string_view id, std::int64_t created, std::string_view model,
                       Delta delta, std::string_view text, Finish finish = Finish::kStop,
-                      std::string_view scores = {}, std::uint32_t choice = 0);
+                      std::string_view scores = {}, std::uint32_t choice = 0,
+                      ServiceTier tier = ServiceTier::kDefault);
 // OpenRouter format delta.images chunk.
 std::string ImageChunkJson(std::string_view id, std::int64_t created, std::string_view model,
                            std::span<const std::string> images);
@@ -1056,6 +1096,9 @@ std::string UsageChunkJson(std::string_view id, std::int64_t created, std::strin
 // A model on the route's list (GET /v1/models, GET /api/tags, POST /api/show).
 struct ModelInfo {
   std::string name;
+  // Backend attestation for this registration and platform. Set only after
+  // measuring a qualifying profile that honors fast_mode without changing thinking.
+  bool verified_fast_profile = false;
   bool chat = true;  // false: a pipeline that is not a chat model
   std::uint32_t context = 0;
   // The most text a prompt that fits the context could render to
@@ -1065,6 +1108,7 @@ struct ModelInfo {
   // NOLINTBEGIN(readability-redundant-member-init)
   // Explicit {} member initializers stay: removing them broke -Werror=missing-field-initializers in
   // includers.
+  std::string fast_base = {};  // only populated on a generated companion
   std::string display_name = {};
   std::string description = {};
   std::string artifact_id = {};           // immutable 64-hex artifact/composition ID (D-045/D-062)

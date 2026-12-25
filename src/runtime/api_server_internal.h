@@ -542,6 +542,7 @@ struct Server::Channel {
   std::uint64_t connection = 0;  // the Connection's ID
   std::string id;                // the request's opaque ID
   std::string model;
+  ServiceTier tier = ServiceTier::kDefault;
   std::string artifact_id;      // immutable artifact/composition ID (D-045/D-062)
   std::string cors_origin;      // Access-Control-Allow-Origin value to emit (empty: none)
   std::string principal_scope;  // bound into reasoning signatures
@@ -667,7 +668,8 @@ struct Server::Channel {
     last_out = Clock::now();
   }
   StreamIdentity identity() const {
-    return {.id = id,
+    return {.tier = tier,
+            .id = id,
             .model = model,
             .created = created,
             .principal_scope = principal_scope,
@@ -1033,6 +1035,10 @@ struct Server::Parse {
   TextProtocol protocol = TextProtocol::kOpenAI;
   std::string client_default_model;
   std::map<std::string, std::string> model_aliases;
+  std::shared_ptr<const std::vector<ModelInfo>> catalog;
+  bool model_resolved = false;
+  void ResolveRequest();
+  std::string ResolveModel(std::string_view name, ChatRequest* request = nullptr) const;
   std::string gemini_model;
   std::string content_type;
   std::string principal_scope;
@@ -1086,6 +1092,9 @@ struct Server::Parse {
     const chat::PdfCancelScope pdf_cancel(cancelled ? &cancelled : nullptr);
     const chat::PdfCacheScope pdf_cache_scope(&pdf_cache);
     const chat::PdfImageScope pdf_image_scope(takes_images ? &takes_images : nullptr);
+    const SignatureModelResolver resolve = [this](std::string_view name) {
+      return ResolveModel(name);
+    };
     const DefaultModelScope default_model_scope(client_default_model);
     MemoryCharge normalization;
     std::optional<WireRequest> wire;
@@ -1219,7 +1228,7 @@ struct Server::Parse {
         break;
       }
       case Route::kInspect:
-        parsed = ParseInspectionRequest(body, decode, literal, &memory, principal_scope);
+        parsed = ParseInspectionRequest(body, decode, literal, &memory, principal_scope, resolve);
         break;
       case Route::kCompletion: {
         auto raw = ParseCompletionRequest(input, &memory, !wire);
@@ -1235,19 +1244,19 @@ struct Server::Parse {
       case Route::kCountTokens: {
         const bool is_count_tokens = route == Route::kCountTokens;
         parsed = ParseMessagesRequest(body, &memory, /*require_max_tokens=*/!is_count_tokens,
-                                      principal_scope, claude_session_id);
+                                      principal_scope, claude_session_id, resolve);
         if (is_count_tokens && parsed) {
           parsed->stream = false;
         }
         break;
       }
       case Route::kResponses: {
-        parsed = ParseResponsesRequest(input, &memory, principal_scope);
+        parsed = ParseResponsesRequest(input, &memory, principal_scope, resolve);
         break;
       }
       case Route::kChat:
       case Route::kChatImage: {
-        parsed = ParseChatRequest(input, &memory, principal_scope);
+        parsed = ParseChatRequest(input, &memory, principal_scope, resolve);
         break;
       }
       case Route::kGeminiGenerate:

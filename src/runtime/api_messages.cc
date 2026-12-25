@@ -389,7 +389,8 @@ struct PendingThinkingCheck {
 std::expected<ChatRequest, Error> ParseMessagesRequest(std::string_view body, RequestMemory* memory,
                                                        bool require_max_tokens,
                                                        std::string_view principal_scope,
-                                                       std::string_view session_id) {
+                                                       std::string_view session_id,
+                                                       const SignatureModelResolver& resolve) {
   MemoryCharge charge;
   if (memory != nullptr) {
     const std::uint64_t working =
@@ -426,24 +427,17 @@ std::expected<ChatRequest, Error> ParseMessagesRequest(std::string_view body, Re
   std::vector<Message> conv_messages;
   std::vector<PendingThinkingCheck> thinking_checks;
 
-  constexpr std::array<std::string_view, 18> kMessagesKnown = {"model",
-                                                               "max_tokens",
-                                                               "system",
-                                                               "messages",
-                                                               "tools",
-                                                               "tool_choice",
-                                                               "temperature",
-                                                               "top_p",
-                                                               "top_k",
-                                                               "stop_sequences",
-                                                               "stream",
-                                                               "thinking",
-                                                               "context_management",
-                                                               "output_config",
-                                                               "metadata",
-                                                               "cache_control",
-                                                               "service_tier",
-                                                               "container"};
+  constexpr std::array<std::string_view, 19> kMessagesKnown = {
+      "model",          "speed",
+      "max_tokens",     "system",
+      "messages",       "tools",
+      "tool_choice",    "temperature",
+      "top_p",          "top_k",
+      "stop_sequences", "stream",
+      "thinking",       "context_management",
+      "output_config",  "metadata",
+      "cache_control",  "service_tier",
+      "container"};
 
   for (std::size_t k = 0; k < root.size(); ++k) {
     const std::string_view key = root.key(k);
@@ -451,11 +445,17 @@ std::expected<ChatRequest, Error> ParseMessagesRequest(std::string_view body, Re
     const std::string name(key);
 
     if (key == "model") {
-      if (!v.is_string() || v.string().empty() || v.string().size() > kMaxModelBytes) {
+      if (!v.is_string() || v.string().empty() || !ModelNameFits(v.string())) {
         return Bad(std::format("model must be a string of 1 to {} bytes", kMaxModelBytes), "model");
       }
       request.model = std::string(v.string());
       has_model = true;
+    } else if (key == "speed") {
+      if (!v.is_null()) {
+        if (!v.is_string() || (v.string() != "standard" && v.string() != "fast"))
+          return Bad("speed must be standard or fast", name);
+        request.tier = v.string() == "fast" ? ServiceTier::kFast : ServiceTier::kStandard;
+      }
     } else if (key == "max_tokens") {
       if (!v.is_null()) {
         auto n = ParseMaxTokens(v, key, 1);
@@ -948,7 +948,8 @@ std::expected<ChatRequest, Error> ParseMessagesRequest(std::string_view body, Re
     }
   }
   if (!thinking_checks.empty()) {
-    const std::string conv_scope = MakeConversationScope(request.model, session_id);
+    const std::string conv_scope =
+        MakeConversationScope(resolve ? resolve(request.model) : request.model, session_id);
     const ReasoningSigContext sig_ctx{.principal_scope = principal_scope,
                                       .conversation_scope = conv_scope};
     for (const auto& check : thinking_checks) {

@@ -59,7 +59,7 @@ std::expected<CompletionRequest, Error> ParseFimCompletionRequest(std::string_vi
     const json::Value v = root.member(k);
     const std::string name(key);
     if (key == "model") {
-      if (!v.is_string() || v.string().empty() || v.string().size() > kMaxModelBytes) {
+      if (!v.is_string() || v.string().empty() || !ModelNameFits(v.string())) {
         return Bad(std::format("model must be a string of 1 to {} bytes", kMaxModelBytes), "model");
       }
       req.options.model = std::string(v.string());
@@ -202,7 +202,7 @@ std::expected<CompletionRequest, Error> ParseInfillRequest(std::string_view body
     const std::string name(key);
     if (key == "model") {
       if (!v.is_null()) {
-        if (!v.is_string() || v.string().empty() || v.string().size() > kMaxModelBytes) {
+        if (!v.is_string() || v.string().empty() || !ModelNameFits(v.string())) {
           return Bad(std::format("model must be a string of 1 to {} bytes", kMaxModelBytes),
                      "model");
         }

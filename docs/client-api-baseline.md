@@ -44,6 +44,25 @@ features excluded). Delivery milestones for scope outside M5 are in
 envelopes do not imply schema-constrained generation; that comes from D-043.
 Advertise only the implemented feature profile; llmpalooza extensions stay separate.
 
+## Fast mode (M4.1 D1)
+
+Chat Completions and Responses accept `service_tier`. Values `auto`,
+`default`, `flex` and `scale` select standard execution. Values `fast` and `priority`
+request the model's verified fast profile. Response objects and Chat chunks
+report `default` unless fast execution is active, in which case they report
+`fast` or the requested `priority`. With an explicit tier or speed, or an
+active fast profile, the `llmp` metadata also reports the effective
+`service_tier` and `fast_mode`.
+
+Messages accepts `speed` set to `standard` or `fast`, with or without
+`anthropic-beta: fast-mode-2026-02-01`. A beta header alone selects no mode.
+When speed is specified or fast execution is active, `usage.speed` reports
+the effective value in the reply and in both streaming usage events.
+Both APIs treat null as omission and reject other values with HTTP 400.
+
+The companion ID selects fast execution even with a standard preference.
+All modes preserve thinking, reasoning effort and thinking budget.
+
 ## Named clients
 
 | Client | Documented connection and selected baseline | Evidence limits |

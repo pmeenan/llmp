@@ -159,9 +159,9 @@ std::optional<std::size_t> CompletionJsonBytes(
 
 std::string ChoicesJson(std::string_view id, std::int64_t created, std::string_view model,
                         std::span<const std::string> choices, const Usage& usage) {
-  auto out =
-      std::format(R"({{"id":{},"object":"chat.completion","created":{},"model":{},"choices":[)",
-                  Quoted(id), created, Quoted(model));
+  auto out = std::format(
+      R"({{"id":{},"object":"chat.completion","created":{},"model":{},"service_tier":"{}","choices":[)",
+      Quoted(id), created, Quoted(model), TierName(usage.tier));
   for (const auto& choice : choices) {
     if (&choice != &choices.front()) out += ',';
     out += choice;
@@ -191,7 +191,7 @@ std::string CompletionJson(std::string_view id, std::int64_t created, std::strin
     json::AppendQuoted(id, out);
     out += std::format(R"(,"object":"chat.completion","created":{},"model":)", created);
     json::AppendQuoted(model, out);
-    out += R"(,"choices":[)";
+    out += std::format(R"(,"service_tier":"{}","choices":[)", TierName(usage.tier));
   }
   out += R"({"index":)" + std::to_string(choice_only.value_or(0)) +
          R"(,"message":{"role":"assistant","content":)";
@@ -364,8 +364,9 @@ std::string MessageJson(std::string_view id, std::string_view model, std::string
   const std::uint64_t input_tokens =
       prompt_tokens >= cached_tokens ? prompt_tokens - cached_tokens : 0;
   out += std::format(
-      R"({{"input_tokens":{},"cache_creation_input_tokens":{},"cache_read_input_tokens":{},"output_tokens":{}}})",
-      input_tokens, usage.cache_write_tokens, cached_tokens, usage.completion_tokens);
+      R"({{"input_tokens":{},"cache_creation_input_tokens":{},"cache_read_input_tokens":{},"output_tokens":{}{}}})",
+      input_tokens, usage.cache_write_tokens, cached_tokens, usage.completion_tokens,
+      SpeedField(usage.tier));
   out += '}';
   AppendLlmp(out, usage.llmp);
   base::Check(out.size() <= *bound + usage.llmp.size() + 16,
@@ -523,7 +524,7 @@ std::expected<std::string, Error> LiteralCompletionJson(std::string_view id, std
 
 std::string ChunkJson(std::string_view id, std::int64_t created, std::string_view model,
                       Delta delta, std::string_view text, Finish finish, std::string_view scores,
-                      std::uint32_t choice) {
+                      std::uint32_t choice, ServiceTier tier) {
   std::string body;
   switch (delta) {
     case Delta::kRole:
@@ -543,9 +544,9 @@ std::string ChunkJson(std::string_view id, std::int64_t created, std::string_vie
                                    ? std::string("null")
                                    : "{\"content\":[" + std::string(scores) + "],\"refusal\":null}";
   return std::format(
-      R"({{"id":{},"object":"chat.completion.chunk","created":{},"model":{},"choices":[{{)"
+      R"({{"id":{},"object":"chat.completion.chunk","created":{},"model":{},"service_tier":"{}","choices":[{{)"
       R"("index":{},"delta":{},"logprobs":{},"finish_reason":{}}}]}})",
-      Quoted(id), created, Quoted(model), choice, body, logprobs,
+      Quoted(id), created, Quoted(model), TierName(tier), choice, body, logprobs,
       delta == Delta::kFinish ? Quoted(FinishName(finish)) : std::string("null"));
 }
 
@@ -561,17 +562,17 @@ std::string ImageChunkJson(std::string_view id, std::int64_t created, std::strin
   images_json += "]}";
 
   return std::format(
-      R"({{"id":{},"object":"chat.completion.chunk","created":{},"model":{},"choices":[{{)"
+      R"({{"id":{},"object":"chat.completion.chunk","created":{},"model":{},"service_tier":"{}","choices":[{{)"
       R"("index":0,"delta":{},"logprobs":null,"finish_reason":null}}]}})",
-      Quoted(id), created, Quoted(model), images_json);
+      Quoted(id), created, Quoted(model), "default", images_json);
 }
 
 std::string UsageChunkJson(std::string_view id, std::int64_t created, std::string_view model,
                            const Usage& usage) {
   return std::format(
-      R"({{"id":{},"object":"chat.completion.chunk","created":{},"model":{},"choices":[],)"
+      R"({{"id":{},"object":"chat.completion.chunk","created":{},"model":{},"service_tier":"{}","choices":[],)"
       R"("usage":{}}})",
-      Quoted(id), created, Quoted(model), UsageJson(usage));
+      Quoted(id), created, Quoted(model), TierName(usage.tier), UsageJson(usage));
 }
 
 std::string CompletionChunkJson(std::string_view id, std::int64_t created, std::string_view model,
@@ -672,6 +673,8 @@ std::string ModelJson(const ModelInfo& model, std::int64_t created) {
   if (model.chat) {
     supported_params = {"n",
                         "prediction",
+                        "service_tier",
+                        "speed",
                         "max_tokens",
                         "max_completion_tokens",
                         "temperature",
@@ -800,7 +803,7 @@ std::string ModelJson(const ModelInfo& model, std::int64_t created) {
       R"("output_modalities":{},"tokenizer":{},"instruct_type":{}}},)"
       R"("capabilities":{{"modalities":{{"input":{},"output":{}}},"streaming":{},)"
       R"("tools":{},"reasoning":{},"json_schema":{},"vision":{},"audio":{},"fim":{},)"
-      R"("rerank":{},"moderation":{},"decision_layouts":{},"endpoints":{}}},)"
+      R"("fast_mode":{},"rerank":{},"moderation":{},"decision_layouts":{},"endpoints":{}}},)"
       R"("top_provider":{{"context_length":{},"max_completion_tokens":{},"is_moderated":false}},)"
       R"("supported_parameters":{},"default_parameters":{},"per_request_limits":null)",
       context_json, Quoted(modality), JsonStringArray(inputs), JsonStringArray(outputs),
@@ -809,8 +812,9 @@ std::string ModelJson(const ModelInfo& model, std::int64_t created) {
       (model.chat && model.tools) ? "true" : "false",
       (model.chat && model.thinking) ? "true" : "false", model.chat ? "true" : "false",
       model.vision ? "true" : "false", model.audio ? "true" : "false", model.fim ? "true" : "false",
-      model.rerank, model.moderation, JsonStringArray(decision_layouts), JsonStringArray(endpoints),
-      context_json, max_comp_json, JsonStringArray(supported_params), default_params_json);
+      model.chat && model.verified_fast_profile, model.rerank, model.moderation,
+      JsonStringArray(decision_layouts), JsonStringArray(endpoints), context_json, max_comp_json,
+      JsonStringArray(supported_params), default_params_json);
   if (!model.hugging_face_id.empty()) {
     out += ",\"hugging_face_id\":" + Quoted(model.hugging_face_id);
   }
@@ -1008,6 +1012,7 @@ std::string DiscoveryJson(const DiscoveryInfo& info, const std::vector<ModelInfo
   bool any_embedding = false;
   bool any_decision = false;
   bool any_thinking = false;
+  bool any_fast = false;
   for (const ModelInfo& m : models) {
     any_vision |= m.vision;
     any_audio |= m.audio;
@@ -1020,6 +1025,7 @@ std::string DiscoveryJson(const DiscoveryInfo& info, const std::vector<ModelInfo
     any_embedding |= m.embedding;
     any_decision |= m.decision;
     any_thinking |= m.thinking;
+    any_fast |= m.chat && m.verified_fast_profile;
   }
   static constexpr std::array<std::string_view, 7> kProtocols = {
       "openai", "anthropic", "ollama_discovery", "ollama", "llmp", "tei", "cohere"};
@@ -1091,7 +1097,7 @@ std::string DiscoveryJson(const DiscoveryInfo& info, const std::vector<ModelInfo
       R"("idle_timeout_seconds":{},"keepalive_ms":{}}},)"
       R"("capabilities":{{"streaming":true,"tools":true,"thinking":{},"vision":{},"audio":{},)"
       R"("speech":{},"transcription":{},"image_generation":{},"video_generation":{},)"
-      R"("embeddings":{},"rerank":{},"moderation":{},"decision":{}}},"model_count":{}}})",
+      R"("embeddings":{},"rerank":{},"moderation":{},"decision":{},"fast_mode":{}}},"model_count":{}}})",
       Quoted(info.product_version), info.inference_version, info.reasoning_signature_version,
       info.auth_required ? "true" : "false", JsonStringArray(kProtocols), JsonStringArray(kRoutes),
       info.max_body_bytes, info.max_header_bytes, info.max_connections, max_queued_json,
@@ -1100,7 +1106,8 @@ std::string DiscoveryJson(const DiscoveryInfo& info, const std::vector<ModelInfo
       any_audio ? "true" : "false", any_speech ? "true" : "false",
       any_transcription ? "true" : "false", any_image ? "true" : "false",
       any_video ? "true" : "false", any_embedding ? "true" : "false", any_rerank, any_moderation,
-      any_decision ? "true" : "false", models.size());
+      any_decision ? "true" : "false", any_fast,
+      std::ranges::count_if(models, [](const ModelInfo& m) { return m.fast_base.empty(); }));
 }
 
 namespace {

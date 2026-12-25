@@ -2879,8 +2879,10 @@ structured output constraints. Requests require `n` 1, `modalities` ["text"],
 `audio` null and `store` false. OpenRouter's
 `transforms` and `plugins` are refused whatever their value (D-046).
 `logprobs` and `top_logprobs` are honored ([below](#chat-logprobs)).
+[Fast mode](client-api-baseline.md#fast-mode-m41-d1) validates `service_tier`
+and reports the effective tier even when no profile qualifies.
 Known metadata is ignored: `user`, `safety_identifier`,
-`prompt_cache_key`, `metadata`, `service_tier`, a tool definition's `strict`
+`prompt_cache_key`, `metadata`, a tool definition's `strict`
 (as vLLM: arguments are not schema-validated), a
 non-tool message's `name`, a text part's `cache_control`, and an assistant's null
 `refusal` and `audio`, and empty `annotations` (echoes of a response). **Any other field is ignored with a

@@ -48,6 +48,7 @@ Server::Stream::Stream(Server& server, Pending& pending, int wake_fd,
       text_charge_(std::move(pending.text_charge)),
       pauses_(pending.pauses),
       cooperative_(cooperative) {
+  usage_.tier = channel_.tier;
   pending.text.reset();
   if (!pending_.request.stream && server_.options_.deadline_cap) {
     // Set before any work, so a configured deadline ends a long rendering
@@ -383,13 +384,22 @@ int Server::Stream::End(const std::expected<Completion, Error>& result) {
   MemoryCharge body_charge;
   if (channel_.ollama != Ollama::kNone)
     channel_.durations = pending_.breakdown.Finish(channel_.queued_at, Clock::now());
+  const auto metadata = [&] {
+    std::string members = result->media_fit;
+    if (pending_.request.tier_requested || channel_.tier != ServiceTier::kDefault) {
+      if (!members.empty()) members += ",";
+      members += std::format(R"("service_tier":"{}","fast_mode":{})", TierName(channel_.tier),
+                             RequestsFast(channel_.tier));
+    }
+    return members;
+  };
   if (!pending_.request.stream && result && !timed_out_ && !stopping_) {
     EmitLocked(text_.Finish());  // non-streaming: only local strings
     usage_.prediction = result->prediction;
     usage_.completion_tokens = result->completion_tokens;
     usage_.cached_tokens = result->cached_tokens;
     usage_.cache_write_tokens = result->cache_write_tokens;
-    usage_.llmp = result->media_fit;
+    usage_.llmp = metadata();
     const Finish finish = FinishReason(text_.stopped(), result->stopped, tool_count_);
     const std::optional<std::string_view> reasoning_view =
         (reasoning_.empty() || pending_.request.exclude_reasoning)
@@ -563,10 +573,11 @@ int Server::Stream::End(const std::expected<Completion, Error>& result) {
   if (auto* group = channel_.candidates.get(); group && result) {
     auto& total = group->total;
     if (pending_.request.choice == 0) {
+      total.tier = usage_.tier;
       total.prompt_tokens = usage_.prompt_tokens;
       total.cached_tokens = result->cached_tokens;
       total.cache_write_tokens = result->cache_write_tokens;
-      total.llmp = result->media_fit;
+      total.llmp = metadata();
     }
     total.completion_tokens += result->completion_tokens;
     total.prediction.accepted += result->prediction.accepted;
@@ -623,7 +634,7 @@ int Server::Stream::End(const std::expected<Completion, Error>& result) {
       usage_.completion_tokens = result->completion_tokens;
       usage_.cached_tokens = result->cached_tokens;
       usage_.cache_write_tokens = result->cache_write_tokens;
-      usage_.llmp = result->media_fit;
+      usage_.llmp = metadata();
       if (channel_.encoding_error) {
         status = channel_.encoding_error->status;
       } else if (timed_out_ || stopping_) {

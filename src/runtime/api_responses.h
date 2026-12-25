@@ -26,7 +26,8 @@ namespace llmp::runtime::api {
 // non-null conversation with protocol-shaped 400 errors before admission (D-047).
 std::expected<ChatRequest, Error> ParseResponsesRequest(std::string_view body,
                                                         RequestMemory* memory = nullptr,
-                                                        std::string_view principal_scope = {});
+                                                        std::string_view principal_scope = {},
+                                                        const SignatureModelResolver& resolve = {});
 
 // Conservative byte bound for ResponsesJson serialization (for RequestMemory accounting).
 std::optional<std::size_t> ResponsesJsonBytes(

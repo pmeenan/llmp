@@ -562,6 +562,9 @@ bool ModelCompatibleWithRoute(const ModelInfo& m, Route route) {
 }
 
 std::string_view DefaultModelForRoute(std::span<const ModelInfo> models, Route route) {
+  // Generated companions follow all registered models.
+  while (!models.empty() && !models.back().fast_base.empty())
+    models = models.first(models.size() - 1);
   switch (route) {
     case Route::kChat:
     case Route::kChatImage:
@@ -954,6 +957,7 @@ void Server::ApplyPendingDynamicOptions() {
   }
   if (next->model_aliases) {
     options_.model_aliases = std::move(*next->model_aliases);
+    RefreshCompanions();
   }
   bool loopback_only = true;
   for (const config::ClientEndpoint& ep : options_.bind) {
@@ -2535,6 +2539,7 @@ std::optional<Server::HeadRefusal> Server::Screen(const Connection& c,
 }
 
 void Server::OnRequest(Connection& c, http::Request request) {
+  const auto& catalog = *catalog_;
   // The body's charge is the request's now: handed to its parse, or
   // released with the body when another route answers or refuses it.
   MemoryCharge body_charge = std::move(c.body);
@@ -2605,7 +2610,7 @@ void Server::OnRequest(Connection& c, http::Request request) {
     const std::string_view version = base::GetBuildInfo().version;
     const bool auth_required = AuthConfigured();
     const std::string eff_default =
-        EffectiveDefaultModel(models_, options_.default_model, options_.model_aliases);
+        EffectiveDefaultModel(catalog, options_.default_model, options_.model_aliases);
     const std::string* accept = request.Find("accept");
     const RootFormat fmt =
         NegotiateRootFormat(request.target, accept != nullptr ? std::string_view(*accept) : "");
@@ -2619,7 +2624,7 @@ void Server::OnRequest(Connection& c, http::Request request) {
       body = RootDiscoveryHtml(base_url, version, auth_required, eff_default, models_.size());
     } else {
       const std::vector<ModelInfo> enriched =
-          EnrichModelList(models_, eff_default, options_.model_aliases);
+          EnrichModelList(catalog, eff_default, options_.model_aliases);
       body = RootDiscoveryMarkdown(base_url, version, auth_required, eff_default, enriched);
     }
     {
@@ -2636,9 +2641,9 @@ void Server::OnRequest(Connection& c, http::Request request) {
   if (request.path == "/llms.txt") {
     const std::string base_url = BaseUrlForRequest(c, request);
     const std::string eff_default =
-        EffectiveDefaultModel(models_, options_.default_model, options_.model_aliases);
+        EffectiveDefaultModel(catalog, options_.default_model, options_.model_aliases);
     const std::vector<ModelInfo> enriched =
-        EnrichModelList(models_, eff_default, options_.model_aliases);
+        EnrichModelList(catalog, eff_default, options_.model_aliases);
     const std::string body = LlmsTxtMarkdown(base_url, base::GetBuildInfo().version,
                                              AuthConfigured(), eff_default, enriched);
     {
@@ -2667,8 +2672,8 @@ void Server::OnRequest(Connection& c, http::Request request) {
   }
   if (request.path == "/llmp/v1/models") {
     const std::string eff_default =
-        EffectiveDefaultModel(models_, options_.default_model, options_.model_aliases);
-    std::vector<ModelInfo> enriched = EnrichModelList(models_, eff_default, options_.model_aliases);
+        EffectiveDefaultModel(catalog, options_.default_model, options_.model_aliases);
+    std::vector<ModelInfo> enriched = EnrichModelList(catalog, eff_default, options_.model_aliases);
     const std::filesystem::path store_dir = options_.store_dir;
     SpawnControlWorker(
         c, channel,
@@ -2682,8 +2687,8 @@ void Server::OnRequest(Connection& c, http::Request request) {
       request.method == "GET") {
     const std::string model_id = UrlDecodeBasic(std::string_view(request.path).substr(16));
     const std::string eff_default =
-        EffectiveDefaultModel(models_, options_.default_model, options_.model_aliases);
-    std::vector<ModelInfo> enriched = EnrichModelList(models_, eff_default, options_.model_aliases);
+        EffectiveDefaultModel(catalog, options_.default_model, options_.model_aliases);
+    std::vector<ModelInfo> enriched = EnrichModelList(catalog, eff_default, options_.model_aliases);
     const std::filesystem::path store_dir = options_.store_dir;
     SpawnControlWorker(c, channel,
                        [this, channel, model_id, enriched = std::move(enriched),
@@ -2695,8 +2700,8 @@ void Server::OnRequest(Connection& c, http::Request request) {
   }
   if (request.path == "/llmp/v1/catalog") {
     const std::string eff_default =
-        EffectiveDefaultModel(models_, options_.default_model, options_.model_aliases);
-    std::vector<ModelInfo> enriched = EnrichModelList(models_, eff_default, options_.model_aliases);
+        EffectiveDefaultModel(catalog, options_.default_model, options_.model_aliases);
+    std::vector<ModelInfo> enriched = EnrichModelList(catalog, eff_default, options_.model_aliases);
     const std::filesystem::path archive_dir = options_.archive_dir;
     SpawnControlWorker(
         c, channel,
@@ -2709,8 +2714,8 @@ void Server::OnRequest(Connection& c, http::Request request) {
   if (request.path.starts_with("/llmp/v1/catalog/")) {
     const std::string cat_id = UrlDecodeBasic(std::string_view(request.path).substr(17));
     const std::string eff_default =
-        EffectiveDefaultModel(models_, options_.default_model, options_.model_aliases);
-    std::vector<ModelInfo> enriched = EnrichModelList(models_, eff_default, options_.model_aliases);
+        EffectiveDefaultModel(catalog, options_.default_model, options_.model_aliases);
+    std::vector<ModelInfo> enriched = EnrichModelList(catalog, eff_default, options_.model_aliases);
     const std::filesystem::path archive_dir = options_.archive_dir;
     SpawnControlWorker(c, channel,
                        [this, channel, cat_id, enriched = std::move(enriched),
@@ -2722,8 +2727,8 @@ void Server::OnRequest(Connection& c, http::Request request) {
   }
   if (request.path == "/llmp/v1/archive") {
     const std::string eff_default =
-        EffectiveDefaultModel(models_, options_.default_model, options_.model_aliases);
-    std::vector<ModelInfo> enriched = EnrichModelList(models_, eff_default, options_.model_aliases);
+        EffectiveDefaultModel(catalog, options_.default_model, options_.model_aliases);
+    std::vector<ModelInfo> enriched = EnrichModelList(catalog, eff_default, options_.model_aliases);
     const std::filesystem::path archive_dir = options_.archive_dir;
     const std::filesystem::path store_dir = options_.store_dir;
     if (const auto repo_q = QueryParam(request.target, "repo"); repo_q && !repo_q->empty()) {
@@ -2749,8 +2754,8 @@ void Server::OnRequest(Connection& c, http::Request request) {
   if (request.path.starts_with("/llmp/v1/archive/")) {
     const std::string selector = UrlDecodeBasic(std::string_view(request.path).substr(17));
     const std::string eff_default =
-        EffectiveDefaultModel(models_, options_.default_model, options_.model_aliases);
-    std::vector<ModelInfo> enriched = EnrichModelList(models_, eff_default, options_.model_aliases);
+        EffectiveDefaultModel(catalog, options_.default_model, options_.model_aliases);
+    std::vector<ModelInfo> enriched = EnrichModelList(catalog, eff_default, options_.model_aliases);
     const std::filesystem::path archive_dir = options_.archive_dir;
     const std::filesystem::path store_dir = options_.store_dir;
     SpawnControlWorker(c, channel,
@@ -2826,7 +2831,7 @@ void Server::OnRequest(Connection& c, http::Request request) {
     return;
   }
   if (request.path == "/api/tags") {
-    answer(OllamaTagsJson(models_, created_));
+    answer(OllamaTagsJson(catalog, created_));
     return;
   }
   if (request.path == "/api/show") {
@@ -2845,8 +2850,8 @@ void Server::OnRequest(Connection& c, http::Request request) {
       return;
     }
     const std::string resolved_show = ResolveConfiguredModelAlias(name, options_.model_aliases);
-    const auto it = std::ranges::find(models_, resolved_show, &ModelInfo::name);
-    if (it == models_.end()) {
+    const auto it = std::ranges::find(catalog, resolved_show, &ModelInfo::name);
+    if (it == catalog.end()) {
       const std::string err_body = OllamaErrorJson(std::format("model '{}' not found", name));
       {
         const std::scoped_lock lock(mutex_);
@@ -2899,7 +2904,7 @@ void Server::OnRequest(Connection& c, http::Request request) {
   }
   if (request.path == "/llmp/v1/skill.md" || request.path == "/.well-known/llmp-skill.md") {
     const std::string base_url = BaseUrlForRequest(c, request);
-    const std::string md = SkillMarkdown(base_url, base::GetBuildInfo().version, models_);
+    const std::string md = SkillMarkdown(base_url, base::GetBuildInfo().version, catalog);
     {
       const std::scoped_lock lock(mutex_);
       channel->PutHead(200, "text/markdown; charset=utf-8", md.size(), {"Cache-Control: no-store"});
@@ -2916,7 +2921,7 @@ void Server::OnRequest(Connection& c, http::Request request) {
       return;
     }
     const std::string base_url = BaseUrlForRequest(c, request);
-    auto cfg = ClientConfigJson(*client_param, base_url, models_, AuthConfigured());
+    auto cfg = ClientConfigJson(*client_param, base_url, catalog, AuthConfigured());
     if (!cfg) {
       Refuse(c, cfg.error());
       return;
@@ -3160,7 +3165,7 @@ void Server::OnRequest(Connection& c, http::Request request) {
     info.idle_timeout_seconds = static_cast<std::uint32_t>(
         std::chrono::duration_cast<std::chrono::seconds>(options_.idle_timeout).count());
     info.keepalive_ms = static_cast<std::uint32_t>(options_.keepalive.count());
-    answer(DiscoveryJson(info, models_));
+    answer(DiscoveryJson(info, catalog));
     return;
   }
   if (request.path == kClosePath) {
@@ -3263,7 +3268,7 @@ void Server::OnRequest(Connection& c, http::Request request) {
     channel->interrogate = true;
   }
   if (request.path == "/sdapi/v1/sd-models") {
-    answer(FormatSdModelsJson(models_));
+    answer(FormatSdModelsJson(catalog));
     return;
   }
   if (request.path == "/sdapi/v1/options") {
@@ -3272,7 +3277,7 @@ void Server::OnRequest(Connection& c, http::Request request) {
       return;
     }
     if (request.method == "POST") {
-      auto checkpoint = ParseSdOptionsRequest(request.body, models_, memory_.get());
+      auto checkpoint = ParseSdOptionsRequest(request.body, catalog, memory_.get());
       if (!checkpoint) {
         Refuse(c, checkpoint.error());
         return;
@@ -3286,12 +3291,12 @@ void Server::OnRequest(Connection& c, http::Request request) {
   }
   if (const auto gem = MatchGeminiPath(request.path)) {
     if (gem->endpoint == GeminiEndpoint::kListModels) {
-      answer(GeminiModelsJson(models_));
+      answer(GeminiModelsJson(catalog));
       return;
     }
     if (gem->endpoint == GeminiEndpoint::kGetModel) {
-      const auto it = std::ranges::find(models_, gem->model, &ModelInfo::name);
-      if (it == models_.end()) {
+      const auto it = std::ranges::find(catalog, gem->model, &ModelInfo::name);
+      if (it == catalog.end()) {
         Refuse(c, Refusal(404, "The model does not exist", "model_not_found"));
         return;
       }
@@ -3312,9 +3317,9 @@ void Server::OnRequest(Connection& c, http::Request request) {
       limit = val;
     }
     const std::string eff_default =
-        EffectiveDefaultModel(models_, options_.default_model, options_.model_aliases);
+        EffectiveDefaultModel(catalog, options_.default_model, options_.model_aliases);
     const std::vector<ModelInfo> enriched =
-        EnrichModelList(models_, eff_default, options_.model_aliases);
+        EnrichModelList(catalog, eff_default, options_.model_aliases);
     const bool claude_code = IsClaudeCodeClient(request);
     const bool chat_only = WantsChatOnlyModels(request);
     if (claude_code) {
@@ -3336,20 +3341,20 @@ void Server::OnRequest(Connection& c, http::Request request) {
   if (request.path.starts_with("/v1/models/")) {
     const std::string_view id = std::string_view(request.path).substr(11);
     const std::string eff_default =
-        EffectiveDefaultModel(models_, options_.default_model, options_.model_aliases);
+        EffectiveDefaultModel(catalog, options_.default_model, options_.model_aliases);
     std::string alias_target = ResolveConfiguredModelAlias(id, options_.model_aliases);
     if (id == "default" && alias_target == "default" &&
-        std::ranges::find(models_, "default", &ModelInfo::name) == models_.end() &&
+        std::ranges::find(catalog, "default", &ModelInfo::name) == catalog.end() &&
         !eff_default.empty()) {
       alias_target = eff_default;
     }
-    const auto resolved = ResolveClaudeLocalAlias(models_, alias_target);
+    const auto resolved = ResolveClaudeLocalAlias(catalog, alias_target);
     if (!resolved) {
       Refuse(c, Refusal(404, "The model does not exist", "model_not_found"));
       return;
     }
-    const auto it = std::ranges::find(models_, *resolved, &ModelInfo::name);
-    if (it == models_.end()) {
+    const auto it = std::ranges::find(catalog, *resolved, &ModelInfo::name);
+    if (it == catalog.end()) {
       Refuse(c, Refusal(404, "The model does not exist", "model_not_found"));
       return;
     }
@@ -3443,7 +3448,7 @@ void Server::OnRequest(Connection& c, http::Request request) {
   channel->sd_request = server_detail::DescribeRoute(route).is_sd_webui;
   if (channel->interrogate) {
     auto preferred = ResolveConfiguredModelAlias(options_.default_model, options_.model_aliases);
-    for (const auto& model : models_) {
+    for (const auto& model : catalog) {
       if (!model.chat || !model.vision) continue;
       if (parse->vision_model.empty() || model.name == preferred) parse->vision_model = model.name;
     }
@@ -3454,7 +3459,7 @@ void Server::OnRequest(Connection& c, http::Request request) {
   }
   parse->decode = request.path == "/detokenize";
   if (route == Route::kInfill) {
-    for (const auto& m : models_) {
+    for (const auto& m : catalog) {
       if (m.chat && m.fim) {
         parse->default_model = m.name;
         break;
@@ -3466,17 +3471,18 @@ void Server::OnRequest(Connection& c, http::Request request) {
   if (!options_.default_model.empty()) {
     const std::string resolved_default =
         ResolveConfiguredModelAlias(options_.default_model, options_.model_aliases);
-    const auto it = std::ranges::find(models_, resolved_default, &ModelInfo::name);
-    if (it != models_.end() && !ModelCompatibleWithRoute(*it, route)) {
-      parse->client_default_model = std::string(DefaultModelForRoute(models_, route));
+    const auto it = std::ranges::find(catalog, resolved_default, &ModelInfo::name);
+    if (it != catalog.end() && !ModelCompatibleWithRoute(*it, route)) {
+      parse->client_default_model = std::string(DefaultModelForRoute(catalog, route));
     } else {
       parse->client_default_model = options_.default_model;
     }
   } else {
-    parse->client_default_model = std::string(DefaultModelForRoute(models_, route));
+    parse->client_default_model = std::string(DefaultModelForRoute(catalog, route));
   }
   if (request.path == "/embed" || request.path == "/rerank") parse->protocol = TextProtocol::kTei;
   if (request.path.starts_with("/v2/")) parse->protocol = TextProtocol::kCohere;
+  parse->catalog = catalog_;
   parse->model_aliases = options_.model_aliases;
   if (const auto gem = MatchGeminiPath(request.path)) {
     parse->gemini_model = std::string(gem->model);
@@ -3550,10 +3556,11 @@ void Server::OnRequest(Connection& c, http::Request request) {
     std::unique_lock lock(mutex_, std::try_to_lock);
     return lock.owns_lock() && (channel->gone || stopping_);
   };
-  parse->takes_images = [this, aliases = parse->model_aliases](std::string_view name) {
+  parse->takes_images = [snapshot = catalog_,
+                         aliases = parse->model_aliases](std::string_view name) {
     const std::string resolved = ResolveConfiguredModelAlias(name, aliases);
-    const auto it = std::ranges::find(models_, resolved, &ModelInfo::name);
-    return it != models_.end() && it->vision;
+    const auto it = std::ranges::find(*snapshot, resolved, &ModelInfo::name);
+    return it != snapshot->end() && it->vision;
   };
   // A PDF's extraction runs a child process for as long as the document
   // takes: off the I/O thread, whatever the body's size.
@@ -3640,6 +3647,38 @@ void Server::TakeParsed() {
   done.clear();
 }
 
+std::string Server::Parse::ResolveModel(std::string_view name, ChatRequest* request) const {
+  if (name == "default" && !model_aliases.contains("default") &&
+      std::ranges::find(*catalog, "default", &ModelInfo::name) == catalog->end() &&
+      !client_default_model.empty())
+    name = client_default_model;
+  auto target = ResolveConfiguredModelAlias(name, model_aliases);
+  if (route == Route::kMessages || route == Route::kCountTokens) {
+    if (const auto local = ResolveClaudeLocalAlias(*catalog, target)) target = *local;
+  }
+  const auto selected = std::ranges::find(*catalog, target, &ModelInfo::name);
+  if (selected == catalog->end() || !selected->chat) return target;
+  if (request) {
+    if (!selected->fast_base.empty() && request->tier != ServiceTier::kPriority)
+      request->tier = ServiceTier::kFast;
+    request->fast_mode = selected->verified_fast_profile && RequestsFast(request->tier);
+    if (!request->fast_mode && RequestsFast(request->tier))
+      request->tier = route == Route::kMessages ? ServiceTier::kStandard : ServiceTier::kDefault;
+  }
+  return selected->fast_base.empty() ? target : selected->fast_base;
+}
+
+void Server::Parse::ResolveRequest() {
+  if (model_resolved) return;
+  parsed->model = ResolveModel(parsed->model, &*parsed);
+  if (literal) {
+    literal->options.model = parsed->model;
+    literal->options.tier = parsed->tier;
+    literal->options.fast_mode = parsed->fast_mode;
+  }
+  model_resolved = true;
+}
+
 void Server::ParseLoop(const std::stop_token& stop) {
   ParseWorkerLoop(stop, parse_mutex_, parse_ready_, parse_in_);
 }
@@ -3687,21 +3726,9 @@ void Server::ParseWorkerLoop(const std::stop_token& stop, std::mutex& in_mutex,
     if (gone || stopping || unhealthy) {
       return;
     }
-    if (p.parsed->model == "default" && !p.model_aliases.contains("default") &&
-        std::ranges::find(models_, "default", &ModelInfo::name) == models_.end() &&
-        !p.client_default_model.empty()) {
-      p.parsed->model = p.client_default_model;
-    }
-    p.parsed->model = ResolveConfiguredModelAlias(p.parsed->model, p.model_aliases);
-    if (p.route == Route::kCountTokens) {
-      if (const auto resolved = ResolveClaudeLocalAlias(models_, p.parsed->model)) {
-        p.parsed->model = std::string(*resolved);
-      }
-    }
+    p.ResolveRequest();
     const auto model = std::ranges::find(models_, p.parsed->model, &ModelInfo::name);
-    if (model == models_.end() || !model->chat) {
-      return;
-    }
+    if (model == models_.end() || !model->chat) return;
     std::uint64_t text = 0;
     for (const Message& m : p.parsed->messages) {
       text += m.content.PayloadBytes() + (m.reasoning ? m.reasoning->size() : 0);
@@ -3954,33 +3981,18 @@ void Server::OnParsed(Connection& c, Parse& parse) {
                     "GET /llmp/v1/ignored-fields counts them)",
                     base::Printable(name)));
   }
-  {
-    if (channel->ollama != Ollama::kNone) channel->requested_model = parsed->model;
-    std::string target_model = parsed->model;
-    if (target_model == "default" && !parse.model_aliases.contains("default") &&
-        std::ranges::find(models_, "default", &ModelInfo::name) == models_.end() &&
-        !parse.client_default_model.empty()) {
-      target_model = parse.client_default_model;
-    }
-    const std::string resolved = ResolveConfiguredModelAlias(target_model, parse.model_aliases);
-    if (resolved != parsed->model) {
-      parsed->model = resolved;
-      if (literal) literal->options.model = resolved;
-      if (systemone) systemone->model = resolved;
-      if (embedding) embedding->model = resolved;
-      if (parse.rerank) parse.rerank->model = resolved;
-      if (parse.moderation) parse.moderation->model = resolved;
-      if (image_gen) image_gen->model = resolved;
-      if (audio_speech) audio_speech->model = resolved;
-      if (audio_transcription) audio_transcription->model = resolved;
-      if (video_job) video_job->model = resolved;
-    }
-  }
-  if (parse.route == Route::kMessages || parse.route == Route::kCountTokens) {
-    if (const auto resolved = ResolveClaudeLocalAlias(models_, parsed->model)) {
-      parsed->model = std::string(*resolved);
-    }
-  }
+  if (channel->ollama != Ollama::kNone) channel->requested_model = parsed->model;
+  parse.ResolveRequest();
+  const auto& resolved = parsed->model;
+  if (systemone) systemone->model = resolved;
+  if (embedding) embedding->model = resolved;
+  if (parse.rerank) parse.rerank->model = resolved;
+  if (parse.moderation) parse.moderation->model = resolved;
+  if (image_gen) image_gen->model = resolved;
+  if (audio_speech) audio_speech->model = resolved;
+  if (audio_transcription) audio_transcription->model = resolved;
+  if (video_job) video_job->model = resolved;
+  channel->tier = parsed->tier;
   if (auto refusal = backend_.CheckRegistrationReady(parsed->model)) {
     if (refusal->retry_after_seconds > 0) {
       Refuse(c, refusal->error, {std::format("Retry-After: {}", refusal->retry_after_seconds)});

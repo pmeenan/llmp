@@ -3359,6 +3359,20 @@ class FakeBackend final : public api::Backend {
     return api::Completion{.completion_tokens = 1, .cached_tokens = 0, .stopped = true};
   }
 
+  struct Profile {
+    std::string model;
+    bool fast = false;
+    std::optional<bool> thinking;
+    std::optional<std::string> effort;
+    std::optional<std::uint32_t> budget;
+  };
+  std::mutex profile_mutex;
+  Profile profile;
+  Profile LastProfile() {
+    const std::scoped_lock lock(profile_mutex);
+    return profile;
+  }
+
   std::optional<std::vector<api::ModelInfo>> custom_models;
   std::vector<api::ModelInfo> Models() const override {
     if (custom_models) return *custom_models;
@@ -3473,6 +3487,11 @@ class FakeBackend final : public api::Backend {
   }
   std::expected<api::Completion, api::Error> Complete(const api::ChatRequest& request,
                                                       api::Exchange& exchange) override {
+    if (custom_models) {
+      const std::scoped_lock lock(profile_mutex);
+      profile = {request.model, request.fast_mode, request.enable_thinking,
+                 request.reasoning_effort, request.thinking_budget_tokens};
+    }
     if (request.background_priority) saw_background = true;
     if (custom_models && !custom_models->empty() && custom_models->front().vision &&
         !request.messages.empty() && request.messages.front().content.parts()) {
@@ -3699,6 +3718,12 @@ class FakeBackend final : public api::Backend {
 
   std::expected<api::Completion, api::Error> Complete(const api::CompletionRequest& request,
                                                       api::Exchange& exchange) override {
+    if (custom_models) {
+      const std::scoped_lock lock(profile_mutex);
+      const auto& options = request.options;
+      profile = {options.model, options.fast_mode && options.tier == api::ServiceTier::kFast,
+                 options.enable_thinking, options.reasoning_effort, options.thinking_budget_tokens};
+    }
     literal_limit.store(request.options.max_tokens.value_or(0));
     ++literal_calls;
     if (std::ranges::any_of(request.token_ids, [](std::int32_t id) { return id >= 10; })) {
@@ -4941,6 +4966,219 @@ TEST_F(ServerTest, InspectionScreensHostAndBodyBeforeParsing) {
                                      path, api::ServerOptions{}.intake.max_body + 1)),
                 StartsWith("HTTP/1.1 413 "));
   }
+}
+
+TEST_F(ServerTest, FastCompanionReplaysSignedReasoning) {
+  Stop();
+  backend_.custom_models = {{.name = "alpha", .verified_fast_profile = true}, {.name = "beta"}};
+  Start({});
+  for (std::string_view path : {"/v1/chat/completions", "/v1/messages", "/v1/responses"}) {
+    SCOPED_TRACE(path);
+    const bool responses = path == "/v1/responses";
+    const bool messages = path == "/v1/messages";
+    const auto first = Exchange(PostPath(
+        path,
+        responses
+            ? R"({"model":"alpha-fast","input":"hi"})"
+            : R"({"model":"alpha-fast","max_tokens":64,"messages":[{"role":"user","content":"hi"}]})"));
+    const std::string marker = R"("signature":")";
+    const auto pos = first.find(marker);
+    ASSERT_NE(pos, std::string::npos) << first;
+    const auto begin = pos + marker.size();
+    const auto signature = first.substr(begin, first.find('"', begin) - begin);
+    ASSERT_FALSE(signature.empty());
+    for (std::string_view model : {"alpha-fast", "alpha", "beta"}) {
+      auto body = std::format(R"({{"model":"{}",)", model);
+      if (responses) {
+        body += R"("input":[{"type":"reasoning","text":"hmm","signature":")" + signature +
+                R"("},{"role":"assistant","content":"hi"},{"role":"user","content":"next"}]})";
+      } else {
+        body +=
+            R"("max_tokens":64,"messages":[{"role":"user","content":"hi"},{"role":"assistant",)";
+        body +=
+            messages
+                ? R"("content":[{"type":"thinking","thinking":"hmm","signature":")" + signature +
+                      R"("},{"type":"text","text":"hi"}])"
+                : R"("content":"hi","reasoning_details":[{"type":"reasoning.text","text":"hmm","signature":")" +
+                      signature + R"("}])";
+        body += R"(},{"role":"user","content":"next"}]})";
+      }
+      const auto replay = Exchange(PostPath(path, body));
+      EXPECT_THAT(replay, StartsWith(model == "beta" ? "HTTP/1.1 400" : "HTTP/1.1 200")) << replay;
+    }
+  }
+}
+
+TEST_F(ServerTest, FastCompanionLiteralRoutes) {
+  Stop();
+  const std::string base(api::kMaxModelBytes, 'a');
+  backend_.custom_models = {{.name = base, .verified_fast_profile = true, .fim = true}};
+  Start({});
+  for (std::string_view path :
+       {"/api/generate", "/v1/completions", "/v1/fim/completions", "/infill"}) {
+    auto body = std::format(R"({{"model":"{}-fast",)", base);
+    if (path == "/infill")
+      body += R"("input_prefix":"hi","input_suffix":"!"})";
+    else if (path == "/v1/fim/completions")
+      body += R"("prompt":"hi","suffix":"!"})";
+    else if (path == "/api/generate")
+      body += R"("prompt":"hi","raw":true,"stream":false})";
+    else
+      body += R"("prompt":"hi"})";
+    const auto before = backend_.literal_calls.load();
+    const auto reply = Exchange(PostPath(path, body));
+    ASSERT_THAT(reply, StartsWith("HTTP/1.1 200")) << path << reply;
+    EXPECT_EQ(backend_.literal_calls.load(), before + 1);
+    EXPECT_EQ(backend_.LastProfile().model, base);
+    EXPECT_TRUE(backend_.LastProfile().fast);
+  }
+}
+
+TEST_F(ServerTest, CompanionCatalogTracksAliasReloadAndKeepsModerationDefault) {
+  Stop();
+  backend_.custom_models = {{.name = "alpha", .verified_fast_profile = true, .moderation = true},
+                            {.name = "beta-fast", .verified_fast_profile = true}};
+  Start({});
+  EXPECT_FALSE(Get("/v1/models").contains("beta-fast-fast"));
+  EXPECT_THAT(Get("/llmp/v1/discovery"), HasSubstr(R"("model_count":2)"));
+  EXPECT_THAT(Exchange(PostPath("/v1/moderations", R"({"input":"x"})")),
+              HasSubstr(R"("model":"alpha")"));
+  for (bool collision : {true, false}) {
+    api::Server::DynamicOptions next;
+    next.model_aliases.emplace();
+    if (collision) next.model_aliases->emplace("alpha-fast", "beta-fast");
+    server_->ReloadDynamicOptions(std::move(next));
+    ASSERT_TRUE(
+        WaitFor([&] { return Get("/v1/models").contains(R"("id":"alpha-fast")") != collision; }));
+    const auto reply =
+        Exchange(Post(R"({"model":"alpha-fast","messages":[{"role":"user","content":"hi"}]})"));
+    ASSERT_THAT(reply, StartsWith("HTTP/1.1 200")) << reply;
+    EXPECT_EQ(backend_.LastProfile().model, collision ? "beta-fast" : "alpha");
+    EXPECT_EQ(backend_.LastProfile().fast, !collision);
+  }
+}
+
+TEST_F(ServerTest, FastModeRequiresVerifiedProfileAndPreservesThinking) {
+  for (bool eligible : {false, true}) {
+    Stop();
+    backend_.custom_models = {{.name = "alpha", .verified_fast_profile = eligible}};
+    Start({});
+    for (auto path : {"/v1/models", "/llmp/v1/models", "/llmp/v1/discovery",
+                      "/llmp/v1/client-config?client=hermes"}) {
+      const auto listing = Get(path);
+      ASSERT_THAT(listing, StartsWith("HTTP/1.1 200")) << listing;
+      if (!eligible || std::string_view(path).ends_with("/models")) {
+        EXPECT_EQ(listing.contains("alpha-fast"), eligible) << listing;
+      }
+      if (!std::string_view(path).contains("client-config")) {
+        EXPECT_THAT(listing, HasSubstr(std::format(R"("fast_mode":{})", eligible)));
+      }
+    }
+    for (bool stream : {false, true}) {
+      for (auto path : {"/v1/chat/completions", "/v1/responses", "/v1/messages"}) {
+        const bool messages = std::string_view(path) == "/v1/messages";
+        const bool responses = std::string_view(path) == "/v1/responses";
+        const auto send = [&](std::string_view model, std::string_view value, bool beta = false) {
+          auto body = std::format(R"({{"model":"{}","stream":{},)", model, stream);
+          body +=
+              responses ? R"("input":"hi",)" : R"("messages":[{"role":"user","content":"hi"}],)";
+          if (messages) {
+            body +=
+                R"("max_tokens":2048,"thinking":{"type":"enabled","budget_tokens":1024},"output_config":{"effort":"high"},"speed":)";
+          } else {
+            if (!responses) body += R"("enable_thinking":false,"reasoning_effort":"low",)";
+            body += R"("service_tier":)";
+          }
+          body += value;
+          body += "}";
+          return Exchange(
+              PostPath(path, body, beta ? "anthropic-beta: fast-mode-2026-02-01\r\n" : ""));
+        };
+        for (auto invalid :
+             {"1", "false", "{}", R"("unknown")", messages ? R"("priority")" : R"("standard")"})
+          EXPECT_THAT(send("alpha", invalid), StartsWith("HTTP/1.1 400")) << path << invalid;
+        const auto baseline = send("alpha", "null");
+        ASSERT_THAT(baseline, StartsWith("HTTP/1.1 200")) << baseline;
+        if (messages) {
+          EXPECT_FALSE(baseline.contains(R"("speed":)"));
+        }
+        const auto standard = backend_.LastProfile();
+        EXPECT_FALSE(standard.fast);
+        if (messages) {
+          EXPECT_EQ(standard.thinking, true);
+          EXPECT_EQ(standard.effort, "high");
+          EXPECT_EQ(standard.budget, 1024U);
+        }
+        for (std::string_view value : {R"("fast")", R"("standard")", R"("priority")", R"("flex")",
+                                       R"("auto")", R"("default")", R"("scale")"}) {
+          if (value != R"("fast")" && messages != (value == R"("standard")")) continue;
+          const bool priority = value == R"("priority")";
+          const bool active = eligible && (priority || value == R"("fast")");
+          const auto raw = send("alpha", value);
+          ASSERT_THAT(raw, StartsWith("HTTP/1.1 200")) << raw;
+          auto seen = backend_.LastProfile();
+          EXPECT_EQ(seen.fast, active);
+          EXPECT_EQ(seen.thinking, standard.thinking);
+          EXPECT_EQ(seen.effort, standard.effort);
+          EXPECT_EQ(seen.budget, standard.budget);
+          const auto echo =
+              messages ? std::format(R"("speed":"{}")", active ? "fast" : "standard")
+                       : std::format(R"("service_tier":"{}")",
+                                     active ? (priority ? "priority" : "fast") : "default");
+          EXPECT_THAT(raw, HasSubstr(echo)) << raw;
+          EXPECT_THAT(raw, HasSubstr(std::format(
+                               R"("llmp":{{"service_tier":"{}","fast_mode":{})",
+                               active ? (priority ? "priority" : "fast") : "default", active)))
+              << raw;
+          if (stream) {
+            EXPECT_NE(raw.find(echo), raw.rfind(echo)) << raw;
+          }
+        }
+        if (messages) {
+          const auto beta = send("alpha", R"("fast")", true);
+          EXPECT_THAT(beta, HasSubstr(eligible ? R"("speed":"fast")" : R"("speed":"standard")"));
+          EXPECT_EQ(backend_.LastProfile().fast, eligible);
+        }
+        const auto alias = send("alpha-fast", "null");
+        if (!eligible) {
+          EXPECT_THAT(alias, StartsWith("HTTP/1.1 404"));
+          continue;
+        }
+        EXPECT_THAT(alias, HasSubstr(messages ? R"("speed":"fast")" : R"("service_tier":"fast")"));
+        const auto seen = backend_.LastProfile();
+        EXPECT_TRUE(seen.fast);
+        EXPECT_EQ(seen.model, "alpha");
+        EXPECT_EQ(seen.thinking, standard.thinking);
+        EXPECT_EQ(seen.effort, standard.effort);
+        EXPECT_EQ(seen.budget, standard.budget);
+      }
+    }
+  }
+}
+
+TEST_F(ServerTest, FastCompanionsRouteAcrossAdaptersAndRespectExplicitIds) {
+  Stop();
+  backend_.custom_models = {{.name = "alpha", .verified_fast_profile = true},
+                            {.name = "other", .verified_fast_profile = true},
+                            {.name = "other-fast"}};
+  Start({});
+  for (const auto& request :
+       {PostPath(
+            "/api/chat",
+            R"({"model":"alpha-fast","stream":false,"messages":[{"role":"user","content":"hi"}]})"),
+        PostPath("/api/generate", R"({"model":"alpha-fast","stream":false,"prompt":"hi"})"),
+        PostPath("/v1beta/models/alpha-fast:generateContent",
+                 R"({"contents":[{"role":"user","parts":[{"text":"hi"}]}]})")}) {
+    const auto raw = Exchange(request);
+    ASSERT_THAT(raw, StartsWith("HTTP/1.1 200")) << raw;
+    EXPECT_TRUE(backend_.LastProfile().fast);
+    EXPECT_EQ(backend_.LastProfile().model, "alpha");
+  }
+  const auto raw =
+      Exchange(Post(R"({"model":"other-fast","messages":[{"role":"user","content":"hi"}]})"));
+  EXPECT_THAT(raw, HasSubstr(R"("service_tier":"default")"));
+  EXPECT_EQ(backend_.LastProfile().model, "other-fast");
+  EXPECT_FALSE(backend_.LastProfile().fast);
 }
 
 TEST_F(ServerTest, InspectionUsesLiteralBosPolicyAndRejectsInvalidTokens) {
@@ -14870,6 +15108,15 @@ TEST_F(ServerTest, LlmsTxtAndOpenApi31SchemaCoverAllRoutes) {
   ASSERT_TRUE(root.find("paths")->is_object());
   const auto paths = *root.find("paths");
   const auto schemas = *root.find("components")->find("schemas");
+  for (auto schema : {"ChatCompletionRequest", "ResponsesRequest"}) {
+    const auto props = *schemas.find(schema)->find("properties");
+    ASSERT_TRUE(props.find("service_tier"));
+    EXPECT_EQ(props.find("service_tier")->find("enum")->size(), 7U);
+    EXPECT_EQ(props.find("service_tier")->find("enum")->at(3).string(), "scale");
+  }
+  const auto message_props = *schemas.find("MessagesRequest")->find("properties");
+  ASSERT_TRUE(message_props.find("speed"));
+  EXPECT_EQ(message_props.find("speed")->find("enum")->size(), 3U);
   const auto controls = *schemas.find("GenerationControls")->find("properties");
   EXPECT_TRUE(controls.find("logit_bias").has_value());
   EXPECT_TRUE(controls.find("typical_p").has_value());

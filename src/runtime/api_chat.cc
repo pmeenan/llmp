@@ -910,7 +910,7 @@ constexpr std::array<std::string_view, 37> kKnown = {"prediction",
 std::expected<ChatRequest, Error> ParseRequest(
     std::string_view body, CompletionRequest* literal, RequestMemory* memory,
     std::string_view principal_scope = {}, std::optional<CompletionRequest>* inspection = nullptr,
-    bool decode = false) {
+    bool decode = false, const SignatureModelResolver& resolve = {}) {
   MemoryCharge charge;
   if (memory != nullptr) {
     const std::uint64_t working =
@@ -974,7 +974,7 @@ std::expected<ChatRequest, Error> ParseRequest(
       return Bad(std::format("{} is not supported: this is not a routing service", key), name);
     }
     if (key == "model") {
-      if (!v.is_string() || v.string().empty() || v.string().size() > kMaxModelBytes) {
+      if (!v.is_string() || v.string().empty() || !ModelNameFits(v.string())) {
         return Bad(std::format("model must be a string of 1 to {} bytes", kMaxModelBytes), "model");
       }
       request.model = std::string(v.string());
@@ -1447,8 +1447,15 @@ std::expected<ChatRequest, Error> ParseRequest(
       }
     } else if (key == "audio") {
       return Bad("audio output is not supported by this route", name);
-    } else if (key == "user" || key == "safety_identifier" || key == "prompt_cache_key" ||
-               key == "service_tier") {
+    } else if (key == "service_tier") {
+      if (!v.is_null()) {
+        const auto tier = v.is_string() ? ParseServiceTier(v.string()) : std::nullopt;
+        if (!tier)
+          return Bad("service_tier must be auto, default, flex, scale, fast or priority", name);
+        request.tier_requested = true;
+        request.tier = *tier;
+      }
+    } else if (key == "user" || key == "safety_identifier" || key == "prompt_cache_key") {
       if (!v.is_string()) {
         return Bad(std::format("{} must be a string", key), name);
       }
@@ -1498,7 +1505,8 @@ std::expected<ChatRequest, Error> ParseRequest(
     }
   }
   if (!reasoning_checks.empty()) {
-    const std::string conv_scope = MakeConversationScope(request.model);
+    const std::string conv_scope =
+        MakeConversationScope(resolve ? resolve(request.model) : request.model);
     const ReasoningSigContext sig_ctx{.principal_scope = principal_scope,
                                       .conversation_scope = conv_scope};
     for (const auto& check : reasoning_checks) {
@@ -1568,8 +1576,9 @@ std::string_view DefaultModelScope::Current() { return g_default_model; }
 std::expected<ChatRequest, Error> ParseInspectionRequest(std::string_view body, bool decode,
                                                          std::optional<CompletionRequest>& raw,
                                                          RequestMemory* memory,
-                                                         std::string_view principal_scope) {
-  auto parsed = ParseRequest(body, nullptr, memory, principal_scope, &raw, decode);
+                                                         std::string_view principal_scope,
+                                                         const SignatureModelResolver& resolve) {
+  auto parsed = ParseRequest(body, nullptr, memory, principal_scope, &raw, decode, resolve);
   if (parsed && parsed->stream) return Bad("inspection cannot stream", "stream");
   if (parsed && raw) {
     raw->options.model = parsed->model;
@@ -1579,8 +1588,9 @@ std::expected<ChatRequest, Error> ParseInspectionRequest(std::string_view body, 
 }
 
 std::expected<ChatRequest, Error> ParseChatRequest(std::string_view body, RequestMemory* memory,
-                                                   std::string_view principal_scope) {
-  return ParseRequest(body, nullptr, memory, principal_scope);
+                                                   std::string_view principal_scope,
+                                                   const SignatureModelResolver& resolve) {
+  return ParseRequest(body, nullptr, memory, principal_scope, nullptr, false, resolve);
 }
 
 std::expected<CompletionRequest, Error> ParseCompletionRequest(std::string_view body,

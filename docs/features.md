@@ -180,6 +180,7 @@ client-supplied history when an idle cache entry is unavailable.
 
 | Feature | Status | Notes |
 | --- | --- | --- |
+| Fast mode (M4.1 D1) | API implemented, GPU qualification pending | Chat and Responses use `service_tier`, Messages uses `speed`. Only verified profiles expose `<model>-fast`. Thinking controls never change. |
 | CLI / status endpoint and structured events first | confirmed | ideation §13; a dashboard is not a prerequisite for validating the pager |
 | Versioned local management API: import/list/remove, representation inspection, priorities, residency policies, cancellation, node health, trace capture | confirmed | budget changes are scheduler requests; removal quiesces users. D-064 (2026-09-23): anonymous on loopback, with browser guards (Host, Origin/`Sec-Fetch-Site`, JSON-only mutations, no CORS) |
 | Explainable decisions: memory breakdown, model working sets, request state, eviction decisions (victims, expected cost, bytes recovered, why alternatives were kept), I/O timeline, backend choice | confirmed | ideation §13 views; explainable scheduling is a stated priority |

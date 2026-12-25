@@ -393,7 +393,7 @@ std::optional<std::string> DecodeGeminiModelSegment(std::string_view raw) {
     if (ch < 0x20 || ch == 0x7f) return std::nullopt;
     out.push_back(static_cast<char>(ch));
   }
-  if (out.empty() || out.size() > kMaxModelBytes) return std::nullopt;
+  if (out.empty() || !ModelNameFits(out)) return std::nullopt;
   return out;
 }
 
@@ -528,7 +528,7 @@ std::string GeminiModelsJson(std::span<const ModelInfo> models) {
 std::expected<ChatRequest, Error> ParseGeminiRequest(std::string_view model, std::string_view body,
                                                      RequestMemory* memory, bool stream,
                                                      bool count_tokens) {
-  if (model.empty() || model.size() > kMaxModelBytes) {
+  if (model.empty() || !ModelNameFits(model)) {
     return Bad(std::format("model must be a string of 1 to {} bytes", kMaxModelBytes), "model");
   }
   MemoryCharge charge;

@@ -99,6 +99,7 @@ struct StreamEncoder::Extra {
   std::uint64_t seq = 0;
   std::string response_id;
   std::string response_model;
+  ServiceTier tier = ServiceTier::kDefault;
   std::int64_t response_created = 0;
   std::string principal_scope;
   std::string session_id;
@@ -132,7 +133,7 @@ StreamEncoder::Status StreamEncoder::Start(const StreamIdentity& identity,
   if (route_ == StreamRoute::kChatCompletions) {
     Event({},
           ChunkJson(identity.id, identity.created, identity.model, Delta::kRole, {}, Finish::kStop,
-                    {}, identity.choice),
+                    {}, identity.choice, identity.tier),
           sink);
   } else if (route_ == StreamRoute::kCompletions || route_ == StreamRoute::kGemini ||
              route_ == StreamRoute::kInfill) {
@@ -142,12 +143,13 @@ StreamEncoder::Status StreamEncoder::Start(const StreamIdentity& identity,
     ex.response_id = std::string(identity.id);
     ex.response_model = std::string(identity.model);
     ex.response_created = identity.created;
+    ex.tier = identity.tier;
     ex.principal_scope = std::string(identity.principal_scope);
     ex.session_id = std::string(identity.session_id);
-    const std::string base_resp =
-        std::format(R"({{"id":{},"object":"response","created_at":{},"status":"in_progress",)"
-                    R"("error":null,"incomplete_details":null,"model":{},"output":[]}})",
-                    Quote(identity.id), identity.created, Quote(identity.model));
+    const std::string base_resp = std::format(
+        R"({{"id":{},"object":"response","created_at":{},"status":"in_progress",)"
+        R"("error":null,"incomplete_details":null,"model":{},"service_tier":"{}","output":[]}})",
+        Quote(identity.id), identity.created, Quote(identity.model), TierName(identity.tier));
     Event("response.created",
           std::format(R"({{"type":"response.created","sequence_number":{},"response":{}}})",
                       ex.seq++, base_resp),
@@ -175,10 +177,10 @@ StreamEncoder::Status StreamEncoder::Start(const StreamIdentity& identity,
                       R"("role":"assistant","model":{},"content":[],"stop_reason":null,)"
                       R"("stop_sequence":null,"usage":{{"input_tokens":{},)"
                       R"("cache_creation_input_tokens":{},"cache_read_input_tokens":{},)"
-                      R"("output_tokens":0}}}}}})",
+                      R"("output_tokens":0{}}}}}}})",
                       Quote(identity.id), Quote(identity.model),
                       usage->prompt_tokens - usage->cached_tokens, usage->cache_write_tokens,
-                      usage->cached_tokens),
+                      usage->cached_tokens, SpeedField(identity.tier)),
           sink);
   }
   started_ = true;
@@ -415,7 +417,7 @@ StreamEncoder::Status StreamEncoder::Text(const StreamIdentity& identity, Stream
       Event({},
             ChunkJson(identity.id, identity.created, identity.model,
                       kind == StreamText::kContent ? Delta::kContent : Delta::kReasoning, text,
-                      Finish::kStop, scores, identity.choice),
+                      Finish::kStop, scores, identity.choice, identity.tier),
             sink);
     }
     return {};
@@ -578,11 +580,12 @@ StreamEncoder::Status StreamEncoder::Text(const StreamIdentity& identity, Stream
 }
 
 std::string StreamEncoder::ToolDelta(const StreamIdentity& identity, std::string_view delta) const {
-  return std::format(R"({{"id":{},"object":"chat.completion.chunk","created":{},"model":{},)"
-                     R"("choices":[{{"index":{},"delta":{{"tool_calls":[{{"index":{},{}}}]}},)"
-                     R"("logprobs":null,"finish_reason":null}}]}})",
-                     Quote(identity.id), identity.created, Quote(identity.model), identity.choice,
-                     index_, delta);
+  return std::format(
+      R"({{"id":{},"object":"chat.completion.chunk","created":{},"model":{},"service_tier":"{}",)"
+      R"("choices":[{{"index":{},"delta":{{"tool_calls":[{{"index":{},{}}}]}},)"
+      R"("logprobs":null,"finish_reason":null}}]}})",
+      Quote(identity.id), identity.created, Quote(identity.model), TierName(identity.tier),
+      identity.choice, index_, delta);
 }
 
 StreamEncoder::Status StreamEncoder::ToolStart(const StreamIdentity& identity, std::string_view id,
@@ -777,9 +780,10 @@ StreamEncoder::Status StreamEncoder::End(const StreamIdentity& identity, StreamS
       // The tool finish shares the chunk envelope, but no tool delta; the
       // `llmp` object rides it as it rides every other finish chunk.
       std::string finish = std::format(
-          R"({{"id":{},"object":"chat.completion.chunk","created":{},"model":{},)"
+          R"({{"id":{},"object":"chat.completion.chunk","created":{},"model":{},"service_tier":"{}",)"
           R"("choices":[{{"index":{},"delta":{{}},"logprobs":null,"finish_reason":"tool_calls"}}]}})",
-          Quote(identity.id), identity.created, Quote(identity.model), identity.choice);
+          Quote(identity.id), identity.created, Quote(identity.model), TierName(identity.tier),
+          identity.choice);
       AppendLlmp(finish, usage.llmp);
       Event({}, finish, sink);
     } else {
@@ -787,7 +791,7 @@ StreamEncoder::Status StreamEncoder::End(const StreamIdentity& identity, StreamS
           identity.id, identity.created, identity.model, Delta::kFinish, {},
           (stop == StreamStop::kStop || stop == StreamStop::kStopSequence) ? Finish::kStop
                                                                            : Finish::kLength,
-          {}, identity.choice);
+          {}, identity.choice, identity.tier);
       // The `llmp` object rides the finish chunk (P3a-3c's image fit).
       AppendLlmp(finish, usage.llmp);
       Event({}, finish, sink);
@@ -841,6 +845,8 @@ StreamEncoder::Status StreamEncoder::End(const StreamIdentity& identity, StreamS
     event.append(incomplete ? R"({"reason":"max_output_tokens"})" : "null");
     event.append(R"(,"model":)");
     base::json::AppendQuoted(identity.model, event);
+    event.append(R"(,"service_tier":)");
+    base::json::AppendQuoted(TierName(identity.tier), event);
     event.append(R"(,"output":[)");
     for (std::size_t i = 0; i < ex.completed_outputs.size(); ++i) {
       if (i != 0) event.push_back(',');
@@ -876,9 +882,10 @@ StreamEncoder::Status StreamEncoder::End(const StreamIdentity& identity, StreamS
         std::format(R"({{"type":"message_delta","delta":{{"stop_reason":{},)"
                     R"("stop_sequence":{}}},"usage":{{"input_tokens":{},)"
                     R"("cache_creation_input_tokens":{},"cache_read_input_tokens":{},)"
-                    R"("output_tokens":{}}}}})",
+                    R"("output_tokens":{}{}}}}})",
                     Quote(reason), stop_seq_json, usage.prompt_tokens - usage.cached_tokens,
-                    usage.cache_write_tokens, usage.cached_tokens, usage.completion_tokens);
+                    usage.cache_write_tokens, usage.cached_tokens, usage.completion_tokens,
+                    SpeedField(identity.tier));
     AppendLlmp(delta, usage.llmp);
     Event("message_delta", delta, sink);
     Event("message_stop", R"({"type":"message_stop"})", sink);
@@ -932,16 +939,18 @@ void StreamEncoder::Fail(const Error& error, const Sink& sink) {
       Extra& ex = EnsureExtra();
       std::string().swap(ex.active_text);
       std::vector<std::string>().swap(ex.completed_outputs);
-      Event("response.failed",
-            std::format(
-                R"({{"type":"response.failed","sequence_number":{},)"
-                R"("response":{{"id":{},"object":"response","created_at":{},"status":"failed",)"
-                R"("model":{},"error":{{"code":{},"message":{}}},"output":[]}}}})",
-                ex.seq++, Quote(ex.response_id), ex.response_created, Quote(ex.response_model),
-                Quote(error.code.empty() ? std::string_view(error.type)
-                                         : std::string_view(error.code)),
-                Quote(error.message)),
-            sink);
+      Event(
+          "response.failed",
+          std::format(
+              R"({{"type":"response.failed","sequence_number":{},)"
+              R"("response":{{"id":{},"object":"response","created_at":{},"status":"failed",)"
+              R"("model":{},"service_tier":"{}","error":{{"code":{},"message":{}}},"output":[]}}}})",
+              ex.seq++, Quote(ex.response_id), ex.response_created, Quote(ex.response_model),
+              TierName(ex.tier),
+              Quote(error.code.empty() ? std::string_view(error.type)
+                                       : std::string_view(error.code)),
+              Quote(error.message)),
+          sink);
     } else {
       Event(route_ == StreamRoute::kMessages ? "error" : "", ErrorBody(error), sink);
     }

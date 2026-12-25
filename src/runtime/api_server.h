@@ -1275,6 +1275,7 @@ class Server {
   void WakeIo() const;
   void HealthChanged() const;  // on_health, if set, with the health as it is
   void ApplyPendingDynamicOptions();
+  void RefreshCompanions();
   bool AuthConfigured() const;
   AuthScope ResolveAuthScope(const http::Request& request, bool& invalid_presented) const;
   std::string BaseUrlForRequest(const Connection& c, const http::Request& request) const;
@@ -1296,7 +1297,8 @@ class Server {
   std::shared_ptr<RequestMemory> memory_;
   std::shared_ptr<Local> local_;
   std::unique_ptr<Connection> batch_connection_;
-  std::vector<ModelInfo> models_;
+  const std::vector<ModelInfo> models_;
+  std::shared_ptr<const std::vector<ModelInfo>> catalog_;
   std::map<std::string, std::int64_t> ollama_expiry_;  // driver thread, advisory only
   std::int64_t created_ = 0;
   std::vector<http::Fd> listeners_;

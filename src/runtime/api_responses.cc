@@ -482,7 +482,8 @@ std::expected<std::optional<StructuredOutputSpec>, Error> ParseTextFormat(
 
 std::expected<ChatRequest, Error> ParseResponsesRequest(std::string_view body,
                                                         RequestMemory* memory,
-                                                        std::string_view principal_scope) {
+                                                        std::string_view principal_scope,
+                                                        const SignatureModelResolver& resolve) {
   MemoryCharge charge;
   if (memory != nullptr) {
     const std::uint64_t working =
@@ -582,7 +583,7 @@ std::expected<ChatRequest, Error> ParseResponsesRequest(std::string_view body,
         }
       }
     } else if (key == "model") {
-      if (!v.is_string() || v.string().empty() || v.string().size() > kMaxModelBytes) {
+      if (!v.is_string() || v.string().empty() || !ModelNameFits(v.string())) {
         return Bad(std::format("model must be a string of 1 to {} bytes", kMaxModelBytes), "model");
       }
       request.model = std::string(v.string());
@@ -886,8 +887,15 @@ std::expected<ChatRequest, Error> ParseResponsesRequest(std::string_view body,
       if (!v.is_null() && !v.is_object()) {
         return Bad(std::format("{} must be an object", key), name);
       }
-    } else if (key == "user" || key == "safety_identifier" || key == "prompt_cache_key" ||
-               key == "service_tier") {
+    } else if (key == "service_tier") {
+      if (!v.is_null()) {
+        const auto tier = v.is_string() ? ParseServiceTier(v.string()) : std::nullopt;
+        if (!tier)
+          return Bad("service_tier must be auto, default, flex, scale, fast or priority", name);
+        request.tier_requested = true;
+        request.tier = *tier;
+      }
+    } else if (key == "user" || key == "safety_identifier" || key == "prompt_cache_key") {
       if (!v.is_null() && !v.is_string()) {
         return Bad(std::format("{} must be a string", key), name);
       }
@@ -916,7 +924,8 @@ std::expected<ChatRequest, Error> ParseResponsesRequest(std::string_view body,
   }
 
   // Verify any signed reasoning input items against (principal_scope, model).
-  const std::string conv_scope = MakeConversationScope(request.model);
+  const std::string conv_scope =
+      MakeConversationScope(resolve ? resolve(request.model) : request.model);
   const ReasoningSigContext sig_ctx{.principal_scope = principal_scope,
                                     .conversation_scope = conv_scope};
   for (const auto& check : reasoning_checks) {
@@ -1011,6 +1020,7 @@ std::string ResponsesJson(std::string_view id, std::int64_t created, std::string
   json::AppendQuoted(id, out);
   out += std::format(R"(,"object":"response","created_at":{},"status":)", created);
   json::AppendQuoted(status, out);
+  out += std::format(R"(,"service_tier":"{}")", TierName(usage.tier));
   out += ",\"error\":null,\"incomplete_details\":";
   if (incomplete) {
     out += R"({"reason":"max_output_tokens"})";

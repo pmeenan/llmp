@@ -19,6 +19,19 @@ numeric limits are still to specify, and nothing here claims implementation
 or client compatibility. Delivery milestones are in
 [plan.md's milestone ladder](plan.md#milestone-ladder).
 
+## Fast mode (M4.1 D1)
+
+A backend registration defaults to standard execution. Only a verified
+profile for that model and platform enables fast requests and publishes
+`<model>-fast` in model discovery. Explicit IDs and configured aliases take
+precedence. `capabilities.fast_mode` reports eligibility per model and
+whether any model qualifies in discovery. Chat, Responses, Messages, Gemini
+and Ollama route the companion
+to its base model with the fast execution flag. Without evidence, native
+requests retain standard defaults, and an unregistered companion returns
+404. No production profile is enabled by this API change. See the
+[wire contract](client-api-baseline.md#fast-mode-m41-d1).
+
 ## M4.1 retrieval and moderation
 
 TEI `/embed` and Cohere `/v2/embed` share the batched text encoder.
